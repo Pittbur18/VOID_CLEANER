@@ -1,0 +1,6 @@
+/target/
+/.toolchain/
+/AGENTS.md
+/.cargo/config.toml
+/vendor/
+/.video_dupes_cache/
