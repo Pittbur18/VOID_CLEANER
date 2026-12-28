@@ -375,7 +375,7 @@ pub fn bars(
             let bar_width = (slot_width * 0.58).clamp(5.0_f32, 58.0_f32);
             let fraction = (datum.value.max(0.0) / denominator).clamp(0.0, 1.0) as f32;
             let bar_height =
-                (plot.height() * fraction * grow).max(if datum.value > 0.0 { 2.0 } else { 1.5 });
+                (plot.height() * fraction * grow).max(if datum.value > 0.0 { 4.0 } else { 1.5 });
             let top = plot.bottom() - bar_height;
             let bar_rect = Rect::from_min_max(
                 pos2(center_x - bar_width / 2.0, top),
@@ -384,11 +384,8 @@ pub fn bars(
             let is_hovered = hovered == Some(index);
             if is_hovered {
                 painter.rect_filled(
-                    Rect::from_min_max(
-                        pos2(plot.left() + slot_width * index as f32, plot.top()),
-                        pos2(plot.left() + slot_width * (index + 1) as f32, plot.bottom()),
-                    ),
-                    CornerRadius::ZERO,
+                    bar_rect,
+                    CornerRadius::same(1),
                     Color32::from_rgba_unmultiplied(229, 9, 20, 18),
                 );
             }

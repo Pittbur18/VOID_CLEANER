@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::system::{
-    self, CleanReport, DevBuildCandidate, SystemCategory, SystemLocations, SystemScan,
+    self, AgeFilter, CleanOptions, CleanReport, DevBuildCandidate, SystemCategory, SystemLocations,
+    SystemScan, SystemScanOptions,
 };
 use std::collections::HashSet;
 use std::time::SystemTime;
@@ -28,11 +29,22 @@ pub(super) struct CleanOutcome {
 pub(super) struct SystemTabState {
     pub locations: SystemLocations,
     pub(super) scan: Option<SystemScan>,
-    pub selected: [bool; 7],
-    pub(super) expanded: [bool; 7],
+    pub selected: [bool; SystemCategory::COUNT],
+    pub(super) expanded: [bool; SystemCategory::COUNT],
     /// Поштучно отмеченные пользователем каталоги сборки. Всегда пусто
     /// после нового сканирования: кандидаты по умолчанию не отмечены.
     pub(super) dev_choices: HashSet<PathBuf>,
+    /// Временно снятые пользователем элементы категорий (файлы/папки).
+    /// Очищается при новом анализе; постоянные исключения хранятся в конфиге.
+    pub(super) unchecked_items: HashSet<PathBuf>,
+    /// Пользовательские исключения, синхронизированные с конфигом.
+    pub(super) persistent_exclusions: Vec<PathBuf>,
+    /// Фильтр возраста файлов для волатильных кэшей и TEMP.
+    pub(super) age_filter: AgeFilter,
+    /// Создать точку восстановления перед очисткой (только администратор).
+    pub(super) create_restore_point: bool,
+    /// Настройки из конфига уже перенесены в состояние вкладки.
+    config_loaded: bool,
     pub scanning: bool,
     pub cleaning: bool,
     pub confirm_open: bool,
@@ -52,7 +64,7 @@ pub(super) struct SystemTabState {
 
 impl SystemTabState {
     pub fn new() -> Self {
-        let mut selected = [false; 7];
+        let mut selected = [false; SystemCategory::COUNT];
         for category in SystemCategory::ALL {
             selected[category.index()] = category.default_selected();
         }
@@ -60,8 +72,13 @@ impl SystemTabState {
             locations: SystemLocations::detect(),
             scan: None,
             selected,
-            expanded: [false; 7],
+            expanded: [false; SystemCategory::COUNT],
             dev_choices: HashSet::new(),
+            unchecked_items: HashSet::new(),
+            persistent_exclusions: Vec::new(),
+            age_filter: AgeFilter::All,
+            create_restore_point: false,
+            config_loaded: false,
             scanning: false,
             cleaning: false,
             confirm_open: false,
@@ -123,6 +140,79 @@ impl SystemTabState {
             .map(|candidate| candidate.files)
             .fold(0_u64, u64::saturating_add)
     }
+
+    /// Элемент снят вручную или навсегда исключён пользователем.
+    fn item_blocked(&self, path: &std::path::Path) -> bool {
+        self.unchecked_items.contains(path)
+            || system::is_excluded_path(&self.persistent_exclusions, path)
+    }
+
+    /// Байты категории с учётом снятых/исключённых крупнейших элементов.
+    fn category_selected_bytes(&self, scan: &SystemScan, category: SystemCategory) -> u64 {
+        if !self.selected[category.index()] {
+            return 0;
+        }
+        let entry = scan.category(category);
+        let blocked = entry
+            .top_files
+            .iter()
+            .filter(|item| self.item_blocked(&item.path))
+            .map(|item| item.bytes)
+            .fold(0_u64, u64::saturating_add);
+        entry.bytes.saturating_sub(blocked)
+    }
+
+    /// Число файлов категории с учётом снятых/исключённых элементов.
+    fn category_selected_files(&self, scan: &SystemScan, category: SystemCategory) -> u64 {
+        if !self.selected[category.index()] {
+            return 0;
+        }
+        let entry = scan.category(category);
+        let blocked = entry
+            .top_files
+            .iter()
+            .filter(|item| self.item_blocked(&item.path))
+            .count() as u64;
+        entry.files.saturating_sub(blocked)
+    }
+
+    /// Итог по выбранным категориям без поштучно снятых элементов.
+    fn selected_scan_bytes(&self, scan: &SystemScan) -> u64 {
+        SystemCategory::ALL
+            .iter()
+            .map(|category| self.category_selected_bytes(scan, *category))
+            .fold(0_u64, u64::saturating_add)
+    }
+
+    fn selected_scan_files(&self, scan: &SystemScan) -> u64 {
+        SystemCategory::ALL
+            .iter()
+            .map(|category| self.category_selected_files(scan, *category))
+            .fold(0_u64, u64::saturating_add)
+    }
+}
+
+/// Переносит сохранённые фильтр возраста и исключения в состояние вкладки
+/// один раз — при первом открытии раздела.
+fn sync_system_config(app: &mut VideoDupesApp) {
+    if app.system.config_loaded {
+        return;
+    }
+    app.system.age_filter = AgeFilter::from_days(app.config.system_cleanup.min_age_days);
+    app.system.persistent_exclusions = app.config.system_cleanup.exclusions.clone();
+    app.system.config_loaded = true;
+}
+
+/// Сохраняет возрастной фильтр и исключения в `config.json`.
+fn persist_system_cleanup(app: &mut VideoDupesApp) {
+    app.config.system_cleanup.min_age_days = app.system.age_filter.days() as u8;
+    app.config.system_cleanup.exclusions = app.system.persistent_exclusions.clone();
+    if let Err(error) = crate::config::save(&app.config) {
+        app.system.status = Some((
+            format!("Не удалось сохранить настройки очистки: {error}"),
+            true,
+        ));
+    }
 }
 
 #[derive(Default)]
@@ -137,9 +227,10 @@ struct SystemUiActions {
     back_to_list: bool,
     relaunch_admin: bool,
     cancel_task: bool,
+    launch_disk_cleanup: bool,
 }
 
-pub(super) fn handle_scan_finished(app: &mut VideoDupesApp, scan: SystemScan) {
+pub(super) fn handle_scan_finished(app: &mut VideoDupesApp, scan: SystemScan) -> bool {
     let cancelled = app
         .system
         .cancel
@@ -151,8 +242,10 @@ pub(super) fn handle_scan_finished(app: &mut VideoDupesApp, scan: SystemScan) {
     } else {
         app.system.scan = Some(scan);
         app.system.dev_choices.clear();
+        app.system.unchecked_items.clear();
         app.play_sound(SoundEvent::ScanComplete);
     }
+    !cancelled
 }
 
 pub(super) fn handle_clean_finished(
@@ -176,6 +269,17 @@ pub(super) fn handle_clean_finished(
         ctx.request_repaint();
         return;
     }
+    if report.restore_point_failed {
+        let text = "Точка восстановления не создана (нужны права администратора и включённая защита системы). Очистка отменена, файлы не тронуты.".to_string();
+        app.system.last_report = Some(report);
+        app.system.status = Some((text.clone(), true));
+        app.set_status(text, true);
+        app.play_sound(SoundEvent::Warning);
+        start_system_scan(app, ctx, false, false);
+        return;
+    }
+    let freed_bytes = report.freed_bytes;
+    let freed_files = report.freed_files;
     app.system.last_report = Some(report);
     let now = ctx.input(|input| input.time);
     let after = system::disk_space(&app.system.locations.system_drive);
@@ -207,8 +311,13 @@ pub(super) fn handle_clean_finished(
     } else {
         String::new()
     };
+    let restore_note = if report.restore_point_created {
+        " Точка восстановления создана."
+    } else {
+        ""
+    };
     let text = format!(
-        "Очистка завершена: убрано с исходного места {} (файлов: {}); пропущено занятых системой: {}; защищено фильтром браузеров: {}; прочих ошибок: {}.{trash_note}",
+        "Очистка завершена: убрано с исходного места {} (файлов: {}); пропущено занятых системой: {}; защищено фильтром браузеров: {}; прочих ошибок: {}.{trash_note}{restore_note}",
         format_size(report.freed_bytes),
         report.freed_files,
         report.skipped_locked,
@@ -224,6 +333,16 @@ pub(super) fn handle_clean_finished(
         } else {
             SoundEvent::ActionSuccess
         },
+    );
+    app.queue_scan_toast(
+        ctx,
+        AppTab::System,
+        "ОЧИСТКА СИСТЕМЫ ЗАВЕРШЕНА",
+        format!(
+            "Освобождено: {} · файлов: {}",
+            format_size(freed_bytes),
+            freed_files
+        ),
     );
     // После очистки честно пересчитываем оставшееся в фоне (без разреза).
     start_system_scan(app, ctx, false, false);
@@ -256,12 +375,17 @@ pub(super) fn start_system_scan(
         app.system.show_dashboard = false;
     }
     let locations = app.system.locations.clone();
+    let options = SystemScanOptions {
+        age_filter: app.system.age_filter,
+        exclusions: app.system.persistent_exclusions.clone(),
+        detect_windows_old: true,
+        include_orphan_preview,
+    };
     let tx = app.tx.clone();
     let ctx = ctx.clone();
     ctx.request_repaint();
     std::thread::spawn(move || {
-        let scan =
-            system::scan_system_with_cancel_and_preview(&locations, cancel, include_orphan_preview);
+        let scan = system::scan_system_with_options(&locations, cancel, &options);
         let _ = tx.send(UiMessage::SystemScanFinished(Box::new(scan)));
         ctx.request_repaint();
     });
@@ -307,7 +431,8 @@ fn start_system_clean(app: &mut VideoDupesApp, ctx: &egui::Context) {
     let cancel = Arc::new(AtomicBool::new(false));
     app.system.cancel = Some(cancel.clone());
     let locations = app.system.locations.clone();
-    let build_dirs: Vec<PathBuf> = if selected[SystemCategory::DevCaches.index()] {
+    let build_dirs: Vec<PathBuf> = if selected.get(SystemCategory::DevCaches.index()) == Some(&true)
+    {
         app.system
             .scan
             .as_ref()
@@ -322,18 +447,25 @@ fn start_system_clean(app: &mut VideoDupesApp, ctx: &egui::Context) {
     } else {
         Vec::new()
     };
+    let options = CleanOptions {
+        age_filter: app.system.age_filter,
+        exclusions: app.system.persistent_exclusions.clone(),
+        excluded_items: app.system.unchecked_items.iter().cloned().collect(),
+        build_dirs,
+        create_restore_point: app.system.create_restore_point && system::is_elevated(),
+    };
     let tx = app.tx.clone();
     let ctx = ctx.clone();
     ctx.request_repaint();
     std::thread::spawn(move || {
-        let report =
-            system::clean_selected_with_build_dirs(&locations, &selected, &build_dirs, cancel);
+        let report = system::clean_selected_with_options(&locations, &selected, &options, cancel);
         let _ = tx.send(UiMessage::SystemCleanFinished(Box::new(report)));
         ctx.request_repaint();
     });
 }
 
 pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context) {
+    sync_system_config(app);
     let mut actions = SystemUiActions::default();
     // Первое открытие раздела очистки: сразу запускаем анализ, чтобы
     // пользователь видел реальные цифры и мог нажать «ОЧИСТИТЬ СИСТЕМУ».
@@ -354,14 +486,33 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
         }
     }
 
+    // Левая панель — та же геометрия, что у «УБОРКИ ХВОСТОВ» и «БИТЫХ ФАЙЛОВ».
+    egui::SidePanel::left("vd_system_settings")
+        .exact_width(LEFT_SIDEBAR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(BG)
+                .inner_margin(Margin::symmetric(14, 12)),
+        )
+        .show(ctx, |ui| {
+            show_sidebar(ui, app, &mut actions);
+        });
+
     egui::CentralPanel::default()
         .frame(
             Frame::new()
                 .fill(BG)
-                .inner_margin(Margin::symmetric(22, 14)),
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 0,
+                    bottom: 16,
+                }),
         )
         .show(ctx, |ui| {
-            app.show_workspace_tabs(ui, ctx);
+            render_center_subtab_bar(app, ui, ctx);
             // Заголовок раздела в том же строгом стиле, что и «КОНФИГУРАЦИЯ».
             ui.horizontal(|ui| {
                 let (bar, _) = ui.allocate_exact_size(vec2(3.0, 34.0), Sense::hover());
@@ -373,7 +524,7 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
                     ui.label(RichText::new("СИСТЕМА").size(18.0).color(WHITE).strong());
                     ui.label(
                         RichText::new("БЕЗОПАСНАЯ ОЧИСТКА СИСТЕМНОГО ДИСКА  //  ТОЛЬКО ПЕРЕЧИСЛЕННЫЕ КАТЕГОРИИ")
-                            .size(9.6)
+                            .size(11.5)
                             .color(MUTED),
                     );
                 });
@@ -388,56 +539,31 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
             ui.add_space(10.0);
             show_system_charts(ui, app, now);
 
-            let full_size = vec2(ui.available_width(), ui.available_height());
-            let sidebar_w = 348.0_f32.min((full_size.x * 0.38).max(280.0));
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                let start = ui.cursor().min;
-                let side_rect = Rect::from_min_size(start, vec2(sidebar_w, full_size.y));
-                {
-                    let painter = ui.painter();
-                    painter.rect_filled(side_rect, CornerRadius::ZERO, CARD);
-                    painter.rect_stroke(
-                        side_rect,
-                        CornerRadius::ZERO,
-                        Stroke::new(1.0_f32, CARD_BORDER),
-                        egui::StrokeKind::Inside,
-                    );
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            if let Some(outcome) = app.system.outcome {
+                if app.system.show_dashboard {
+                    show_results_dashboard(ui, &outcome, &mut actions);
+                } else {
+                    let elapsed = ((now - outcome.started) as f32).max(0.0);
+                    show_matrix_animation(ui, &outcome, elapsed, &mut actions);
                 }
-                ui.allocate_ui_with_layout(
-                    vec2(sidebar_w, full_size.y),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_min_size(vec2(sidebar_w, full_size.y));
-                        ui.set_max_size(vec2(sidebar_w, full_size.y));
-                        show_sidebar(ui, app, sidebar_w, full_size.y, &mut actions);
-                    },
-                );
-                ui.add_space(14.0);
-                let central_w = (full_size.x - sidebar_w - 14.0).max(240.0);
-                ui.allocate_ui_with_layout(
-                    vec2(central_w, full_size.y),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_width(central_w);
-                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                        if let Some(outcome) = app.system.outcome {
-                            if app.system.show_dashboard {
-                                show_results_dashboard(ui, &outcome, &mut actions);
-                            } else {
-                                let elapsed = ((now - outcome.started) as f32).max(0.0);
-                                show_matrix_animation(ui, &outcome, elapsed, &mut actions);
-                            }
-                        } else {
-                            if app.system.is_busy() {
-                                show_system_progress(ui, app, &mut actions);
-                                ui.add_space(10.0);
-                            }
-                            show_categories(ui, app, &mut actions);
-                        }
-                    },
-                );
-            });
+            } else {
+                if app.system.is_busy() {
+                    show_system_progress(ui, app, &mut actions);
+                    ui.add_space(10.0);
+                }
+                if let Some(bytes) = app
+                    .system
+                    .scan
+                    .as_ref()
+                    .map(|scan| scan.windows_old_bytes)
+                    .filter(|bytes| *bytes > 0)
+                {
+                    show_windows_old_banner(ui, bytes, &mut actions);
+                    ui.add_space(10.0);
+                }
+                show_categories(ui, app, &mut actions);
+            }
         });
 
     if actions.skip_animation {
@@ -452,6 +578,12 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
     }
     if actions.toggle_protection {
         app.system.protect_browsers = !app.system.protect_browsers;
+    }
+    if actions.launch_disk_cleanup {
+        if let Err(error) = system::launch_disk_cleanup() {
+            app.system.status = Some((error, true));
+            app.play_sound(SoundEvent::Warning);
+        }
     }
     if actions.refresh_locations {
         let mut refreshed = SystemLocations::detect();
@@ -493,15 +625,15 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
             .iter()
             .filter(|category| app.system.selected[category.index()])
             .map(|category| {
-                let scan = app
-                    .system
-                    .scan
-                    .as_ref()
-                    .map(|scan| scan.category(*category));
+                let scan = app.system.scan.as_ref();
                 (
                     *category,
-                    scan.map_or(0, |scan| scan.bytes),
-                    scan.map_or(0, |scan| scan.files),
+                    scan.map_or(0, |scan| {
+                        app.system.category_selected_bytes(scan, *category)
+                    }),
+                    scan.map_or(0, |scan| {
+                        app.system.category_selected_files(scan, *category)
+                    }),
                 )
             })
             .collect();
@@ -556,8 +688,8 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
             );
             ui.add_space(3.0);
             ui.label(
-                RichText::new("Будут обработаны только файлы внутри перечисленных безопасных папок. Файлы, занятые системой или драйвером, будут молча пропущены и попадут в итоговый отчёт. Прежние категории удаляются безвозвратно, новая категория перемещается в корзину Windows.")
-                    .size(11.0)
+                RichText::new("Будут обработаны только файлы внутри перечисленных безопасных папок. Файлы, занятые системой или драйвером, будут молча пропущены и попадут в итоговый отчёт. Все категории, кроме «Тяжёлые кэши разработки, шейдеров и лаунчеров», удаляются безвозвратно; эта категория перемещается в корзину Windows.")
+                    .size(12.8)
                     .color(MUTED),
             );
             ui.add_space(8.0);
@@ -569,7 +701,7 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
                         format_size(*bytes),
                         files
                     ))
-                    .size(11.0)
+                    .size(12.8)
                     .color(TEXT),
                 );
             }
@@ -580,13 +712,13 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("КЭШИ РАЗРАБОТКИ, ШЕЙДЕРОВ И ЛАУНЧЕРОВ: перечисленные кэши и отмеченные ниже каталоги сборки будут перемещены в корзину Windows. Папки из списка «ТОЛЬКО ПРЕДПРОСМОТР» не удаляются никогда.")
-                        .size(10.2)
+                        .size(12.0)
                         .color(Color32::from_rgb(210, 150, 120)),
                 );
                 if chosen_build.is_empty() {
                     ui.label(
                         RichText::new("Каталоги сборки не отмечены вручную — очистятся только перечисленные кэши.")
-                            .size(10.0)
+                            .size(12.0)
                             .color(MUTED),
                     );
                 } else {
@@ -598,7 +730,7 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
                                 format_size(candidate.bytes),
                                 candidate.files
                             ))
-                            .size(10.0)
+                            .size(12.0)
                             .color(TEXT),
                         );
                     }
@@ -612,41 +744,41 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
                         format_size(total_bytes),
                         total_files
                     ))
-                    .size(11.0)
+                    .size(12.8)
                     .color(ACCENT_BRIGHT)
                     .strong(),
                 );
             } else {
                 ui.label(
                     RichText::new("Анализ ещё не выполнялся — объём будет подсчитан непосредственно перед очисткой.")
-                        .size(10.5)
+                        .size(12.0)
                         .color(MUTED),
                 );
             }
             if app.system.protect_browsers {
                 ui.label(
                     RichText::new("🛡 Защита данных браузеров включена: профили, пароли, куки и кэш браузеров исключены из очистки.")
-                        .size(10.2)
+                        .size(12.0)
                         .color(Color32::from_rgb(128, 208, 160)),
                 );
             } else {
                 ui.label(
                     RichText::new("🛡 Базовый белый список путей всё равно блокирует профили браузеров и файлы Login Data, Cookies, Web Data, Local State.")
-                        .size(10.2)
+                        .size(12.0)
                         .color(Color32::from_rgb(210, 150, 120)),
                 );
             }
             if chosen.iter().any(|(category, _, _)| *category == SystemCategory::WindowsUpdate) {
                 ui.label(
                     RichText::new("Кэш обновлений: безопасно, очищает только скачанные установщики; при необходимости они загрузятся снова.")
-                        .size(10.2)
+                        .size(12.0)
                         .color(MUTED),
                 );
             }
             if chosen.iter().any(|(category, _, _)| *category == SystemCategory::RecycleBin) {
                 ui.label(
                     RichText::new("Корзина: файлы будут удалены безвозвратно, минуя корзину Windows.")
-                        .size(10.2)
+                        .size(12.0)
                         .color(Color32::from_rgb(210, 150, 120)),
                 );
             }
@@ -680,17 +812,12 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
 // Левая панель
 // ---------------------------------------------------------------------------
 
-fn show_sidebar(
-    ui: &mut Ui,
-    app: &mut VideoDupesApp,
-    width: f32,
-    height: f32,
-    actions: &mut SystemUiActions,
-) {
+fn show_sidebar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiActions) {
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-    let inner = vec2((width - 28.0).max(80.0), (height - 24.0).max(80.0));
+    let available = ui.available_size();
+    let inner = vec2(available.x.max(80.0), available.y.max(80.0));
     Frame::new()
-        .inner_margin(Margin::symmetric(14, 12))
+        .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(inner, Layout::bottom_up(Align::LEFT), |ui| {
                 ui.set_width(inner.x);
@@ -705,7 +832,8 @@ fn show_sidebar(
                     .scan
                     .as_ref()
                     .map_or(0, |scan| {
-                        scan.selected_bytes(&app.system.selected)
+                        app.system
+                            .selected_scan_bytes(scan)
                             .saturating_add(app.system.selected_build_bytes(scan))
                     });
                 let can_clean = scan_ready && any_selected && !busy && !has_outcome;
@@ -740,7 +868,7 @@ fn show_sidebar(
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("Файлы, занятые системой, и данные браузеров не затрагиваются.")
-                        .size(8.8)
+                        .size(11.5)
                         .color(Color32::from_rgb(104, 104, 116)),
                 );
                 ui.add_space(10.0);
@@ -754,6 +882,11 @@ fn show_sidebar(
                         .max_height(ui.available_height())
                         .show(ui, |ui| {
                             restore_content_visuals(ui);
+                            // Жёстко ограничиваем отрисовку содержимого
+                            // видимой областью прокрутки: так обрезанные
+                            // глифы не выглядывают из-за левой кромки.
+                            let clip = ui.clip_rect().intersect(ui.max_rect());
+                            ui.set_clip_rect(clip);
                             ui.set_width(inner.x);
                             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
@@ -769,15 +902,47 @@ fn show_sidebar(
                             ui.add_space(5.0);
                             ui.label(
                                 RichText::new("Исключает профили, пароли, куки и кэш Chrome, Edge, Yandex, Firefox, Opera, Brave")
-                                    .size(9.3)
+                                    .size(11.5)
                                     .color(MUTED),
                             );
                             if !app.system.protect_browsers {
                                 ui.add_space(3.0);
                                 ui.label(
                                     RichText::new("Базовый белый список путей всё равно блокирует известные профили браузеров.")
-                                        .size(9.0)
+                                        .size(11.5)
                                         .color(Color32::from_rgb(214, 128, 134)),
+                                );
+                            }
+                            ui.add_space(10.0);
+                            if let Some(new_filter) =
+                                age_filter_selector(ui, app.system.age_filter, inner.x, busy)
+                            {
+                                if new_filter != app.system.age_filter {
+                                    app.system.age_filter = new_filter;
+                                    persist_system_cleanup(app);
+                                    app.system.scan = None;
+                                    app.system.unchecked_items.clear();
+                                    app.system.status = Some((
+                                        "Фильтр возраста изменён. Пересчитываю категории…"
+                                            .to_string(),
+                                        false,
+                                    ));
+                                    actions.start_scan = true;
+                                    actions.include_orphan_preview = false;
+                                }
+                            }
+                            if system::is_elevated() {
+                                ui.add_space(8.0);
+                                ui.add_enabled(
+                                    !busy,
+                                    egui::Checkbox::new(
+                                        &mut app.system.create_restore_point,
+                                        RichText::new(
+                                            "Создать точку восстановления перед очисткой",
+                                        )
+                                        .size(11.5)
+                                        .color(TEXT),
+                                    ),
                                 );
                             }
                             ui.add_space(10.0);
@@ -802,14 +967,14 @@ fn show_sidebar(
                             if busy {
                                 ui.add_space(8.0);
                                 ui.horizontal(|ui| {
-                                    ui.add(egui::Spinner::new().size(13.0));
+                                    ui.add(egui::Spinner::new().size(14.5));
                                     ui.label(
                                         RichText::new(if app.system.scanning {
                                             "ИДЁТ АНАЛИЗ…"
                                         } else {
                                             "ИДЁТ ОЧИСТКА…"
                                         })
-                                        .size(10.2)
+                                        .size(12.0)
                                         .color(ACCENT_BRIGHT)
                                         .strong(),
                                     );
@@ -818,7 +983,7 @@ fn show_sidebar(
                             if let Some((text, error)) = app.system.status.as_ref() {
                                 ui.add_space(5.0);
                                 ui.label(
-                                    RichText::new(text).size(9.8).color(if *error {
+                                    RichText::new(text).size(12.0).color(if *error {
                                         Color32::from_rgb(222, 150, 130)
                                     } else {
                                         TEXT
@@ -828,11 +993,111 @@ fn show_sidebar(
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new("Обход идёт только по перечисленным безопасным папкам, без перехода по ссылкам и точкам повторной обработки.")
-                                    .size(8.8)
+                                    .size(11.5)
                                     .color(Color32::from_rgb(100, 100, 112)),
                             );
                             ui.add_space(2.0);
                         });
+                });
+            });
+        });
+}
+
+/// Компактный селектор возраста файлов: четыре быстрых пилюли.
+fn age_filter_selector(
+    ui: &mut Ui,
+    current: AgeFilter,
+    width: f32,
+    busy: bool,
+) -> Option<AgeFilter> {
+    let mut chosen = None;
+    ui.set_width(width);
+    ui.label(
+        RichText::new("ФИЛЬТР ВОЗРАСТА ФАЙЛОВ")
+            .size(11.5)
+            .color(MUTED)
+            .strong(),
+    );
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for filter in AgeFilter::ALL {
+            let active = filter == current;
+            let text =
+                RichText::new(filter.label())
+                    .size(10.8)
+                    .color(if active { WHITE } else { TEXT });
+            let button = egui::Button::new(text)
+                .fill(if active {
+                    Color32::from_rgb(112, 20, 30)
+                } else {
+                    Color32::from_rgb(20, 20, 26)
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active { ACCENT_BRIGHT } else { CARD_BORDER },
+                ))
+                .corner_radius(CornerRadius::same(2));
+            if ui.add_enabled(!busy, button).clicked() {
+                chosen = Some(filter);
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "Применяется к TEMP и волатильным кэшам: файлы свежее выбранного срока не затрагиваются.",
+        )
+        .size(10.8)
+        .color(MUTED),
+    );
+    chosen
+}
+
+/// Баннер найденного `C:\Windows.old`. Приложение показывает размер и
+/// предлагает штатную очистку диска Windows; сам каталог не удаляется.
+fn show_windows_old_banner(ui: &mut Ui, bytes: u64, actions: &mut SystemUiActions) {
+    Frame::new()
+        .fill(Color32::from_rgb(28, 22, 15))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(122, 84, 40)))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "ОБНАРУЖЕН C:\\Windows.old — {}",
+                            format_size(bytes)
+                        ))
+                        .size(13.5)
+                        .color(Color32::from_rgb(242, 190, 110))
+                        .strong(),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Старый снимок Windows занимает место. Приложение не удаляет его автоматически — используйте штатную очистку диска Windows.",
+                        )
+                        .size(11.5)
+                        .color(TEXT),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if cut_button_sized(
+                        ui,
+                        "ЗАПУСТИТЬ ОЧИСТКУ ДИСКА WINDOWS",
+                        Some(300.0_f32.min(ui.available_width())),
+                        ACCENT,
+                        WHITE,
+                        true,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.launch_disk_cleanup = true;
+                    }
                 });
             });
         });
@@ -871,7 +1136,7 @@ fn admin_card(ui: &mut Ui, elevated: bool, width: f32) -> bool {
                         } else {
                             "ПРАВА: ПОЛЬЗОВАТЕЛЬ"
                         })
-                        .size(12.0)
+                        .size(13.5)
                         .color(if elevated {
                             Color32::from_rgb(158, 232, 190)
                         } else {
@@ -885,7 +1150,7 @@ fn admin_card(ui: &mut Ui, elevated: bool, width: f32) -> bool {
                         } else {
                             "Очистка идёт по профилю пользователя; системные файлы будут пропущены."
                         })
-                        .size(8.8)
+                        .size(11.5)
                         .color(MUTED),
                     );
                     if !elevated {
@@ -919,7 +1184,7 @@ fn volume_card(ui: &mut Ui, app: &VideoDupesApp) {
             ui.set_width(ui.available_width());
             let head = section_plate(ui, "СИСТЕМНЫЙ ТОМ");
             let painter = ui.painter();
-            let drive_galley = painter.layout_no_wrap(drive, FontId::proportional(13.0), WHITE);
+            let drive_galley = painter.layout_no_wrap(drive, FontId::proportional(14.5), WHITE);
             painter.galley(
                 pos2(
                     head.right() - 12.0 - drive_galley.size().x,
@@ -941,7 +1206,7 @@ fn volume_card(ui: &mut Ui, app: &VideoDupesApp) {
                                 .strong(),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new("СВОБОДНО").size(8.8).color(MUTED));
+                            ui.label(RichText::new("СВОБОДНО").size(11.5).color(MUTED));
                         });
                     });
                     ui.add_space(6.0);
@@ -979,7 +1244,7 @@ fn volume_card(ui: &mut Ui, app: &VideoDupesApp) {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("ЗАНЯТО {}", format_size(used)))
-                                .size(9.4)
+                                .size(11.5)
                                 .color(TEXT),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -990,7 +1255,7 @@ fn volume_card(ui: &mut Ui, app: &VideoDupesApp) {
                             };
                             ui.label(
                                 RichText::new(format!("{percent:.0}%"))
-                                    .size(9.4)
+                                    .size(11.5)
                                     .color(if percent > 90.0 { ACCENT_BRIGHT } else { MUTED })
                                     .strong(),
                             );
@@ -999,7 +1264,7 @@ fn volume_card(ui: &mut Ui, app: &VideoDupesApp) {
                     ui.add_space(3.0);
                     ui.label(
                         RichText::new(format!("ВСЕГО НА ТОМЕ: {}", format_size(total)))
-                            .size(9.0)
+                            .size(11.5)
                             .color(MUTED),
                     );
                 });
@@ -1049,8 +1314,8 @@ fn browser_protection_toggle(ui: &mut Ui, enabled: bool) -> bool {
     painter.text(
         pos2(rect.left() + 14.0, rect.top() + 19.0),
         Align2::LEFT_CENTER,
-        "🛡 НЕ ТРОГАТЬ ДАННЫЕ БРАУЗЕРОВ",
-        FontId::proportional(11.4),
+        "🛡 НЕ ТРОГАТЬ БРАУЗЕРЫ",
+        FontId::proportional(13.5),
         main,
     );
     painter.text(
@@ -1061,14 +1326,16 @@ fn browser_protection_toggle(ui: &mut Ui, enabled: bool) -> bool {
         } else {
             "● ЗАЩИТА ОТКЛЮЧЕНА"
         },
-        FontId::proportional(9.2),
+        FontId::proportional(11.5),
         status,
     );
     let pill_text = if enabled { "ВКЛ" } else { "ВЫКЛ" };
-    let pill_galley = painter.layout_no_wrap(pill_text.to_owned(), FontId::proportional(8.8), main);
+    let pill_galley =
+        painter.layout_no_wrap(pill_text.to_owned(), FontId::proportional(11.5), main);
+    let pill_w = pill_galley.size().x + 16.0;
     let pill = Rect::from_center_size(
-        pos2(rect.right() - 24.0, rect.center().y),
-        vec2(pill_galley.size().x + 16.0, 20.0),
+        pos2(rect.right() - 10.0 - pill_w / 2.0, rect.center().y),
+        vec2(pill_w, 20.0),
     );
     painter.rect_filled(
         pill,
@@ -1173,7 +1440,7 @@ fn big_clean_button(
         pos2(rect.center().x, rect.center().y + 13.0),
         Align2::CENTER_CENTER,
         sub,
-        FontId::proportional(8.4),
+        FontId::proportional(10.4),
         if enabled {
             Color32::from_rgb(255, 214, 216)
         } else {
@@ -1273,7 +1540,7 @@ fn system_analysis_button(
             );
         }
         let galley =
-            painter.layout_no_wrap(label.to_string(), FontId::proportional(13.0), text_color);
+            painter.layout_no_wrap(label.to_string(), FontId::proportional(14.5), text_color);
         let position = rect.center() - galley.size() / 2.0 + vec2(1.0, 0.0);
         // Двойная отрисовка со сдвигом даёт плотный жирный штрих без
         // отдельного жирного шрифта.
@@ -1313,7 +1580,7 @@ fn show_system_progress(ui: &mut Ui, app: &VideoDupesApp, actions: &mut SystemUi
                         } else {
                             "АНАЛИЗ СИСТЕМЫ"
                         })
-                        .size(12.5)
+                        .size(14.0)
                         .color(WHITE)
                         .strong(),
                     );
@@ -1323,7 +1590,7 @@ fn show_system_progress(ui: &mut Ui, app: &VideoDupesApp, actions: &mut SystemUi
                         } else {
                             "Идёт фоновая работа. Остановить можно в любой момент."
                         })
-                        .size(10.0)
+                        .size(12.0)
                         .color(MUTED),
                     );
                 });
@@ -1367,11 +1634,13 @@ fn show_system_charts(ui: &mut Ui, app: &mut VideoDupesApp, now: f64) {
         charts::card(ui, |ui| {
             ui.set_width(ui.available_width());
             let total = scan.total_bytes();
-            let selected_bytes = scan
-                .selected_bytes(&selected)
+            let selected_bytes = app
+                .system
+                .selected_scan_bytes(scan)
                 .saturating_add(app.system.selected_build_bytes(scan));
-            let selected_files = scan
-                .selected_files(&selected)
+            let selected_files = app
+                .system
+                .selected_scan_files(scan)
                 .saturating_add(app.system.selected_build_files(scan));
             ui.horizontal(|ui| {
                 charts::caption(
@@ -1385,7 +1654,7 @@ fn show_system_charts(ui: &mut Ui, app: &mut VideoDupesApp, now: f64) {
                             format_size(selected_bytes),
                             group_digits(selected_files)
                         ))
-                        .size(9.5)
+                        .size(11.5)
                         .color(if selected_bytes > 0 {
                             ACCENT_BRIGHT
                         } else {
@@ -1505,7 +1774,7 @@ fn show_system_charts(ui: &mut Ui, app: &mut VideoDupesApp, now: f64) {
                         .rect_filled(marker, CornerRadius::same(1), color);
                     ui.label(
                         RichText::new(format!("{label}: {value}"))
-                            .size(9.2)
+                            .size(11.5)
                             .color(TEXT),
                     );
                     ui.add_space(10.0);
@@ -1549,19 +1818,19 @@ fn show_dev_category_contents(
     ui.add_space(6.0);
     ui.label(
         RichText::new("КОРНИ РАЗРАБОТКИ — ВЫБРАННЫЕ ВАМИ ПАПКИ")
-            .size(8.8)
+            .size(11.5)
             .color(MUTED)
             .strong(),
     );
     ui.label(
         RichText::new("Список отдельный от медиа-фильтров. Внутри ищутся только node_modules, target (только при Cargo.toml рядом/выше в пределах корня), .gradle, __pycache__ и .venv.")
-            .size(9.2)
+            .size(11.5)
             .color(MUTED),
     );
     if app.system.locations.dev_roots.is_empty() {
         ui.label(
             RichText::new("Корни не добавлены — каталоги сборки искаться не будут. Добавьте папку с проектами.")
-                .size(9.4)
+                .size(11.5)
                 .color(TEXT),
         );
     } else {
@@ -1570,12 +1839,12 @@ fn show_dev_category_contents(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("• {}", root.display()))
-                        .size(9.4)
+                        .size(11.5)
                         .color(TEXT),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add_enabled(!busy, egui::Button::new(RichText::new("УБРАТЬ").size(8.6)))
+                        .add_enabled(!busy, egui::Button::new(RichText::new("УБРАТЬ").size(10.6)))
                         .clicked()
                     {
                         remove = Some(index);
@@ -1593,14 +1862,18 @@ fn show_dev_category_contents(
     if ui
         .add_enabled(
             !busy,
-            egui::Button::new(RichText::new("＋ ДОБАВИТЬ ПАПКУ…").size(9.4)),
+            egui::Button::new(RichText::new("＋ ДОБАВИТЬ ПАПКУ…").size(11.5)),
         )
         .clicked()
     {
-        if let Some(folder) = rfd::FileDialog::new()
-            .set_title("Выберите папку с проектами для поиска каталогов сборки")
-            .pick_folder()
-        {
+        let system_drive = [app.system.locations.system_drive.clone()];
+        let dev_roots = app.system.locations.dev_roots.clone();
+        if let Some(folder) = pick_folder_for_drive(
+            "Выберите папку с проектами для поиска каталогов сборки",
+            &system_drive,
+            app.last_clicked_drive.as_deref(),
+            &dev_roots,
+        ) {
             if !system::is_valid_dev_root(&folder) {
                 app.system.status = Some((
                     "Эта папка защищена (диск, система, профиль/AppData целиком, ссылка) и не может быть корнем разработки."
@@ -1640,7 +1913,7 @@ fn show_dev_category_contents(
     let Some(scan) = scan else {
         ui.label(
             RichText::new("Запустите анализ, чтобы увидеть кандидатов. Тяжёлый предпросмотр осиротевших папок выполняется только по кнопке «АНАЛИЗИРОВАТЬ СИСТЕМУ».")
-                .size(9.4)
+                .size(11.5)
                 .color(MUTED),
         );
         return;
@@ -1651,14 +1924,14 @@ fn show_dev_category_contents(
             "КАНДИДАТЫ СБОРКИ ({}): ОТМЕЧАЙТЕ ВРУЧНУЮ — ПО УМОЛЧАНИЮ НЕ ОТМЕЧЕНЫ",
             scan.dev_build_candidates.len()
         ))
-        .size(8.8)
+        .size(11.5)
         .color(MUTED)
         .strong(),
     );
     if scan.dev_build_candidates.is_empty() {
         ui.label(
             RichText::new("Подходящих каталогов сборки в выбранных корнях не найдено.")
-                .size(9.4)
+                .size(11.5)
                 .color(MUTED),
         );
     } else {
@@ -1669,7 +1942,7 @@ fn show_dev_category_contents(
                     let checkbox = ui.add_enabled(!busy, egui::Checkbox::new(&mut checked, ""));
                     ui.label(
                         RichText::new(format_size(candidate.bytes))
-                            .size(9.8)
+                            .size(12.0)
                             .color(ACCENT_BRIGHT)
                             .strong(),
                     );
@@ -1679,7 +1952,7 @@ fn show_dev_category_contents(
                             group_digits(candidate.files),
                             format_activity(candidate.last_activity)
                         ))
-                        .size(9.2)
+                        .size(11.5)
                         .color(TEXT),
                     );
                     ui.label(
@@ -1688,7 +1961,7 @@ fn show_dev_category_contents(
                             candidate.kind.label(),
                             candidate.path.display()
                         ))
-                        .size(9.0)
+                        .size(11.5)
                         .color(MUTED),
                     );
                     checkbox
@@ -1705,7 +1978,7 @@ fn show_dev_category_contents(
     }
     ui.label(
         RichText::new("Отмеченные каталоги сборки переносятся в корзину Windows пофайлово; заблокированные файлы остаются, их папки не удаляются. Ничего не отмечено — каталоги сборки не трогаются.")
-            .size(9.0)
+            .size(11.5)
             .color(MUTED),
     );
 
@@ -1714,25 +1987,25 @@ fn show_dev_category_contents(
         RichText::new(
             "ТОЛЬКО ПРЕДПРОСМОТР — КРУПНЫЕ НЕАКТИВНЫЕ ПАПКИ В %LOCALAPPDATA% / %APPDATA%",
         )
-        .size(8.8)
+        .size(11.5)
         .color(Color32::from_rgb(242, 190, 110))
         .strong(),
     );
     ui.label(
         RichText::new("Приложение никогда не удаляет эти папки и не включает их в очистку по одному чекбоксу категории. Проверяйте вручную.")
-            .size(9.2)
+            .size(11.5)
             .color(MUTED),
     );
     if !scan.orphan_preview_scanned {
         ui.label(
             RichText::new("Предпросмотр ещё не выполнялся: он запускается только явной кнопкой «АНАЛИЗИРОВАТЬ СИСТЕМУ» в фоне и не тормозит открытие раздела.")
-                .size(9.0)
+                .size(11.5)
                 .color(MUTED),
         );
     } else if scan.orphan_preview.is_empty() {
         ui.label(
             RichText::new("Подходящих кандидатов нет: крупных давно неактивных папок без признаков установленных приложений не найдено.")
-                .size(9.2)
+                .size(11.5)
                 .color(MUTED),
         );
     } else {
@@ -1740,7 +2013,7 @@ fn show_dev_category_contents(
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format_size(orphan.bytes))
-                        .size(9.8)
+                        .size(12.0)
                         .color(Color32::from_rgb(242, 190, 110))
                         .strong(),
                 );
@@ -1751,18 +2024,18 @@ fn show_dev_category_contents(
                         orphan.age_days,
                         format_activity(orphan.last_activity)
                     ))
-                    .size(9.2)
+                    .size(11.5)
                     .color(TEXT),
                 );
                 ui.label(
                     RichText::new(format!("— {}", orphan.path.display()))
-                        .size(9.0)
+                        .size(11.5)
                         .color(MUTED),
                 );
             });
             ui.label(
                 RichText::new(format!("   {}", orphan.reason))
-                    .size(9.0)
+                    .size(11.5)
                     .color(MUTED),
             );
         }
@@ -1770,9 +2043,28 @@ fn show_dev_category_contents(
     ui.add_space(4.0);
     ui.label(
         RichText::new("Отмеченная категория очищает только перечисленные ниже кэши шейдеров и лаунчеров (перенос в корзину). Закрытые/заблокированные файлы пропускаются.")
-            .size(9.0)
+            .size(11.5)
             .color(MUTED),
     );
+}
+
+/// Короткий путь элемента: с префиксами `%LOCALAPPDATA%` / `%APPDATA%` /
+/// `%ProgramData%` вместо длинного профиля пользователя.
+fn short_entry_path(path: &std::path::Path, locations: &SystemLocations) -> String {
+    let env_roots = [
+        (&locations.local_app_data, "%LOCALAPPDATA%\\"),
+        (&locations.roaming_app_data, "%APPDATA%\\"),
+        (&locations.program_data, "%ProgramData%\\"),
+    ];
+    for (root, prefix) in env_roots {
+        if let Ok(relative) = path.strip_prefix(root) {
+            return format!("{prefix}{}", relative.display());
+        }
+    }
+    if let Ok(relative) = path.strip_prefix(&locations.system_drive) {
+        return relative.display().to_string();
+    }
+    path.display().to_string()
 }
 
 fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiActions) {
@@ -1780,7 +2072,7 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("КАТЕГОРИИ ОЧИСТКИ")
-                .size(13.0)
+                .size(14.5)
                 .color(WHITE)
                 .strong(),
         );
@@ -1791,13 +2083,15 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                 } else {
                     "ИДЁТ ОЧИСТКА…"
                 };
-                ui.label(RichText::new(text).size(10.0).color(ACCENT_BRIGHT).strong());
+                ui.label(RichText::new(text).size(12.0).color(ACCENT_BRIGHT).strong());
             } else if let Some(scan) = app.system.scan.as_ref() {
-                let selected_bytes = scan
-                    .selected_bytes(&app.system.selected)
+                let selected_bytes = app
+                    .system
+                    .selected_scan_bytes(scan)
                     .saturating_add(app.system.selected_build_bytes(scan));
-                let selected_files = scan
-                    .selected_files(&app.system.selected)
+                let selected_files = app
+                    .system
+                    .selected_scan_files(scan)
                     .saturating_add(app.system.selected_build_files(scan));
                 ui.label(
                     RichText::new(format!(
@@ -1807,14 +2101,14 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                         format_size(selected_bytes),
                         group_digits(selected_files),
                     ))
-                    .size(10.0)
+                    .size(12.0)
                     .color(TEXT)
                     .strong(),
                 );
             } else {
                 ui.label(
                     RichText::new("НАЖМИТЕ «АНАЛИЗИРОВАТЬ СИСТЕМУ»")
-                        .size(9.6)
+                        .size(11.5)
                         .color(MUTED),
                 );
             }
@@ -1829,6 +2123,10 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
         .max_height((available_height - 2.0).max(120.0))
         .show(ui, |ui| {
             restore_content_visuals(ui);
+            // Не даём содержимому и обрезанным глифам выглядывать за левую
+            // границу центральной области прокрутки.
+            let clip = ui.clip_rect().intersect(ui.max_rect());
+            ui.set_clip_rect(clip);
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
 
@@ -1935,14 +2233,15 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                 painter.galley(title_pos, title_galley, title_color);
 
                 let dev_category = category == SystemCategory::DevCaches;
-                let badge_color = if dev_category {
+                let cautious = category.cautious();
+                let badge_color = if cautious {
                     Color32::from_rgb(242, 190, 110)
                 } else {
                     Color32::from_rgb(118, 214, 156)
                 };
                 let badge_galley = painter.layout_no_wrap(
-                    if dev_category { "ОСТОРОЖНО" } else { "БЕЗОПАСНО" }.to_owned(),
-                    FontId::proportional(8.2),
+                    if cautious { "ОСТОРОЖНО" } else { "БЕЗОПАСНО" }.to_owned(),
+                    FontId::proportional(10.2),
                     badge_color,
                 );
                 let badge_rect = Rect::from_min_size(
@@ -1952,7 +2251,7 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                 painter.rect_filled(
                     badge_rect,
                     CornerRadius::same(2),
-                    if dev_category {
+                    if cautious {
                         Color32::from_rgb(42, 29, 17)
                     } else {
                         Color32::from_rgb(15, 38, 27)
@@ -1963,7 +2262,7 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                     CornerRadius::same(2),
                     Stroke::new(
                         1.0_f32,
-                        if dev_category {
+                        if cautious {
                             Color32::from_rgb(122, 84, 40)
                         } else {
                             Color32::from_rgb(38, 96, 64)
@@ -2004,7 +2303,7 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                     pos2(rect.right() - 42.0, rect.center().y + 11.0),
                     Align2::RIGHT_CENTER,
                     files_text,
-                    FontId::proportional(9.4),
+                    FontId::proportional(11.5),
                     MUTED,
                 );
                 painter.text(
@@ -2038,7 +2337,7 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
-                            ui.label(RichText::new(category.safety()).size(10.4).color(TEXT));
+                            ui.label(RichText::new(category.safety()).size(12.0).color(TEXT));
                             if category == SystemCategory::DevCaches {
                                 show_dev_category_contents(
                                     ui,
@@ -2050,14 +2349,14 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new("ПУТИ ОЧИСТКИ")
-                                    .size(8.8)
+                                    .size(11.5)
                                     .color(MUTED)
                                     .strong(),
                             );
                             for folder in app.system.locations.folders(category) {
                                 ui.label(
                                     RichText::new(format!("• {}", folder.display()))
-                                        .size(9.6)
+                                        .size(11.5)
                                         .color(Color32::from_rgb(118, 118, 132)),
                                 );
                             }
@@ -2066,55 +2365,108 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                                 if category == SystemCategory::RecycleBin {
                                     ui.label(
                                         RichText::new("Состав корзины скрыт оболочкой Windows; показан только суммарный объём.")
-                                            .size(9.4)
+                                            .size(11.5)
                                             .color(MUTED),
                                     );
                                 } else if scan.top_files.is_empty() {
                                     ui.label(
                                         RichText::new("Подходящих файлов не найдено.")
-                                            .size(9.4)
+                                            .size(11.5)
                                             .color(MUTED),
                                     );
                                 } else {
                                     ui.label(
                                         RichText::new(format!(
-                                            "КРУПНЕЙШИЕ ФАЙЛЫ ПЕРЕД ОЧИСТКОЙ ({} из {})",
+                                            "КРУПНЕЙШИЕ ЭЛЕМЕНТЫ ПЕРЕД ОЧИСТКОЙ ({} из {}): СНИМИТЕ ГАЛОЧКУ, ЧТОБЫ НЕ УДАЛЯТЬ",
                                             scan.top_files.len(),
                                             scan.files
                                         ))
-                                        .size(8.8)
+                                        .size(11.5)
                                         .color(MUTED)
                                         .strong(),
                                     );
                                     for entry in &scan.top_files {
+                                        let excluded = system::is_excluded_path(
+                                            &app.system.persistent_exclusions,
+                                            &entry.path,
+                                        );
+                                        let mut checked = !excluded
+                                            && !app.system.unchecked_items.contains(&entry.path);
                                         ui.horizontal_wrapped(|ui| {
+                                            let response = ui.add_enabled(
+                                                !busy && !excluded,
+                                                egui::Checkbox::new(&mut checked, ""),
+                                            );
+                                            if response.changed() {
+                                                if checked {
+                                                    app.system
+                                                        .unchecked_items
+                                                        .remove(&entry.path);
+                                                } else {
+                                                    app.system
+                                                        .unchecked_items
+                                                        .insert(entry.path.clone());
+                                                }
+                                            }
                                             ui.label(
                                                 RichText::new(format_size(entry.bytes))
-                                                    .size(9.8)
+                                                    .size(12.0)
                                                     .color(ACCENT_BRIGHT)
                                                     .strong(),
                                             );
                                             ui.label(
-                                                RichText::new(
-                                                    entry
-                                                        .path
-                                                        .file_name()
-                                                        .map(|name| name.to_string_lossy().to_string())
-                                                        .unwrap_or_else(|| {
-                                                            entry.path.display().to_string()
-                                                        }),
-                                                )
-                                                .size(10.0)
+                                                RichText::new(short_entry_path(
+                                                    &entry.path,
+                                                    &app.system.locations,
+                                                ))
+                                                .size(12.0)
                                                 .color(TEXT),
                                             );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "— {}",
-                                                    entry.path.display()
-                                                ))
-                                                .size(9.0)
-                                                .color(MUTED),
-                                            );
+                                            if ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    egui::Button::new(
+                                                        RichText::new("Открыть").size(10.5),
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Err(error) =
+                                                    system::reveal_in_explorer(&entry.path)
+                                                {
+                                                    app.system.status = Some((error, true));
+                                                }
+                                            }
+                                            if excluded {
+                                                ui.label(
+                                                    RichText::new("В ИСКЛЮЧЕНИЯХ")
+                                                        .size(10.5)
+                                                        .color(Color32::from_rgb(242, 190, 110)),
+                                                );
+                                            } else if ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    egui::Button::new(
+                                                        RichText::new("В исключения").size(10.5),
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                app.system
+                                                    .persistent_exclusions
+                                                    .push(entry.path.clone());
+                                                app.system
+                                                    .unchecked_items
+                                                    .remove(&entry.path);
+                                                persist_system_cleanup(app);
+                                                app.system.status = Some((
+                                                    format!(
+                                                        "Путь добавлен в исключения: {}",
+                                                        entry.path.display()
+                                                    ),
+                                                    false,
+                                                ));
+                                            }
                                         });
                                     }
                                 }
@@ -2124,7 +2476,7 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                                             "Недоступно элементов: {}",
                                             scan.errors
                                         ))
-                                        .size(9.0)
+                                        .size(11.5)
                                         .color(MUTED),
                                     );
                                 }
@@ -2132,7 +2484,7 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new("Запустите анализ, чтобы увидеть файлы категории.")
-                                        .size(9.4)
+                                        .size(11.5)
                                         .color(MUTED),
                                 );
                             }
@@ -2254,7 +2606,7 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
             "ОТЧЁТ // СИСТЕМНЫЙ ТОМ C:\\ // ФАЙЛОВ ОБРАБОТАНО: {}",
             group_digits(report.freed_files.saturating_add(skipped_total))
         ),
-        FontId::proportional(8.8),
+        FontId::proportional(11.5),
         MUTED,
     );
 
@@ -2294,7 +2646,7 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
         back_button.center(),
         Align2::CENTER_CENTER,
         "← ВЕРНУТЬСЯ К СПИСКУ КАТЕГОРИЙ",
-        FontId::proportional(10.2),
+        FontId::proportional(12.0),
         if hovered { WHITE } else { TEXT },
     );
     if hovered {
@@ -2359,7 +2711,7 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
             pos2(card.left() + 16.0, card.top() + 17.0),
             Align2::LEFT_CENTER,
             *title,
-            FontId::proportional(9.4),
+            FontId::proportional(11.5),
             MUTED,
         );
         p.text(
@@ -2373,7 +2725,7 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
             pos2(card.left() + 16.0, card.top() + 72.0),
             Align2::LEFT_CENTER,
             sub.as_str(),
-            FontId::proportional(8.2),
+            FontId::proportional(10.2),
             MUTED,
         );
     }
@@ -2392,14 +2744,14 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
         pos2(chart.left() + 16.0, chart.top() + 20.0),
         Align2::LEFT_CENTER,
         "ОСВОБОЖДЁННОЕ МЕСТО ПО КАТЕГОРИЯМ",
-        FontId::proportional(11.5),
+        FontId::proportional(13.5),
         WHITE,
     );
     p.text(
         pos2(chart.right() - 16.0, chart.top() + 20.0),
         Align2::RIGHT_CENTER,
         "ДОЛЯ ОТ ОБЩЕГО ОБЪЁМА ОЧИСТКИ",
-        FontId::proportional(8.4),
+        FontId::proportional(10.4),
         MUTED,
     );
     let total_freed = report.freed_bytes;
@@ -2413,7 +2765,7 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
             pos2(chart.left() + 16.0, chart.top() + 58.0),
             Align2::LEFT_CENTER,
             "Ни один файл не был удалён — освобождённого места нет.",
-            FontId::proportional(10.4),
+            FontId::proportional(12.0),
             MUTED,
         );
     } else {
@@ -2433,7 +2785,7 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
                 pos2(chart.left() + 16.0, row_mid),
                 Align2::LEFT_CENTER,
                 category.short_title(),
-                FontId::proportional(10.4),
+                FontId::proportional(12.0),
                 TEXT,
             );
             let track = Rect::from_min_size(pos2(bar_x0, row_mid - 6.0), vec2(bar_w, 12.0));
@@ -2454,14 +2806,14 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
                 pos2(chart.right() - 82.0, row_mid),
                 Align2::RIGHT_CENTER,
                 format_size(per.freed_bytes),
-                FontId::proportional(10.2),
+                FontId::proportional(12.0),
                 WHITE,
             );
             p.text(
                 pos2(chart.right() - 16.0, row_mid),
                 Align2::RIGHT_CENTER,
                 format!("{:.1}%", fraction * 100.0),
-                FontId::proportional(10.2),
+                FontId::proportional(12.0),
                 ACCENT_BRIGHT,
             );
             row_y += 32.0;
@@ -2482,7 +2834,7 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
         pos2(chart2.left() + 16.0, chart2.top() + 20.0),
         Align2::LEFT_CENTER,
         "СОСТОЯНИЕ СИСТЕМНОГО ДИСКА C:\\ — ДО И ПОСЛЕ ОЧИСТКИ",
-        FontId::proportional(11.5),
+        FontId::proportional(13.5),
         WHITE,
     );
 
@@ -2492,7 +2844,7 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
             pos2(chart2.left() + 16.0, chart2.top() + 64.0),
             Align2::LEFT_CENTER,
             "Нет данных о системном томе для построения шкалы.",
-            FontId::proportional(10.4),
+            FontId::proportional(12.0),
             MUTED,
         );
     } else {
@@ -2504,7 +2856,7 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
         };
         let delta_galley = p.layout_no_wrap(
             format!("+{} СВОБОДНОГО МЕСТА", format_size(gained)),
-            FontId::proportional(9.8),
+            FontId::proportional(12.0),
             Color32::from_rgb(126, 228, 164),
         );
         let delta_rect = Rect::from_min_size(
@@ -2562,7 +2914,7 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
                 pos2(chart2.left() + 18.0, row_y + 12.0),
                 Align2::LEFT_CENTER,
                 *label,
-                FontId::proportional(10.2),
+                FontId::proportional(12.0),
                 if index == 1 { WHITE } else { MUTED },
             );
             let track = Rect::from_min_size(pos2(bar_x0, row_y), vec2(bar_w, 24.0));
@@ -2605,14 +2957,14 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
                 pos2(chart2.right() - 16.0, row_y + 4.0),
                 Align2::RIGHT_CENTER,
                 format!("СВОБОДНО: {}", format_size(*free)),
-                FontId::proportional(10.0),
+                FontId::proportional(12.0),
                 if index == 1 { WHITE } else { TEXT },
             );
             p.text(
                 pos2(chart2.right() - 16.0, row_y + 18.0),
                 Align2::RIGHT_CENTER,
                 format!("занято {}", format_size(*used)),
-                FontId::proportional(8.2),
+                FontId::proportional(10.2),
                 MUTED,
             );
         }
@@ -2629,7 +2981,7 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
                 color,
             );
             legend_x += 14.0;
-            let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(8.6), MUTED);
+            let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(10.6), MUTED);
             legend_x += galley.size().x + 18.0;
             p.galley(
                 pos2(
@@ -2647,7 +2999,7 @@ fn paint_dashboard(ui: &Ui, rect: Rect, outcome: &CleanOutcome, chart1_h: f32) -
         pos2(x0, y + 8.0),
         Align2::LEFT_CENTER,
         "ИСТОЧНИК ДАННЫХ: ФАКТИЧЕСКИЙ ОТЧЁТ ОБ ОЧИСТКЕ И СНИМКИ СВОБОДНОГО МЕСТА ТОМА ДО / ПОСЛЕ.",
-        FontId::proportional(8.2),
+        FontId::proportional(10.2),
         Color32::from_rgb(98, 98, 110),
     );
     back_clicked
@@ -2769,7 +3121,7 @@ mod tests {
     }
 
     #[test]
-    fn system_tab_defaults_keep_six_categories_and_disable_dev_caches() {
+    fn system_tab_defaults_enable_safe_categories_and_disable_dev_caches() {
         let state = SystemTabState::new();
         assert_eq!(state.selected.len(), SystemCategory::ALL.len());
         assert_eq!(state.expanded.len(), SystemCategory::ALL.len());
@@ -2780,6 +3132,10 @@ mod tests {
             SystemCategory::Thumbnails,
             SystemCategory::ErrorDumps,
             SystemCategory::RecycleBin,
+            SystemCategory::WerReports,
+            SystemCategory::DeliveryOptimization,
+            SystemCategory::OldWindowsLogs,
+            SystemCategory::InstallerCaches,
         ] {
             assert!(state.selected[category.index()], "{category:?}");
         }

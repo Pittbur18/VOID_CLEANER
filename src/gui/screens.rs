@@ -97,6 +97,7 @@ fn draw_app(app: &mut VideoDupesApp, ctx: &egui::Context) {
         AppTab::Music => media_gui::show_media_workspace(app, ctx, MediaKind::Music),
         AppTab::Documents => media_gui::show_media_workspace(app, ctx, MediaKind::Documents),
         AppTab::System => system_gui::show_system_workspace(app, ctx),
+        AppTab::BrokenFiles => broken_files_gui::show_broken_files_workspace(app, ctx),
         AppTab::Space => tools_gui::show_space_workspace(app, ctx),
         AppTab::Tails => tools_gui::show_tails_workspace(app, ctx),
         AppTab::SortTargets => organizer_targets_gui::show_organizer_workspace(app, ctx),

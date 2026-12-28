@@ -324,7 +324,7 @@ impl VideoDupesApp {
             ("⚔ ЗАПУСТИТЬ СКАНИРОВАНИЕ", can_scan)
         };
         egui::SidePanel::left("vd_settings")
-            .exact_width(350.0)
+            .exact_width(LEFT_SIDEBAR_WIDTH)
             .resizable(false)
             .frame(
                 Frame::new()
@@ -340,54 +340,16 @@ impl VideoDupesApp {
                     |ui| {
                         config_card_icon(ui, Some(CardIcon::Sources), "ИСТОЧНИКИ", |ui| {
                             let drives = self.drives.clone();
-                            let mut folders_changed = drive_chip_grid(
+                            if source_picker_block(
                                 ui,
                                 "vd_drive_chips",
                                 &drives,
                                 &mut self.config.folders,
-                            );
-                            let extra_folders: Vec<PathBuf> = self
-                                .config
-                                .folders
-                                .iter()
-                                .filter(|folder| !config::is_drive_root(folder))
-                                .cloned()
-                                .collect();
-                            let mut remove_folder: Option<PathBuf> = None;
-                            for (index, folder) in extra_folders.iter().enumerate() {
-                                if folder_row(
-                                    ui,
-                                    ("vd_source_folder", index),
-                                    folder,
-                                    "Убрать папку из источников",
-                                ) {
-                                    remove_folder = Some(folder.clone());
-                                }
-                            }
-                            if let Some(folder) = remove_folder {
-                                self.config.folders.retain(|item| !same_path(item, &folder));
-                                folders_changed = true;
-                            }
-                            if folders_changed {
-                                normalize_folders(&mut self.config.folders);
+                                "Выберите папку-источник",
+                                true,
+                                &mut self.last_clicked_drive,
+                            ) {
                                 self.config_dirty = true;
-                            }
-                            if soft_add_button(ui, "ДОБАВИТЬ ПАПКУ", false).clicked() {
-                                if let Some(folder) = rfd::FileDialog::new()
-                                    .set_title("Выберите папку-источник")
-                                    .pick_folder()
-                                {
-                                    if !self
-                                        .config
-                                        .folders
-                                        .iter()
-                                        .any(|item| same_path(item, &folder))
-                                    {
-                                        self.config.folders.push(folder);
-                                        normalize_folders(&mut self.config.folders);
-                                        self.config_dirty = true;
-                                    }
-                                }
                             }
                         });
 
@@ -402,7 +364,7 @@ impl VideoDupesApp {
                                 if exclusions.is_empty() {
                                     ui.label(
                                         RichText::new("Каталоги не исключены")
-                                            .size(10.2)
+                                            .size(12.0)
                                             .color(MUTED),
                                     );
                                 } else {
@@ -433,10 +395,12 @@ impl VideoDupesApp {
                                 }
                                 if soft_add_button(ui, "ИСКЛЮЧИТЬ ПАПКУ", true).clicked()
                                 {
-                                    if let Some(folder) = rfd::FileDialog::new()
-                                        .set_title("Выберите папку-исключение")
-                                        .pick_folder()
-                                    {
+                                    if let Some(folder) = pick_folder_for_drive(
+                                        "Выберите папку-исключение",
+                                        self.config.folders.as_slice(),
+                                        self.last_clicked_drive.as_deref(),
+                                        self.config.exclusions.as_slice(),
+                                    ) {
                                         if !self
                                             .config
                                             .exclusions
@@ -456,6 +420,7 @@ impl VideoDupesApp {
                             Some(CardIcon::Filters),
                             "РЕЖИМ И ФИЛЬТРЫ",
                             |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
                                 let previous_mode = self.config.mode;
                                 mode_choice(
                                     ui,
@@ -507,7 +472,7 @@ impl VideoDupesApp {
                                     }
                                 }
 
-                                ui.add_space(3.0);
+                                ui.add_space(1.0);
                                 let mut fields_changed = false;
                                 filter_field_label(ui, "МИН. РАЗМЕР", |ui| {
                                     if ui
@@ -569,11 +534,11 @@ impl VideoDupesApp {
                                     RichText::new(
                                         "Через запятую; пусто — все поддерживаемые форматы",
                                     )
-                                    .size(9.0)
+                                    .size(11.5)
                                     .color(Color32::from_rgb(112, 112, 128)),
                                 );
                                 if let Some(error) = &self.extensions_error {
-                                    ui.label(RichText::new(error).size(10.5).color(ACCENT_BRIGHT));
+                                    ui.label(RichText::new(error).size(12.0).color(ACCENT_BRIGHT));
                                 }
                                 ui.add_space(2.0);
                                 if tactical_checkbox(
@@ -610,7 +575,7 @@ impl VideoDupesApp {
                         );
 
                         if let Some(error) = &self.config_error {
-                            ui.label(RichText::new(error).size(11.0).color(ACCENT_BRIGHT));
+                            ui.label(RichText::new(error).size(12.8).color(ACCENT_BRIGHT));
                         }
                     },
                     |ui| {
@@ -786,7 +751,7 @@ impl VideoDupesApp {
                              указывать на одни данные на NTFS; содержимое предварительно сверяется полным BLAKE3. \
                              Файлы не удаляются и остаются доступны по прежним путям."
                         ))
-                        .size(12.0)
+                        .size(13.5)
                         .color(TEXT),
                     )
                     .wrap(),
@@ -796,7 +761,7 @@ impl VideoDupesApp {
                     RichText::new(
                         "Операция меняет файлы на диске. Продолжайте только если понимаете последствия.",
                     )
-                    .size(11.0)
+                    .size(12.8)
                     .color(ACCENT_BRIGHT),
                 );
                 ui.add_space(12.0);
@@ -830,13 +795,14 @@ impl VideoDupesApp {
     pub(super) fn show_center(&mut self, ctx: &egui::Context) {
         if self.deleting {
             let response = egui::CentralPanel::default()
-                .frame(
-                    Frame::new()
-                        .fill(BG)
-                        .inner_margin(Margin::symmetric(18, 18)),
-                )
+                .frame(Frame::new().fill(BG).inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 0,
+                    bottom: 18,
+                }))
                 .show(ctx, |ui| {
-                    self.show_workspace_tabs(ui, ctx);
+                    render_center_subtab_bar(self, ui, ctx);
                     workspace_header(ui, "УДАЛЕНИЕ // ВЫПОЛНЯЕТСЯ", "", None, false);
                     self.show_removal_ui(ui);
                 });
@@ -845,13 +811,14 @@ impl VideoDupesApp {
         }
         if self.scanning {
             let response = egui::CentralPanel::default()
-                .frame(
-                    Frame::new()
-                        .fill(BG)
-                        .inner_margin(Margin::symmetric(18, 18)),
-                )
+                .frame(Frame::new().fill(BG).inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 0,
+                    bottom: 18,
+                }))
                 .show(ctx, |ui| {
-                    self.show_workspace_tabs(ui, ctx);
+                    render_center_subtab_bar(self, ui, ctx);
                     workspace_header(ui, "СКАНИРОВАНИЕ // ИДЁТ ОБРАБОТКА", "", None, false);
                     self.show_scanning_ui(ui);
                 });
@@ -860,13 +827,14 @@ impl VideoDupesApp {
         }
         if self.result.is_none() {
             let response = egui::CentralPanel::default()
-                .frame(
-                    Frame::new()
-                        .fill(BG)
-                        .inner_margin(Margin::symmetric(18, 18)),
-                )
+                .frame(Frame::new().fill(BG).inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 0,
+                    bottom: 18,
+                }))
                 .show(ctx, |ui| {
-                    self.show_workspace_tabs(ui, ctx);
+                    render_center_subtab_bar(self, ui, ctx);
                     workspace_header(
                         ui,
                         "ОЖИДАНИЕ ЗАПУСКА // ВЫБЕРИТЕ ИСТОЧНИКИ СЛЕВА",
@@ -898,10 +866,15 @@ impl VideoDupesApp {
             .frame(
                 Frame::new()
                     .fill(BG)
-                    .inner_margin(Margin::symmetric(18, 16)),
+                    .inner_margin(Margin {
+                        left: 18,
+                        right: 18,
+                        top: 0,
+                        bottom: 16,
+                    }),
             )
             .show(ctx, |ui| {
-                self.show_workspace_tabs(ui, ctx);
+                render_center_subtab_bar(self, ui, ctx);
                 if let Some(animation) = freed_animation {
                     let now = ui.input(|input| input.time);
                     draw_freed_banner(ui, &animation, now);
@@ -941,7 +914,7 @@ impl VideoDupesApp {
                     true,
                 );
                 if let Some(notice) = &model.notice {
-                    ui.label(RichText::new(notice).size(11.5).color(MUTED));
+                    ui.label(RichText::new(notice).size(13.5).color(MUTED));
                 }
                 analysis_error_banner(
                     ui,
@@ -951,7 +924,7 @@ impl VideoDupesApp {
                 );
                 for message in delete_messages.iter().take(3) {
                     ui.add(
-                        egui::Label::new(RichText::new(message).size(11.0).color(ACCENT_BRIGHT))
+                        egui::Label::new(RichText::new(message).size(12.8).color(ACCENT_BRIGHT))
                             .wrap(),
                     );
                 }
@@ -961,7 +934,7 @@ impl VideoDupesApp {
                             "… и ещё {} сообщений удаления.",
                             delete_messages.len() - 3
                         ))
-                        .size(11.0)
+                        .size(12.8)
                         .color(MUTED),
                     );
                 }
@@ -1079,7 +1052,7 @@ impl VideoDupesApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("ФИЛЬТР ФОРМАТА: .{extension}"))
-                                .size(10.0)
+                                .size(12.0)
                                 .color(ACCENT_BRIGHT)
                                 .strong(),
                         );
@@ -1093,7 +1066,7 @@ impl VideoDupesApp {
                 ui.add_space(7.0);
 
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("БЫСТРЫЕ ПРЕСЕТЫ:").size(11.0).color(MUTED));
+                    ui.label(RichText::new("БЫСТРЫЕ ПРЕСЕТЫ:").size(12.8).color(MUTED));
                     if outline_button(ui, "ОСТАВИТЬ СТАРЕЙШИЕ").clicked() {
                         chosen_preset = Some(Preset::Oldest);
                     }
@@ -1122,7 +1095,7 @@ impl VideoDupesApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("ПОИСК")
-                                    .size(10.5)
+                                    .size(12.0)
                                     .color(ACCENT_BRIGHT)
                                     .strong(),
                             );
@@ -1154,19 +1127,19 @@ impl VideoDupesApp {
                                 .count();
                             ui.label(
                                 RichText::new(format!("{} / {} ГРУПП", matched, model.groups.len()))
-                                    .size(10.5)
+                                    .size(12.0)
                                     .color(MUTED),
                             );
                         });
                         ui.add_space(5.0);
                         ui.horizontal_wrapped(|ui| {
                             if outline_button(ui, "ОСТАВИТЬ ЭТАЛОННУЮ ПАПКУ…").clicked() {
-                                let mut dialog = rfd::FileDialog::new()
-                                    .set_title("Выберите эталонную папку-оригинал");
-                                if let Some(folder) = &reference_folder {
-                                    dialog = dialog.set_directory(folder);
-                                }
-                                if let Some(folder) = dialog.pick_folder() {
+                                if let Some(folder) = pick_folder_for_drive(
+                                    "Выберите эталонную папку-оригинал",
+                                    self.config.folders.as_slice(),
+                                    self.last_clicked_drive.as_deref(),
+                                    reference_folder.as_slice(),
+                                ) {
                                     chosen_reference = Some(folder);
                                 }
                             }
@@ -1176,7 +1149,7 @@ impl VideoDupesApp {
                                         "ЭТАЛОН: {}",
                                         folder.display()
                                     ))
-                                    .size(10.5)
+                                    .size(12.0)
                                     .color(TEXT),
                                 );
                                 if outline_button(ui, "ПРИМЕНИТЬ ЕЩЁ РАЗ").clicked() {
@@ -1187,7 +1160,7 @@ impl VideoDupesApp {
                                     RichText::new(
                                         "Дубликаты вне выбранной папки будут отмечены автоматически.",
                                     )
-                                    .size(10.5)
+                                    .size(12.0)
                                     .color(MUTED),
                                 );
                             }
@@ -1228,7 +1201,7 @@ impl VideoDupesApp {
                                 ui.add_space(5.0);
                                 ui.label(
                                     RichText::new("Измените запрос или сбросьте фильтр.")
-                                        .size(11.5)
+                                        .size(13.5)
                                         .color(MUTED),
                                 );
                                 ui.add_space(10.0);
@@ -1359,7 +1332,7 @@ impl VideoDupesApp {
                 } else {
                     String::from("подготовка…")
                 })
-                .size(12.5)
+                .size(14.0)
                 .color(TEXT),
             );
             ui.add_space(18.0);
@@ -1367,14 +1340,14 @@ impl VideoDupesApp {
             if cancelled {
                 ui.label(
                     RichText::new("ОСТАНОВКА СКАНИРОВАНИЯ…")
-                        .size(11.5)
+                        .size(13.5)
                         .color(ACCENT_BRIGHT),
                 );
                 ui.add_space(8.0);
             }
             ui.label(
                 RichText::new("Фоновая работа не блокирует окно. Остановить задачу можно слева.")
-                    .size(11.0)
+                    .size(12.8)
                     .color(MUTED),
             );
             ui.add_space(12.0);
@@ -1437,7 +1410,7 @@ impl VideoDupesApp {
             ui.add_space(16.0);
             ui.label(
                 RichText::new("Каждый файл перепроверяется перед удалением.")
-                    .size(11.0)
+                    .size(12.8)
                     .color(MUTED),
             );
         });
@@ -1461,14 +1434,14 @@ impl VideoDupesApp {
                         RichText::new(
                             "Измените фильтры, источники или режим поиска и запустите сканирование повторно.",
                         )
-                        .size(13.0)
+                        .size(14.5)
                         .color(MUTED),
                     );
                 }
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new("Ни один файл не удаляется без вашего подтверждения.")
-                        .size(11.0)
+                        .size(12.8)
                         .color(MUTED),
                 );
             });
@@ -1498,7 +1471,7 @@ impl VideoDupesApp {
                 RichText::new(
                     "Выберите источники, настройте фильтры и запустите проверку.\nНайденные группы появятся здесь.",
                 )
-                .size(12.5)
+                .size(14.0)
                 .color(MUTED),
             );
             ui.add_space(22.0);
@@ -1512,14 +1485,14 @@ impl VideoDupesApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("ПОРЯДОК ДЕЙСТВИЙ")
-                                .size(10.0)
+                                .size(12.0)
                                 .color(ACCENT_BRIGHT)
                                 .strong(),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new("3 ШАГА")
-                                    .size(9.5)
+                                    .size(11.5)
                                     .color(MUTED),
                             );
                         });
@@ -1534,14 +1507,14 @@ impl VideoDupesApp {
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(*step)
-                                        .size(12.0)
+                                        .size(13.5)
                                         .color(TEXT),
                                 );
                             });
                             if index + 1 < steps.len() {
                                 ui.horizontal(|ui| {
                                     ui.add_space(6.0);
-                                    ui.label(RichText::new("↓").size(11.0).color(MUTED));
+                                    ui.label(RichText::new("↓").size(12.8).color(MUTED));
                                 });
                             }
                         }
@@ -1557,7 +1530,7 @@ impl VideoDupesApp {
                                     ui.add_space(7.0);
                                     ui.label(
                                         RichText::new(*step)
-                                            .size(11.5)
+                                            .size(13.5)
                                             .color(TEXT),
                                     );
                                 });
@@ -1577,7 +1550,7 @@ impl VideoDupesApp {
             ui.add_space(14.0);
             ui.label(
                 RichText::new("Ни один файл не удаляется без вашего подтверждения.")
-                    .size(11.0)
+                    .size(12.8)
                     .color(MUTED),
             );
         });
@@ -1611,7 +1584,7 @@ impl VideoDupesApp {
                         if let Some(text) = &status_text {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(text).size(11.5).color(if status_error {
+                                    RichText::new(text).size(13.5).color(if status_error {
                                         ACCENT_BRIGHT
                                     } else {
                                         MUTED
@@ -1629,7 +1602,7 @@ impl VideoDupesApp {
                                 } else {
                                     "Безопасное удаление: только в Корзину после проверки"
                                 })
-                                .size(10.8)
+                                .size(12.8)
                                 .color(MUTED),
                             );
                         }
@@ -1639,7 +1612,7 @@ impl VideoDupesApp {
                                 selected_count,
                                 format_size(selected_bytes)
                             ))
-                            .size(12.5)
+                            .size(14.0)
                             .color(if selected_count > 0 {
                                 TEXT
                             } else {
@@ -1712,13 +1685,13 @@ pub(super) fn show_scan_diagnostics_card(ui: &mut Ui, message: &str) {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("ПОЧЕМУ НИЧЕГО НЕ НАЙДЕНО")
-                        .size(10.5)
+                        .size(12.0)
                         .color(ACCENT_BRIGHT)
                         .strong(),
                 );
             });
             ui.add_space(6.0);
-            ui.label(RichText::new(message).size(13.0).color(TEXT));
+            ui.label(RichText::new(message).size(14.5).color(TEXT));
         });
 }
 
@@ -1993,6 +1966,70 @@ pub(super) fn video_cache_present(config: &AppConfig) -> bool {
     .is_some_and(|path| path.exists())
 }
 
+/// Пустой правый «ИНСПЕКТОР» вкладки ВИДЕО: та же шапка, тот же радар и та же
+/// сетка отступов, что и на остальных вкладках. Как только строка выбрана,
+/// подробности рисует штатный инспектор видео.
+pub(super) fn show_video_empty_inspector(app: &VideoDupesApp, ctx: &egui::Context) {
+    let (total, free) = selected_volume_space(&app.config.folders);
+    let total_text = if total > 0 {
+        format_capacity(total)
+    } else {
+        "—".to_string()
+    };
+    let free_text = if total > 0 {
+        format_capacity(free)
+    } else {
+        "—".to_string()
+    };
+    let cache_present = video_cache_present(&app.config);
+    let telemetry = vec![
+        ("ОБЪЁМ ВЫБРАННЫХ ДИСКОВ", total_text, false),
+        ("СВОБОДНО НА НИХ", free_text, true),
+        (
+            "ИСКЛЮЧЕНО ПАПОК",
+            app.config.exclusions.len().to_string(),
+            false,
+        ),
+        (
+            "КЭШ ТЕКУЩЕЙ ВКЛАДКИ",
+            if cache_present {
+                "ГОТОВ"
+            } else {
+                "ПУСТ"
+            }
+            .to_string(),
+            cache_present,
+        ),
+    ];
+    let monitor_mode = match app.config.mode {
+        SearchMode::Exact => "ТОЧНЫЕ / BLAKE3",
+        SearchMode::Similar => "ПОХОЖИЕ / dHash",
+    };
+    let (help_title, help_body) = algorithm_help(MediaKind::Video, app.config.mode);
+    let spec = SharedInspectorSpec {
+        badge: "○ ФАЙЛ НЕ ВЫБРАН",
+        selected: false,
+        monitor_mode,
+        cache_present,
+        is_scanning: app.scanning,
+        scroll_id: "vd_video_inspector_scroll",
+        telemetry: &telemetry,
+        help_title,
+        help_body,
+    };
+    egui::SidePanel::right("vd_inspector")
+        .exact_width(RIGHT_INSPECTOR_WIDTH)
+        .resizable(false)
+        .frame(
+            Frame::new()
+                .fill(BG)
+                .inner_margin(Margin::symmetric(10, 10)),
+        )
+        .show(ctx, |ui| {
+            shared_inspector_panel(ui, RIGHT_INSPECTOR_WIDTH, &spec, |_| {});
+        });
+}
+
 fn draw_group_card(
     ui: &mut Ui,
     group_index: usize,
@@ -2033,13 +2070,13 @@ fn draw_group_card(
                                 GroupKind::Exact => "// ТОЧНЫЙ ДУБЛИКАТ",
                                 GroupKind::Similar => "// ПЕРЕЖАТАЯ КОПИЯ",
                             })
-                            .size(10.5)
+                            .size(12.0)
                             .color(ACCENT_BRIGHT),
                         );
                         if let Some(distance) = group.max_distance {
                             ui.label(
                                 RichText::new(format!("// Δ ≤ {distance:.1} бит"))
-                                    .size(10.5)
+                                    .size(12.0)
                                     .color(MUTED),
                             );
                         }
@@ -2052,7 +2089,7 @@ fn draw_group_card(
                             file_count.saturating_sub(group.selected.len()),
                             group.selected.len()
                         ))
-                        .size(11.0)
+                        .size(12.8)
                         .color(MUTED),
                     );
                 });
@@ -2102,23 +2139,23 @@ fn draw_group_card(
                                     );
                                     if file_index == group.oldest {
                                         ui.label(
-                                            RichText::new("[СТАРЕЙШИЙ]").size(10.0).color(MUTED),
+                                            RichText::new("[СТАРЕЙШИЙ]").size(12.0).color(MUTED),
                                         );
                                     }
                                     if file_index == group.newest {
                                         ui.label(
-                                            RichText::new("[НОВЕЙШИЙ]").size(10.0).color(MUTED),
+                                            RichText::new("[НОВЕЙШИЙ]").size(12.0).color(MUTED),
                                         );
                                     }
                                     if file_index == group.best_name {
                                         ui.label(
-                                            RichText::new("[ЛУЧШЕЕ ИМЯ]").size(10.0).color(MUTED),
+                                            RichText::new("[ЛУЧШЕЕ ИМЯ]").size(12.0).color(MUTED),
                                         );
                                     }
                                     if group.best_quality == Some(file_index) {
                                         ui.label(
                                             RichText::new("[ЛУЧШЕЕ КАЧЕСТВО]")
-                                                .size(10.0)
+                                                .size(12.0)
                                                 .color(ACCENT_BRIGHT),
                                         );
                                     }
@@ -2126,14 +2163,14 @@ fn draw_group_card(
                                     if marked {
                                         ui.label(
                                             RichText::new("[В ОЧЕРЕДИ]")
-                                                .size(10.0)
+                                                .size(12.0)
                                                 .color(ACCENT_BRIGHT),
                                         );
                                     }
                                     if would_be_last {
                                         ui.label(
                                             RichText::new("[ПОСЛЕДНЯЯ КОПИЯ]")
-                                                .size(10.0)
+                                                .size(12.0)
                                                 .color(ACCENT_BRIGHT),
                                         );
                                     }
@@ -2147,7 +2184,7 @@ fn draw_group_card(
                                                 .map(|path| path.display().to_string())
                                                 .unwrap_or_default(),
                                         )
-                                        .size(10.5)
+                                        .size(12.0)
                                         .color(MUTED),
                                     )
                                     .truncate(),
@@ -2156,12 +2193,12 @@ fn draw_group_card(
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format_size(file.info.size))
-                                        .size(11.5)
+                                        .size(13.5)
                                         .color(TEXT),
                                 );
                                 ui.label(
                                     RichText::new(format_timestamp(file.info.modified))
-                                        .size(10.0)
+                                        .size(12.0)
                                         .color(MUTED),
                                 );
                             });

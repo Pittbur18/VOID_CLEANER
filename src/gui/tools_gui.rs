@@ -62,6 +62,7 @@ pub(super) struct SpaceState {
     result: Option<SpaceScan>,
     view: SpaceView,
     selected: HashSet<PathBuf>,
+    inspected: Option<PathBuf>,
     status: Option<(String, bool)>,
     pub(super) charts: charts::ChartsState,
     age_filter: Option<SpaceAgeFilter>,
@@ -73,6 +74,7 @@ pub(super) struct TailsState {
     cancel: Option<Arc<AtomicBool>>,
     result: Option<TailScan>,
     selected: HashSet<PathBuf>,
+    inspected: Option<PathBuf>,
     status: Option<(String, bool)>,
     pub(super) charts: charts::ChartsState,
 }
@@ -134,6 +136,7 @@ impl ToolsState {
                 result: None,
                 view: SpaceView::Folders,
                 selected: HashSet::new(),
+                inspected: None,
                 status: None,
                 charts: charts::ChartsState::default(),
                 age_filter: None,
@@ -144,6 +147,7 @@ impl ToolsState {
                 cancel: None,
                 result: None,
                 selected: HashSet::new(),
+                inspected: None,
                 status: None,
                 charts: charts::ChartsState::default(),
             },
@@ -162,6 +166,14 @@ impl ToolsState {
 
     pub(super) fn is_busy(&self) -> bool {
         self.space.scanning || self.space.deleting || self.tails.scanning || self.tails.deleting
+    }
+
+    pub(super) fn space_scanning(&self) -> bool {
+        self.space.scanning
+    }
+
+    pub(super) fn tails_scanning(&self) -> bool {
+        self.tails.scanning
     }
 
     pub(super) fn is_animating(&self, now: f64) -> bool {
@@ -205,6 +217,7 @@ fn start_space_scan(app: &mut VideoDupesApp, ctx: &egui::Context) {
     app.tools.space.scanning = true;
     app.tools.space.status = None;
     app.tools.space.selected.clear();
+    app.tools.space.inspected = None;
     app.tools.space.age_filter = None;
     let cancel = Arc::new(AtomicBool::new(false));
     app.tools.space.cancel = Some(cancel.clone());
@@ -218,7 +231,7 @@ fn start_space_scan(app: &mut VideoDupesApp, ctx: &egui::Context) {
     });
 }
 
-pub(super) fn handle_space_finished(app: &mut VideoDupesApp, scan: SpaceScan) {
+pub(super) fn handle_space_finished(app: &mut VideoDupesApp, scan: SpaceScan) -> bool {
     let cancelled = app
         .tools
         .space
@@ -228,7 +241,7 @@ pub(super) fn handle_space_finished(app: &mut VideoDupesApp, scan: SpaceScan) {
     app.tools.space.scanning = false;
     if cancelled {
         app.tools.space.status = Some(("Анализ места отменён.".to_string(), false));
-        return;
+        return false;
     }
     app.tools.space.selected.clear();
     let message = if scan.errors > 0 {
@@ -250,6 +263,7 @@ pub(super) fn handle_space_finished(app: &mut VideoDupesApp, scan: SpaceScan) {
     };
     app.tools.space.result = Some(scan);
     app.play_sound(sound);
+    true
 }
 
 fn start_tails_scan(app: &mut VideoDupesApp, ctx: &egui::Context) {
@@ -275,6 +289,7 @@ fn start_tails_scan(app: &mut VideoDupesApp, ctx: &egui::Context) {
     app.tools.tails.scanning = true;
     app.tools.tails.status = None;
     app.tools.tails.selected.clear();
+    app.tools.tails.inspected = None;
     let cancel = Arc::new(AtomicBool::new(false));
     app.tools.tails.cancel = Some(cancel.clone());
     let tx = app.tx.clone();
@@ -288,7 +303,7 @@ fn start_tails_scan(app: &mut VideoDupesApp, ctx: &egui::Context) {
     });
 }
 
-pub(super) fn handle_tails_finished(app: &mut VideoDupesApp, scan: TailScan) {
+pub(super) fn handle_tails_finished(app: &mut VideoDupesApp, scan: TailScan) -> bool {
     let cancelled = app
         .tools
         .tails
@@ -298,7 +313,7 @@ pub(super) fn handle_tails_finished(app: &mut VideoDupesApp, scan: TailScan) {
     app.tools.tails.scanning = false;
     if cancelled {
         app.tools.tails.status = Some(("Поиск отменён.".to_string(), false));
-        return;
+        return false;
     }
     app.tools.tails.selected = scan.items.iter().map(|item| item.path.clone()).collect();
     if scan.protected_root {
@@ -309,7 +324,7 @@ pub(super) fn handle_tails_finished(app: &mut VideoDupesApp, scan: TailScan) {
         ));
         app.tools.tails.result = None;
         app.play_sound(SoundEvent::Warning);
-        return;
+        return false;
     }
     let found = scan.items.len();
     app.tools.tails.status = Some((
@@ -322,6 +337,7 @@ pub(super) fn handle_tails_finished(app: &mut VideoDupesApp, scan: TailScan) {
     ));
     app.tools.tails.result = Some(scan);
     app.play_sound(SoundEvent::ScanComplete);
+    true
 }
 
 fn start_files_delete(
@@ -561,53 +577,6 @@ fn chip_button(ui: &mut Ui, label: &str, active: bool, enabled: bool) -> egui::R
     response
 }
 
-/// Селектор корня: чипы дисков + выбор папки. Возвращает новый корень.
-fn root_selector(
-    ui: &mut Ui,
-    root: Option<&Path>,
-    drives: &[PathBuf],
-    enabled: bool,
-) -> Option<PathBuf> {
-    let mut picked: Option<PathBuf> = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new("ДИСК ИЛИ ПАПКА:")
-                .size(9.6)
-                .color(MUTED)
-                .strong(),
-        );
-        for drive in drives {
-            let active = root.is_some_and(|root| path_key(root) == path_key(drive));
-            let label = drive.display().to_string();
-            if chip_button(ui, &label, active, enabled).clicked() {
-                picked = Some(drive.clone());
-            }
-        }
-        if tool_button(ui, "ВЫБРАТЬ ПАПКУ…", false, enabled).clicked() {
-            let mut dialog = rfd::FileDialog::new();
-            if let Some(root) = root {
-                dialog = dialog.set_directory(root);
-            }
-            if let Some(folder) = dialog.pick_folder() {
-                picked = Some(folder);
-            }
-        }
-    });
-    if let Some(root) = root {
-        ui.add_space(2.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!("ТЕКУЩИЙ КОРЕНЬ: {}", root.display()))
-                    .size(10.3)
-                    .color(TEXT),
-            )
-            .truncate(),
-        )
-        .on_hover_text(root.display().to_string());
-    }
-    picked
-}
-
 fn status_line(ui: &mut Ui, status: Option<&(String, bool)>) {
     if let Some((text, error)) = status {
         ui.add_space(4.0);
@@ -616,6 +585,27 @@ fn status_line(ui: &mut Ui, status: Option<&(String, bool)>) {
         } else {
             TEXT
         }));
+    }
+}
+
+fn scan_status_label(
+    scanning: bool,
+    cancelling: bool,
+    moving: bool,
+    has_result: bool,
+) -> &'static str {
+    if scanning {
+        if cancelling {
+            "ОСТАНОВКА"
+        } else {
+            "ИДЁТ СКАНИРОВАНИЕ"
+        }
+    } else if moving {
+        "ПЕРЕНОС В КОРЗИНУ"
+    } else if has_result {
+        "РЕЗУЛЬТАТ ГОТОВ"
+    } else {
+        "ОЖИДАНИЕ"
     }
 }
 
@@ -818,12 +808,14 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
     let mut clear_all = false;
     let mut pick_folder = false;
     let mut new_root: Option<PathBuf> = None;
+    let mut clicked_drive: Option<PathBuf> = None;
     let drives = app.drives.clone();
 
     // Левая панель — конфигурация анализа, по ширине как в «Дубликатах».
     egui::SidePanel::left("vd_space_settings")
-        .exact_width(350.0)
+        .exact_width(LEFT_SIDEBAR_WIDTH)
         .resizable(false)
+        .show_separator_line(false)
         .frame(
             Frame::new()
                 .fill(BG)
@@ -876,8 +868,11 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                                         selected,
                                         width,
                                     );
-                                    if response.clicked() && !busy && !selected {
-                                        new_root = Some(drive.clone());
+                                    if response.clicked() {
+                                        clicked_drive = Some(drive.clone());
+                                        if !busy && !selected {
+                                            new_root = Some(drive.clone());
+                                        }
                                     }
                                     if index % 2 == 1 {
                                         ui.end_row();
@@ -1004,12 +999,18 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
             );
         });
 
+    if let Some(drive) = clicked_drive {
+        app.last_clicked_drive = Some(drive);
+    }
     if pick_folder {
-        let mut dialog = rfd::FileDialog::new().set_title("Выберите папку для анализа места");
-        if let Some(root) = &app.tools.space_root {
-            dialog = dialog.set_directory(root);
-        }
-        if let Some(folder) = dialog.pick_folder() {
+        if let Some(folder) = pick_folder_for_drive(
+            "Выберите папку для анализа места",
+            &drives,
+            app.last_clicked_drive
+                .as_deref()
+                .or(app.tools.space_root.as_deref()),
+            app.tools.space_root.as_slice(),
+        ) {
             new_root = Some(folder);
         }
     }
@@ -1029,14 +1030,159 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
     let view = app.tools.space.view;
     let selected_set = app.tools.space.selected.clone();
 
+    // Правая панель «ИНСПЕКТОР»: общий монитор, телеметрия области и
+    // детали выбранной строки. Панель добавляется до CentralPanel.
+    {
+        let root = app.tools.space_root.clone();
+        let root_list: Vec<PathBuf> = root.clone().into_iter().collect();
+        let (total, free) = selected_volume_space(&root_list);
+        let total_text = if total > 0 {
+            format_capacity(total)
+        } else {
+            "—".to_string()
+        };
+        let free_text = if total > 0 {
+            format_capacity(free)
+        } else {
+            "—".to_string()
+        };
+        let inspected_path = app.tools.space.inspected.clone();
+        let details = inspected_path.as_ref().and_then(|path| {
+            let scan = scan_opt.as_ref()?;
+            if let Some(folder) = scan.folders.iter().find(|folder| folder.path == *path) {
+                let title = folder
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| folder.path.display().to_string());
+                Some(InspectorDetails {
+                    title,
+                    subtitle: format!(
+                        "ПАПКА  •  {}  •  {:.1}% объёма",
+                        format_size(folder.bytes),
+                        space::folder_percent(folder.bytes, scan.total_bytes)
+                    ),
+                    rows: vec![
+                        ("ПОЛНЫЙ ПУТЬ".to_string(), folder.path.display().to_string()),
+                        ("РАЗМЕР".to_string(), format_size(folder.bytes)),
+                        ("ФАЙЛОВ".to_string(), group_digits(folder.files)),
+                        ("ГЛУБИНА".to_string(), format!("{}", folder.depth)),
+                    ],
+                })
+            } else if let Some(file) = scan.files.iter().find(|file| file.path == *path) {
+                let title = file
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file.path.display().to_string());
+                let extension = file
+                    .path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .map(str::to_ascii_uppercase)
+                    .unwrap_or_else(|| "БЕЗ РАСШИРЕНИЯ".into());
+                let mut rows = vec![
+                    ("ПОЛНЫЙ ПУТЬ".to_string(), file.path.display().to_string()),
+                    ("РАЗМЕР".to_string(), format_size(file.size)),
+                    ("ФОРМАТ".to_string(), extension),
+                ];
+                if let Some(modified) = file.modified {
+                    rows.push(("ИЗМЕНЁН".to_string(), format_timestamp(modified)));
+                }
+                if let Some(accessed) = file.accessed {
+                    rows.push(("ПОСЛЕДНИЙ ДОСТУП".to_string(), format_timestamp(accessed)));
+                }
+                Some(InspectorDetails {
+                    title,
+                    subtitle: "ТЯЖЁЛЫЙ ФАЙЛ".to_string(),
+                    rows,
+                })
+            } else {
+                None
+            }
+        });
+        let has_selection = details.is_some();
+        let telemetry = vec![
+            ("ОБЪЁМ ВЫБРАННЫХ ДИСКОВ", total_text, false),
+            ("СВОБОДНО НА НИХ", free_text, true),
+            (
+                "РЕЖИМ ОТОБРАЖЕНИЯ",
+                if view == SpaceView::Folders {
+                    "ТЯЖЁЛЫЕ ПАПКИ".to_string()
+                } else {
+                    "ТЯЖЁЛЫЕ ФАЙЛЫ".to_string()
+                },
+                false,
+            ),
+            (
+                "ФИЛЬТР ВОЗРАСТА",
+                app.tools
+                    .space
+                    .age_filter
+                    .map(|filter| filter.label().to_string())
+                    .unwrap_or_else(|| "НЕ ВЫБРАН".to_string()),
+                false,
+            ),
+            (
+                "ПОРОГ ТЯЖЁЛОГО ФАЙЛА",
+                format!("{:.0} МБ", app.tools.space_threshold_mb),
+                false,
+            ),
+            (
+                "СОСТОЯНИЕ",
+                scan_status_label(scanning, cancelling, busy, scan_opt.is_some()).to_string(),
+                true,
+            ),
+        ];
+        egui::SidePanel::right("vd_space_inspector")
+            .exact_width(RIGHT_INSPECTOR_WIDTH)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(10, 10)),
+            )
+            .show(ctx, |ui| {
+                let spec = SharedInspectorSpec {
+                    badge: if has_selection {
+                        "● СТРОКА ВЫБРАНА"
+                    } else {
+                        "○ ФАЙЛ НЕ ВЫБРАН"
+                    },
+                    selected: has_selection,
+                    monitor_mode: if view == SpaceView::Folders {
+                        "АНАЛИЗ МЕСТА / ПАПКИ"
+                    } else {
+                        "АНАЛИЗ МЕСТА / ФАЙЛЫ"
+                    },
+                    cache_present: scan_opt.is_some(),
+                    is_scanning: scanning,
+                    scroll_id: "vd_space_inspector_scroll",
+                    telemetry: &telemetry,
+                    help_title: "Где занято место и что можно удалить",
+                    help_body: "Анализ суммирует размеры файлов в выбранной папке или на диске, находит самые тяжёлые папки и файлы выше порога. Возраст считается по времени последнего изменения или доступа. Ничего не удаляется без вашего явного выбора; выбранные файлы отправляются в корзину Windows.",
+                };
+                shared_inspector_panel(ui, RIGHT_INSPECTOR_WIDTH, &spec, |ui| {
+                    if let Some(details) = &details {
+                        draw_inspector_details(ui, details);
+                    }
+                });
+            });
+    }
+
     egui::CentralPanel::default()
         .frame(
             Frame::new()
                 .fill(BG)
-                .inner_margin(Margin::symmetric(22, 14)),
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 0,
+                    bottom: 16,
+                }),
         )
         .show(ctx, |ui| {
-            app.show_workspace_tabs(ui, ctx);
+            render_center_subtab_bar(app, ui, ctx);
             page_header(
                 ui,
                 "АНАЛИЗ МЕСТА",
@@ -1289,6 +1435,7 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                                         .sense(Sense::click()),
                                     );
                                     if label.clicked() {
+                                        app.tools.space.inspected = Some(folder.path.clone());
                                         drill_into = Some(folder.path.clone());
                                     }
                                     if label.double_clicked() {
@@ -1443,6 +1590,9 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                                     );
                                     if path_label.double_clicked() {
                                         let _ = open_in_player(&file.path);
+                                    }
+                                    if path_label.clicked() {
+                                        app.tools.space.inspected = Some(file.path.clone());
                                     }
                                     path_label
                                         .on_hover_text(format!(
@@ -1820,19 +1970,303 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
     let mut delete_paths: Vec<PathBuf> = Vec::new();
     let mut config_changed = false;
     let mut cancel_clicked = false;
+    let mut new_root: Option<PathBuf> = None;
+    let mut pick_folder = false;
+    let mut clicked_drive: Option<PathBuf> = None;
     let busy = app.tools.is_busy();
     let scanning = app.tools.tails.scanning;
     let cancelling = cancel_flag_set(&app.tools.tails.cancel);
     let drives = app.drives.clone();
 
+    // Левая панель: конфигурация уборки, источники, категории и кнопка запуска.
+    egui::SidePanel::left("vd_tails_settings")
+        .exact_width(LEFT_SIDEBAR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(BG)
+                .inner_margin(Margin::symmetric(14, 12)),
+        )
+        .show(ctx, |ui| {
+            let tools = &mut app.tools;
+            let (label, enabled) = if tools.tails.scanning {
+                if cancelling {
+                    ("ОСТАНОВКА…", false)
+                } else {
+                    ("■ ОСТАНОВИТЬ СКАНИРОВАНИЕ", true)
+                }
+            } else {
+                ("НАЙТИ ХВОСТЫ И ПУСТЫЕ ПАПКИ", !busy)
+            };
+            settings_shell(
+                ui,
+                "КОНФИГУРАЦИЯ УБОРКИ",
+                "ИСТОЧНИКИ // КАТЕГОРИИ",
+                "vd_tails_left_scroll",
+                |ui| {
+                    config_card_icon(ui, Some(CardIcon::Sources), "ИСТОЧНИКИ", |ui| {
+                        let gap = 8.0_f32;
+                        let width = ((ui.available_width() - gap) / 2.0).floor().max(96.0);
+                        egui::Grid::new("vd_tails_drive_grid")
+                            .num_columns(2)
+                            .spacing(vec2(gap, gap))
+                            .show(ui, |ui| {
+                                for (index, drive) in drives.iter().enumerate() {
+                                    let selected = tools
+                                        .tails_root
+                                        .as_ref()
+                                        .is_some_and(|root| same_path(root, drive));
+                                    let response = drive_tile(
+                                        ui,
+                                        egui::Id::new(("vd_tails_drive", index)),
+                                        drive,
+                                        selected,
+                                        width,
+                                    );
+                                    if response.clicked() {
+                                        clicked_drive = Some(drive.clone());
+                                        if !busy && !selected {
+                                            new_root = Some(drive.clone());
+                                        }
+                                    }
+                                    if index % 2 == 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                                if drives.len() % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            });
+                        if let Some(root) = tools
+                            .tails_root
+                            .clone()
+                            .filter(|root| !config::is_drive_root(root))
+                        {
+                            if folder_row(ui, "vd_tails_custom_root", &root, "Сбросить выбор папки")
+                            {
+                                new_root = drives.first().cloned();
+                            }
+                        }
+                        if soft_add_button(ui, "ВЫБРАТЬ ПАПКУ", false).clicked() && !busy
+                        {
+                            pick_folder = true;
+                        }
+                    });
+
+                    config_card_icon(
+                        ui,
+                        Some(CardIcon::Filters),
+                        "КАТЕГОРИИ ПОИСКА",
+                        |ui| {
+                            let result = tools.tails.result.as_ref();
+                            for kind in TailKind::ALL {
+                                let index = kind.index();
+                                let count = result.map_or(0, |scan| {
+                                    scan.items.iter().filter(|item| item.kind == kind).count()
+                                });
+                                let bytes: u64 = result.map_or(0, |scan| {
+                                    scan.items
+                                        .iter()
+                                        .filter(|item| item.kind == kind)
+                                        .map(|item| item.bytes)
+                                        .sum()
+                                });
+                                ui.horizontal(|ui| {
+                                    let mut enabled_kind = tools.tails_enabled[index];
+                                    if ui
+                                        .add_enabled(
+                                            !busy,
+                                            egui::Checkbox::new(&mut enabled_kind, ""),
+                                        )
+                                        .changed()
+                                    {
+                                        tools.tails_enabled[index] = enabled_kind;
+                                        config_changed = true;
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}{}",
+                                                kind.title(),
+                                                if result.is_some() {
+                                                    format!(
+                                                        "  —  {count} шт.  ·  {}",
+                                                        format_size(bytes)
+                                                    )
+                                                } else {
+                                                    String::new()
+                                                }
+                                            ))
+                                            .size(11.2)
+                                            .color(if enabled_kind { TEXT } else { MUTED })
+                                            .strong(),
+                                        );
+                                        ui.label(
+                                            RichText::new(kind.description())
+                                                .size(9.6)
+                                                .color(MUTED),
+                                        );
+                                    });
+                                });
+                                ui.add_space(3.0);
+                            }
+                        },
+                    );
+                },
+                |ui| {
+                    if cut_button_full(ui, label, ACCENT, WHITE, true, enabled).clicked() {
+                        if tools.tails.scanning {
+                            cancel_clicked = true;
+                        } else {
+                            start_scan = true;
+                        }
+                    }
+                    status_line(ui, tools.tails.status.as_ref());
+                },
+            );
+        });
+
+    if let Some(drive) = clicked_drive {
+        app.last_clicked_drive = Some(drive);
+    }
+    if pick_folder {
+        if let Some(folder) = pick_folder_for_drive(
+            "Выберите папку для уборки хвостов",
+            &drives,
+            app.last_clicked_drive
+                .as_deref()
+                .or(app.tools.tails_root.as_deref()),
+            app.tools.tails_root.as_slice(),
+        ) {
+            new_root = Some(folder);
+        }
+    }
+    if let Some(root) = new_root {
+        app.tools.tails_root = Some(root);
+        app.tools.tails.result = None;
+        app.tools.tails.inspected = None;
+        start_scan = true;
+    }
+
+    // Правая панель «ИНСПЕКТОР».
+    {
+        let root = app.tools.tails_root.clone();
+        let root_list: Vec<PathBuf> = root.into_iter().collect();
+        let (total, free) = selected_volume_space(&root_list);
+        let total_text = if total > 0 {
+            format_capacity(total)
+        } else {
+            "—".to_string()
+        };
+        let free_text = if total > 0 {
+            format_capacity(free)
+        } else {
+            "—".to_string()
+        };
+        let enabled_count = app
+            .tools
+            .tails_enabled
+            .iter()
+            .filter(|value| **value)
+            .count();
+        let inspected = app.tools.tails.inspected.clone();
+        let details = inspected.as_ref().and_then(|path| {
+            let scan = app.tools.tails.result.as_ref()?;
+            let item = scan.items.iter().find(|item| item.path == *path)?;
+            let title = item
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| item.path.display().to_string());
+            Some(InspectorDetails {
+                title,
+                subtitle: format!("{}  •  {}", item.kind.title(), format_size(item.bytes)),
+                rows: vec![
+                    ("ПОЛНЫЙ ПУТЬ".to_string(), item.path.display().to_string()),
+                    ("КАТЕГОРИЯ".to_string(), item.kind.title().to_string()),
+                    ("ПОДРОБНОСТИ".to_string(), item.detail.clone()),
+                    ("РАЗМЕР".to_string(), format_size(item.bytes)),
+                ],
+            })
+        });
+        let has_selection = details.is_some();
+        let telemetry = vec![
+            ("ОБЪЁМ ВЫБРАННЫХ ДИСКОВ", total_text, false),
+            ("СВОБОДНО НА НИХ", free_text, true),
+            (
+                "АКТИВНЫХ КАТЕГОРИЙ",
+                format!("{enabled_count} из {}", TailKind::ALL.len()),
+                false,
+            ),
+            (
+                "НАЙДЕНО ЭЛЕМЕНТОВ",
+                app.tools
+                    .tails
+                    .result
+                    .as_ref()
+                    .map_or_else(|| "—".to_string(), |scan| scan.items.len().to_string()),
+                false,
+            ),
+            (
+                "СОСТОЯНИЕ",
+                scan_status_label(
+                    scanning,
+                    cancelling,
+                    app.tools.tails.deleting,
+                    app.tools.tails.result.is_some(),
+                )
+                .to_string(),
+                true,
+            ),
+        ];
+        egui::SidePanel::right("vd_tails_inspector")
+            .exact_width(RIGHT_INSPECTOR_WIDTH)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(10, 10)),
+            )
+            .show(ctx, |ui| {
+                let spec = SharedInspectorSpec {
+                    badge: if has_selection {
+                        "● ЭЛЕМЕНТ ВЫБРАН"
+                    } else {
+                        "○ ФАЙЛ НЕ ВЫБРАН"
+                    },
+                    selected: has_selection,
+                    monitor_mode: "УБОРКА ХВОСТОВ",
+                    cache_present: app.tools.tails.result.is_some(),
+                    is_scanning: scanning,
+                    scroll_id: "vd_tails_inspector_scroll",
+                    telemetry: &telemetry,
+                    help_title: "Что считается хвостом",
+                    help_body: "Поиск находит пустые папки, файлы нулевого размера, недокачанные и временные хвосты, а также битые ярлыки. Системные каталоги защищены и не обходятся. Ничего не удаляется без отметки: выбранные элементы перемещаются в корзину Windows с возможностью восстановления.",
+                };
+                shared_inspector_panel(ui, RIGHT_INSPECTOR_WIDTH, &spec, |ui| {
+                    if let Some(details) = &details {
+                        draw_inspector_details(ui, details);
+                    }
+                });
+            });
+    }
+
+    // Центральная колонка: шаги до поиска, результаты после.
     egui::CentralPanel::default()
         .frame(
             Frame::new()
                 .fill(BG)
-                .inner_margin(Margin::symmetric(22, 14)),
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 0,
+                    bottom: 16,
+                }),
         )
         .show(ctx, |ui| {
-            app.show_workspace_tabs(ui, ctx);
+            render_center_subtab_bar(app, ui, ctx);
             page_header(
                 ui,
                 "УБОРКА ХВОСТОВ И ПУСТЫХ ПАПОК",
@@ -1852,138 +2286,13 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                 ) {
                     if index < app.tools.tails_enabled.len() {
                         app.tools.tails_enabled[index] = !app.tools.tails_enabled[index];
-                        app.config_dirty = true;
+                        config_changed = true;
                     }
                 }
             }
-            if scanning {
-                ui.add_space(8.0);
-                show_tails_progress(ui, cancelling, &mut cancel_clicked);
-                ui.add_space(8.0);
-            }
-            let tools = &mut app.tools;
-            let mut new_root: Option<PathBuf> = None;
-            Frame::new()
-                .fill(CARD)
-                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if let Some(root) =
-                        root_selector(ui, tools.tails_root.as_deref(), &drives, !busy)
-                    {
-                        new_root = Some(root);
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("КАТЕГОРИИ ПОИСКА")
-                            .size(10.5)
-                            .color(WHITE)
-                            .strong(),
-                    );
-                    ui.add_space(2.0);
-                    let result = tools.tails.result.as_ref();
-                    for kind in TailKind::ALL {
-                        let index = kind.index();
-                        let count = result.map_or(0, |scan| {
-                            scan.items.iter().filter(|item| item.kind == kind).count()
-                        });
-                        let bytes: u64 = result.map_or(0, |scan| {
-                            scan.items
-                                .iter()
-                                .filter(|item| item.kind == kind)
-                                .map(|item| item.bytes)
-                                .sum()
-                        });
-                        ui.horizontal(|ui| {
-                            let mut enabled = tools.tails_enabled[index];
-                            if ui
-                                .add_enabled(!busy, egui::Checkbox::new(&mut enabled, ""))
-                                .changed()
-                            {
-                                tools.tails_enabled[index] = enabled;
-                                config_changed = true;
-                            }
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}{}",
-                                        kind.title(),
-                                        if result.is_some() {
-                                            format!(
-                                                "  —  {count} шт.  ·  {}",
-                                                format_size(bytes)
-                                            )
-                                        } else {
-                                            String::new()
-                                        }
-                                    ))
-                                    .size(10.8)
-                                    .color(if enabled { TEXT } else { MUTED })
-                                    .strong(),
-                                );
-                                ui.label(
-                                    RichText::new(kind.description())
-                                        .size(9.2)
-                                        .color(MUTED),
-                                );
-                            });
-                        });
-                        ui.add_space(2.0);
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let label = if tools.tails.scanning {
-                            if cancelling {
-                                "ОСТАНОВКА…"
-                            } else {
-                                "■ ОСТАНОВИТЬ СКАНИРОВАНИЕ"
-                            }
-                        } else if tools.tails.result.is_some() {
-                            "ПОВТОРИТЬ ПОИСК"
-                        } else {
-                            "НАЙТИ ХВОСТЫ И ПУСТЫЕ ПАПКИ"
-                        };
-                        let enabled = if tools.tails.scanning {
-                            !cancelling
-                        } else {
-                            !busy
-                        };
-                        if tool_button(ui, label, true, enabled).clicked() {
-                            if tools.tails.scanning {
-                                cancel_clicked = true;
-                            } else {
-                                start_scan = true;
-                            }
-                        }
-                        if busy {
-                            ui.add(egui::Spinner::new().size(13.0));
-                            ui.label(
-                                RichText::new(if tools.tails.scanning {
-                                    "ИДЁТ ПОИСК…"
-                                } else {
-                                    "ИДЁТ ПЕРЕМЕЩЕНИЕ В КОРЗИНУ…"
-                                })
-                                .size(10.2)
-                                .color(ACCENT_BRIGHT)
-                                .strong(),
-                            );
-                        }
-                    });
-                    status_line(ui, tools.tails.status.as_ref());
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(
-                            "Системные каталоги (Windows, Program Files, ProgramData, Users, $Recycle.Bin, System Volume Information и корни дисков) защищены и не обходятся.",
-                        )
-                        .size(8.8)
-                        .color(Color32::from_rgb(104, 104, 116)),
-                    );
-                });
-            ui.add_space(10.0);
 
-            if let Some(scan) = tools.tails.result.clone() {
+            let result = app.tools.tails.result.clone();
+            if let Some(scan) = result {
                 if scan.items.is_empty() {
                     ui.add_space(14.0);
                     ui.vertical_centered(|ui| {
@@ -2003,192 +2312,20 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                         );
                     });
                 } else {
-                    let selected_items: Vec<&TailItem> = scan
-                        .items
-                        .iter()
-                        .filter(|item| tools.tails.selected.contains(&item.path))
-                        .collect();
-                    let selected_bytes: u64 = selected_items.iter().map(|item| item.bytes).sum();
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "НАЙДЕНО: {}  ·  ВЫБРАНО: {}  ·  {}",
-                                scan.items.len(),
-                                selected_items.len(),
-                                format_size(selected_bytes)
-                            ))
-                            .size(10.8)
-                            .color(TEXT)
-                            .strong(),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if tool_button(ui, "СНЯТЬ ВСЕ", false, !busy).clicked() {
-                                tools.tails.selected.clear();
-                            }
-                            if tool_button(ui, "ВЫБРАТЬ ВСЕ", false, !busy).clicked() {
-                                tools.tails.selected =
-                                    scan.items.iter().map(|item| item.path.clone()).collect();
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    style_thin_scroll(ui);
-                    let list_height = (ui.available_height() - 62.0).max(140.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("vd_tails_list")
-                        .auto_shrink([false, false])
-                        .max_height(list_height)
-                        .show(ui, |ui| {
-                            restore_content_visuals(ui);
-                            for kind in TailKind::ALL {
-                                let group: Vec<&TailItem> = scan
-                                    .items
-                                    .iter()
-                                    .filter(|item| item.kind == kind)
-                                    .collect();
-                                if group.is_empty() {
-                                    continue;
-                                }
-                                let group_bytes: u64 = group.iter().map(|item| item.bytes).sum();
-                                ui.add_space(3.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}  //  {}  ·  {}",
-                                            kind.title(),
-                                            group.len(),
-                                            format_size(group_bytes)
-                                        ))
-                                        .size(10.8)
-                                        .color(ACCENT_BRIGHT)
-                                        .strong(),
-                                    );
-                                });
-                                ui.add_space(2.0);
-                                for item in group {
-                                    let checked = tools.tails.selected.contains(&item.path);
-                                    Frame::new()
-                                        .fill(CARD)
-                                        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-                                        .inner_margin(Margin::symmetric(8, 5))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.horizontal(|ui| {
-                                                let mut is_checked = checked;
-                                                if ui.checkbox(&mut is_checked, "").changed() {
-                                                    if is_checked {
-                                                        tools
-                                                            .tails
-                                                            .selected
-                                                            .insert(item.path.clone());
-                                                    } else {
-                                                        tools.tails.selected.remove(&item.path);
-                                                    }
-                                                }
-                                                ui.vertical(|ui| {
-                                                    ui.spacing_mut().item_spacing =
-                                                        vec2(0.0, 1.0);
-                                                    let label = ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(format!(
-                                                                "{}",
-                                                                item.path.display()
-                                                            ))
-                                                            .size(10.8)
-                                                            .color(TEXT),
-                                                        )
-                                                        .truncate()
-                                                        .sense(Sense::click()),
-                                                    );
-                                                    if label.double_clicked() {
-                                                        let _ = open_in_player(&item.path);
-                                                    }
-                                                    label.on_hover_text(format!(
-                                                        "{}\n{}",
-                                                        item.path.display(),
-                                                        item.detail
-                                                    ));
-                                                    ui.label(
-                                                        RichText::new(&item.detail)
-                                                            .size(9.0)
-                                                            .color(MUTED),
-                                                    );
-                                                });
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if item.bytes > 0 {
-                                                            ui.label(
-                                                                RichText::new(format_size(
-                                                                    item.bytes,
-                                                                ))
-                                                                .size(10.5)
-                                                                .color(ACCENT_BRIGHT)
-                                                                .strong(),
-                                                            );
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                        });
-                                    ui.add_space(2.0);
-                                }
-                            }
-                        });
-                    ui.add_space(6.0);
-                    draw_hrule(ui);
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "Выбранное будет перемещено в корзину Windows ($I/$R).",
-                            )
-                            .size(9.5)
-                            .color(MUTED),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if tool_button(
-                                ui,
-                                &format!(
-                                    "ПЕРЕМЕСТИТЬ ВЫБРАННОЕ В КОРЗИНУ ({})",
-                                    selected_items.len()
-                                ),
-                                true,
-                                !busy && !selected_items.is_empty(),
-                            )
-                            .clicked()
-                            {
-                                delete_paths.extend(
-                                    selected_items.iter().map(|item| item.path.clone()),
-                                );
-                            }
-                        });
-                    });
+                    if scanning {
+                        ui.add_space(8.0);
+                        show_tails_progress(ui, cancelling, &mut cancel_clicked);
+                        ui.add_space(8.0);
+                    }
+                    show_tails_results(ui, app, &scan, busy, &mut delete_paths);
                 }
-            } else if !tools.tails.scanning && !busy {
-                ui.add_space(24.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("ПОИСК ХВОСТОВ ЕЩЁ НЕ ВЫПОЛНЯЛСЯ")
-                            .size(15.0)
-                            .color(TEXT)
-                            .strong(),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Отметьте категории, выберите диск или папку и нажмите «НАЙТИ ХВОСТЫ И ПУСТЫЕ ПАПКИ».",
-                        )
-                        .size(11.0)
-                        .color(MUTED),
-                    );
-                });
-            }
-
-            if let Some(root) = new_root {
-                tools.tails_root = Some(root);
-                tools.tails.result = None;
-                start_scan = true;
+            } else {
+                if scanning {
+                    ui.add_space(8.0);
+                    show_tails_progress(ui, cancelling, &mut cancel_clicked);
+                    ui.add_space(8.0);
+                }
+                show_tails_intro(ui);
             }
         });
 
@@ -2208,6 +2345,230 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
     } else if start_scan {
         start_tails_scan(app, ctx);
     }
+}
+
+/// Предстартовый центр «Уборки хвостов»: заголовок, три шага и памятка.
+fn show_tails_intro(ui: &mut Ui) {
+    ui.add_space(22.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new("ПОИСК ХВОСТОВ И ПУСТЫХ ПАПОК")
+                .size(20.0)
+                .color(WHITE)
+                .strong(),
+        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Три шага: выберите источники и категории слева, запустите поиск, проверьте список и отправьте лишнее в корзину.",
+                )
+                .size(12.0)
+                .color(MUTED),
+            )
+            .wrap(),
+        );
+    });
+    ui.add_space(16.0);
+    order_steps_card(
+        ui,
+        "ПОРЯДОК ДЕЙСТВИЙ // 3 ШАГА",
+        &[
+            (
+                "ВЫБЕРИТЕ ИСТОЧНИКИ",
+                "Отметьте диск в сетке слева или добавьте отдельную папку кнопкой «ВЫБРАТЬ ПАПКУ». Системные каталоги защищены и в обход не попадают.",
+            ),
+            (
+                "ОТМЕТЬТЕ КАТЕГОРИИ",
+                "Пустые папки, файлы 0 байт, недокачанные и временные хвосты, битые ярлыки. Поиск выполняется в фоне, интерфейс остаётся отзывчивым.",
+            ),
+            (
+                "ПРОВЕРЬТЕ И ОЧИСТИТЕ",
+                "Результаты группируются по категориям. Клик по строке открывает подробности в инспекторе справа; отмеченное перемещается в корзину Windows.",
+            ),
+        ],
+    );
+    ui.add_space(14.0);
+    ui.vertical_centered(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "БЕЗОПАСНОСТЬ: системные каталоги (Windows, Program Files, ProgramData, Users, $Recycle.Bin, System Volume Information и корни дисков) защищены. Удаление — только в корзину, без безвозвратного стирания.",
+                )
+                .size(10.0)
+                .color(Color32::from_rgb(120, 120, 132)),
+            )
+            .wrap(),
+        );
+    });
+}
+
+/// Результаты «Уборки хвостов»: таблица по категориям и закреплённая
+/// нижняя панель с действием перемещения в корзину.
+fn show_tails_results(
+    ui: &mut Ui,
+    app: &mut VideoDupesApp,
+    scan: &TailScan,
+    busy: bool,
+    delete_paths: &mut Vec<PathBuf>,
+) {
+    let tools = &mut app.tools;
+    let selected_items: Vec<&TailItem> = scan
+        .items
+        .iter()
+        .filter(|item| tools.tails.selected.contains(&item.path))
+        .collect();
+    let selected_bytes: u64 = selected_items.iter().map(|item| item.bytes).sum();
+    let selected_paths: Vec<PathBuf> = selected_items
+        .iter()
+        .map(|item| item.path.clone())
+        .collect();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "НАЙДЕНО: {}  ·  ВЫБРАНО: {}  ·  {}",
+                scan.items.len(),
+                selected_items.len(),
+                format_size(selected_bytes)
+            ))
+            .size(11.5)
+            .color(TEXT)
+            .strong(),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if tool_button(ui, "СНЯТЬ ВСЕ", false, !busy).clicked() {
+                tools.tails.selected.clear();
+            }
+            if tool_button(ui, "ВЫБРАТЬ ВСЕ", false, !busy).clicked() {
+                tools.tails.selected = scan.items.iter().map(|item| item.path.clone()).collect();
+            }
+        });
+    });
+    ui.add_space(5.0);
+    let remaining = ui.available_size();
+    ui.allocate_ui_with_layout(remaining, Layout::bottom_up(Align::LEFT), |ui| {
+        ui.set_width(remaining.x);
+        ui.add_space(4.0);
+        draw_hrule(ui);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Выбранное будет перемещено в корзину Windows ($I/$R).")
+                    .size(9.8)
+                    .color(MUTED),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = format!("ПЕРЕМЕСТИТЬ ВЫБРАННОЕ В КОРЗИНУ ({})", selected_paths.len());
+                if tool_button(ui, &label, true, !busy && !selected_paths.is_empty()).clicked() {
+                    delete_paths.extend(selected_paths.iter().cloned());
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let list_height = ui.available_height().max(140.0);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), list_height),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.set_width(ui.available_width());
+                style_thin_scroll(ui);
+                egui::ScrollArea::vertical()
+                    .id_salt("vd_tails_list")
+                    .auto_shrink([false, false])
+                    .max_height(list_height)
+                    .show(ui, |ui| {
+                        restore_content_visuals(ui);
+                        ui.set_width(ui.available_width());
+                        for kind in TailKind::ALL {
+                            let group: Vec<&TailItem> =
+                                scan.items.iter().filter(|item| item.kind == kind).collect();
+                            if group.is_empty() {
+                                continue;
+                            }
+                            let group_bytes: u64 = group.iter().map(|item| item.bytes).sum();
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  //  {}  ·  {}",
+                                    kind.title(),
+                                    group.len(),
+                                    format_size(group_bytes)
+                                ))
+                                .size(11.2)
+                                .color(ACCENT_BRIGHT)
+                                .strong(),
+                            );
+                            ui.add_space(2.0);
+                            for item in group {
+                                let checked = tools.tails.selected.contains(&item.path);
+                                Frame::new()
+                                    .fill(CARD)
+                                    .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                                    .inner_margin(Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let mut is_checked = checked;
+                                            if ui.checkbox(&mut is_checked, "").changed() {
+                                                if is_checked {
+                                                    tools.tails.selected.insert(item.path.clone());
+                                                } else {
+                                                    tools.tails.selected.remove(&item.path);
+                                                }
+                                            }
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+                                                let label = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{}",
+                                                            item.path.display()
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(TEXT),
+                                                    )
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                                );
+                                                if label.clicked() {
+                                                    tools.tails.inspected = Some(item.path.clone());
+                                                }
+                                                if label.double_clicked() {
+                                                    let _ = open_in_player(&item.path);
+                                                }
+                                                label.on_hover_text(format!(
+                                                    "{}\n{}",
+                                                    item.path.display(),
+                                                    item.detail
+                                                ));
+                                                ui.label(
+                                                    RichText::new(&item.detail)
+                                                        .size(9.4)
+                                                        .color(MUTED),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if item.bytes > 0 {
+                                                        ui.label(
+                                                            RichText::new(format_size(item.bytes))
+                                                                .size(10.8)
+                                                                .color(ACCENT_BRIGHT)
+                                                                .strong(),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(2.0);
+                            }
+                        }
+                    });
+            },
+        );
+    });
 }
 
 /// Центральная панель прогресса «Уборки хвостов» с кнопкой остановки.

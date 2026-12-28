@@ -257,6 +257,9 @@ fn visit_dir(
             });
         }
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("thumbs.db") {
+            continue;
+        }
         if enabled[TailKind::Temporary.index()]
             && is_temp_tail_name(&name)
             && temp_tail_old_enough(metadata.modified().ok(), now)

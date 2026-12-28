@@ -7,12 +7,27 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=RC");
 
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let executable = out_dir
+        .ancestors()
+        .find(|path| path.file_name().is_some_and(|name| name == "build"))
+        .and_then(|path| path.parent())
+        .expect("build output directory has no target profile directory")
+        .join(format!(
+            "VOID_CLEANER{}",
+            if target_os == "windows" { ".exe" } else { "" }
+        ));
+    println!(
+        "cargo:rustc-env=CARGO_BIN_EXE_video_dupes={}",
+        executable.display()
+    );
+
+    if target_os != "windows" {
         return;
     }
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let icon = manifest_dir.join("assets").join("video_dupes.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
 
@@ -26,11 +41,39 @@ fn main() {
         "application icon not found: {}",
         icon.display()
     );
+    // The .ico must carry every standard Explorer/link size; a missing size
+    // makes shortcuts fall back to a blank/default icon on some DPI scales.
+    assert_icon_sizes(&icon, &[16, 32, 48, 256]);
     // Resource ID 1 (IDI_ICON1) is the lowest-numbered icon group, so Explorer,
     // the taskbar and shortcuts pick it as the main executable icon.
     fs::write(
         &rc,
-        format!("#define IDI_ICON1 1\nIDI_ICON1 ICON \"{icon_path}\"\n"),
+        format!(
+            "#define IDI_ICON1 1\n\
+             IDI_ICON1 ICON \"{icon_path}\"\n\
+             \n\
+             1 VERSIONINFO\n\
+             FILEVERSION 0,1,0,0\n\
+             PRODUCTVERSION 0,1,0,0\n\
+             FILEOS 0x40004\n\
+             FILETYPE 0x1\n\
+             BEGIN\n\
+               BLOCK \"StringFileInfo\"\n\
+               BEGIN\n\
+                 BLOCK \"040904E4\"\n\
+                 BEGIN\n\
+                   VALUE \"FileDescription\", \"VOID_CLEANER\"\n\
+                   VALUE \"ProductName\", \"VOID_CLEANER\"\n\
+                   VALUE \"InternalName\", \"VOID_CLEANER\"\n\
+                   VALUE \"OriginalFilename\", \"VOID_CLEANER.exe\"\n\
+                 END\n\
+               END\n\
+               BLOCK \"VarFileInfo\"\n\
+               BEGIN\n\
+                 VALUE \"Translation\", 0x409, 1252\n\
+               END\n\
+             END\n"
+        ),
     )
     .expect("failed to write icon resource");
 
@@ -50,7 +93,43 @@ fn main() {
         );
     }
 
-    println!("cargo:rustc-link-arg-bin=video_dupes={}", res.display());
+    println!("cargo:rustc-link-arg-bin=VOID_CLEANER={}", res.display());
+}
+
+/// Проверяет, что `.ico` содержит все обязательные размеры (16, 32, 48, 256 px):
+/// именно их Windows Explorer и `.lnk` запрашивают при отрисовке значка.
+fn assert_icon_sizes(icon: &std::path::Path, required: &[u16]) {
+    let bytes = fs::read(icon).unwrap_or_else(|error| {
+        panic!("failed to read icon {}: {error}", icon.display());
+    });
+    assert!(
+        bytes.len() >= 6 && u16::from_le_bytes([bytes[0], bytes[1]]) == 0 && bytes[2] == 1,
+        "{} is not a valid .ico file",
+        icon.display()
+    );
+    let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    assert!(
+        bytes.len() >= 6 + count * 16,
+        "{} has a truncated .ico directory",
+        icon.display()
+    );
+    let mut sizes = Vec::with_capacity(count);
+    for index in 0..count {
+        let entry = 6 + index * 16;
+        let width = if bytes[entry] == 0 {
+            256
+        } else {
+            u16::from(bytes[entry])
+        };
+        sizes.push(width);
+    }
+    for size in required {
+        assert!(
+            sizes.contains(size),
+            "{} is missing the required {size}px icon size (found: {sizes:?})",
+            icon.display()
+        );
+    }
 }
 
 fn resource_compiler() -> PathBuf {

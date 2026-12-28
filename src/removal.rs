@@ -1,9 +1,23 @@
 //! Безопасное удаление файлов: корзина, безвозвратное удаление и симуляция.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::scan::FileInfo;
+
+/// Снимает атрибут «только для чтения» перед удалением/переносом, чтобы
+/// Windows не отвечал `Access Denied` на read-only файлы и каталоги.
+pub fn clear_readonly_for_removal(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.permissions().readonly() {
+        let mut permissions = metadata.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
 
 /// Способ удаления.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +215,8 @@ pub fn remove_scanned_file_detailed(
                 })
             }
         },
-        RemovalMode::Permanent => fs::remove_file(&file.path)
+        RemovalMode::Permanent => clear_readonly_for_removal(&file.path)
+            .and_then(|()| fs::remove_file(&file.path))
             .map(|()| RemovalOutcome::PermanentlyDeleted { bytes: file.size })
             .map_err(|error| RemovalFailure {
                 kind: RemovalFailureKind::Other,
@@ -237,6 +252,10 @@ fn trash_failure(error: trash::Error) -> TrashFailure {
 }
 
 fn delete_to_recycle_bin(path: &std::path::Path, size: u64) -> Result<(), TrashFailure> {
+    clear_readonly_for_removal(path).map_err(|error| TrashFailure {
+        code: 0,
+        message: format!("не удалось снять атрибут «только для чтения»: {error}"),
+    })?;
     #[cfg(windows)]
     {
         // Shell-операции (включая Microsoft.VisualBasic.FileSystem.DeleteFile)

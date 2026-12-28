@@ -50,7 +50,15 @@ pub fn is_skipped_directory(path: &Path) -> bool {
         .and_then(|name| name.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if name == "$recycle.bin" || name == "system volume information" {
+    if matches!(
+        name.as_str(),
+        "windows"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "$recycle.bin"
+            | "system volume information"
+    ) {
         return true;
     }
     name == "winsxs"
@@ -161,6 +169,12 @@ fn visit_dir(
                 });
             }
         } else if file_type.is_file() {
+            let is_service_file = entry.file_name().to_str().is_some_and(|name| {
+                name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("thumbs.db")
+            });
+            if is_service_file {
+                continue;
+            }
             let Ok(metadata) = entry.metadata() else {
                 scan.errors += 1;
                 continue;

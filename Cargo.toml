@@ -6,6 +6,10 @@ rust-version = "1.89"
 description = "Автономный поиск, сравнение и безопасное удаление дубликатов видео, фото и музыки"
 license = "MIT"
 
+[[bin]]
+name = "VOID_CLEANER"
+path = "src/main.rs"
+
 # Keep the existing code style during the publication audit; these are newer
 # style-only suggestions, not correctness lints.
 [lints.clippy]

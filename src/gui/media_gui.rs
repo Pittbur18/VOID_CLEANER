@@ -839,10 +839,12 @@ pub(super) fn handle_scan_finished(
     }
     state.scanning = false;
     state.scan_progress = None;
+    let mut toast: Option<(&'static str, String)> = None;
     match outcome {
         Ok(model) => {
             let group_count = model.groups.len();
             let file_count = model.total_files();
+            let reclaimable = model.reclaimable_bytes();
             let failed = model.failed_analysis;
             state.result = Some(model);
             state.selected_file = None;
@@ -885,6 +887,19 @@ pub(super) fn handle_scan_finished(
                 )
             };
             send_scan_notification(body, notify_toast);
+            let title = match tab {
+                MediaKind::Photo => "ПОИСК ФОТО ЗАВЕРШЁН",
+                MediaKind::Music => "ПОИСК МУЗЫКИ ЗАВЕРШЁН",
+                MediaKind::Documents => "ПОИСК ДОКУМЕНТОВ ЗАВЕРШЁН",
+                MediaKind::Video => "ПОИСК ВИДЕО ЗАВЕРШЁН",
+            };
+            toast = Some((
+                title,
+                format!(
+                    "Найдено: {group_count} групп · {}",
+                    format_size(reclaimable)
+                ),
+            ));
             app.play_sound(SoundEvent::ScanComplete);
         }
         Err(error) => {
@@ -895,6 +910,15 @@ pub(super) fn handle_scan_finished(
                 app.play_sound(SoundEvent::Warning);
             }
         }
+    }
+    if let Some((title, body)) = toast {
+        let target = match tab {
+            MediaKind::Photo => AppTab::Photo,
+            MediaKind::Music => AppTab::Music,
+            MediaKind::Documents => AppTab::Documents,
+            MediaKind::Video => AppTab::Video,
+        };
+        app.queue_scan_toast(ctx, target, title, body);
     }
     ctx.request_repaint();
 }
@@ -1102,7 +1126,7 @@ pub(super) fn tab_button_label(
     // одинаковый отступ от векторного ромба слева.
     let text_width = ui.fonts(|fonts| {
         fonts
-            .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), Color32::WHITE)
+            .layout_no_wrap(label.to_owned(), FontId::proportional(14.5), Color32::WHITE)
             .size()
             .x
     });
@@ -1186,7 +1210,7 @@ pub(super) fn tab_button_label(
         pos2(rect.center().x + 11.0, rect.center().y - 1.0),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(13.0),
+        FontId::proportional(14.5),
         if active { WHITE } else { TEXT },
     );
     response.on_hover_text(hover_text)
@@ -1248,7 +1272,7 @@ fn show_media_settings(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: 
     };
     let subtitle = format!("{}  //  ИСТОЧНИКИ · ФИЛЬТРЫ · АЛГОРИТМ", kind.label());
     egui::SidePanel::left(format!("md_settings_{}", kind.cache_key()))
-        .exact_width(350.0)
+        .exact_width(LEFT_SIDEBAR_WIDTH)
         .resizable(false)
         .frame(
             Frame::new()
@@ -1264,57 +1288,17 @@ fn show_media_settings(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: 
                 |ui| {
                     config_card_icon(ui, Some(CardIcon::Sources), "ИСТОЧНИКИ", |ui| {
                         let drives = app.drives.clone();
-                        let mut folders_changed = drive_chip_grid(
+                        let salt = format!("md_drive_chips_{}", kind.cache_key());
+                        if source_picker_block(
                             ui,
-                            &format!("md_drive_chips_{}", kind.cache_key()),
+                            &salt,
                             &drives,
                             &mut state.config.folders,
-                        );
-                        let extra_folders: Vec<PathBuf> = state
-                            .config
-                            .folders
-                            .iter()
-                            .filter(|folder| !config::is_drive_root(folder))
-                            .cloned()
-                            .collect();
-                        let mut remove_folder: Option<PathBuf> = None;
-                        for (index, folder) in extra_folders.iter().enumerate() {
-                            if folder_row(
-                                ui,
-                                ("md_source_folder", index),
-                                folder,
-                                "Убрать папку из источников",
-                            ) {
-                                remove_folder = Some(folder.clone());
-                            }
-                        }
-                        if let Some(folder) = remove_folder {
-                            state
-                                .config
-                                .folders
-                                .retain(|item| !same_path(item, &folder));
-                            folders_changed = true;
-                        }
-                        if folders_changed {
-                            normalize_folders(&mut state.config.folders);
+                            &format!("Выберите папку для вкладки {}", kind.label()),
+                            true,
+                            &mut app.last_clicked_drive,
+                        ) {
                             app.config_dirty = true;
-                        }
-                        if soft_add_button(ui, "ДОБАВИТЬ ПАПКУ", false).clicked() {
-                            if let Some(folder) = rfd::FileDialog::new()
-                                .set_title(format!("Выберите папку для вкладки {}", kind.label()))
-                                .pick_folder()
-                            {
-                                if !state
-                                    .config
-                                    .folders
-                                    .iter()
-                                    .any(|item| same_path(item, &folder))
-                                {
-                                    state.config.folders.push(folder);
-                                    normalize_folders(&mut state.config.folders);
-                                    app.config_dirty = true;
-                                }
-                            }
                         }
                     });
 
@@ -1329,7 +1313,7 @@ fn show_media_settings(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: 
                             if exclusions.is_empty() {
                                 ui.label(
                                     RichText::new("Каталоги не исключены")
-                                        .size(10.2)
+                                        .size(12.0)
                                         .color(MUTED),
                                 );
                             } else {
@@ -1358,10 +1342,12 @@ fn show_media_settings(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: 
                                 }
                             }
                             if soft_add_button(ui, "ИСКЛЮЧИТЬ ПАПКУ", true).clicked() {
-                                if let Some(folder) = rfd::FileDialog::new()
-                                    .set_title("Выберите папку-исключение")
-                                    .pick_folder()
-                                {
+                                if let Some(folder) = pick_folder_for_drive(
+                                    "Выберите папку-исключение",
+                                    state.config.folders.as_slice(),
+                                    app.last_clicked_drive.as_deref(),
+                                    state.config.exclusions.as_slice(),
+                                ) {
                                     if !state
                                         .config
                                         .exclusions
@@ -1520,11 +1506,11 @@ fn show_media_settings(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: 
                         }
                         ui.label(
                             RichText::new("Через запятую; пусто — все поддерживаемые форматы")
-                                .size(9.0)
+                                .size(11.5)
                                 .color(Color32::from_rgb(112, 112, 128)),
                         );
                         if let Some(error) = &state.extensions_error {
-                            ui.label(RichText::new(error).size(10.5).color(ACCENT_BRIGHT));
+                            ui.label(RichText::new(error).size(12.0).color(ACCENT_BRIGHT));
                         }
                         ui.add_space(2.0);
                         if tactical_checkbox(
@@ -1559,7 +1545,7 @@ fn show_media_settings(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: 
                         }
                     });
                     if let Some(error) = &app.config_error {
-                        ui.label(RichText::new(error).size(11.0).color(ACCENT_BRIGHT));
+                        ui.label(RichText::new(error).size(12.8).color(ACCENT_BRIGHT));
                     }
                 },
                 |ui| {
@@ -1612,13 +1598,14 @@ fn show_media_center(
 ) {
     if state.deleting {
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(BG)
-                    .inner_margin(Margin::symmetric(18, 18)),
-            )
+            .frame(Frame::new().fill(BG).inner_margin(Margin {
+                left: 18,
+                right: 18,
+                top: 0,
+                bottom: 18,
+            }))
             .show(ctx, |ui| {
-                app.show_workspace_tabs(ui, ctx);
+                render_center_subtab_bar(app, ui, ctx);
                 workspace_header(ui, "УДАЛЕНИЕ // ВЫПОЛНЯЕТСЯ", "", None, false);
                 show_media_removal_ui(state, ui);
             });
@@ -1626,13 +1613,14 @@ fn show_media_center(
     }
     if state.scanning {
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(BG)
-                    .inner_margin(Margin::symmetric(18, 18)),
-            )
+            .frame(Frame::new().fill(BG).inner_margin(Margin {
+                left: 18,
+                right: 18,
+                top: 0,
+                bottom: 18,
+            }))
             .show(ctx, |ui| {
-                app.show_workspace_tabs(ui, ctx);
+                render_center_subtab_bar(app, ui, ctx);
                 workspace_header(ui, "СКАНИРОВАНИЕ // ИДЁТ ОБРАБОТКА", "", None, false);
                 show_media_scanning_ui(state, ui, full_animations, scan_glints);
             });
@@ -1640,13 +1628,14 @@ fn show_media_center(
     }
     if state.result.is_none() {
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(BG)
-                    .inner_margin(Margin::symmetric(18, 18)),
-            )
+            .frame(Frame::new().fill(BG).inner_margin(Margin {
+                left: 18,
+                right: 18,
+                top: 0,
+                bottom: 18,
+            }))
             .show(ctx, |ui| {
-                app.show_workspace_tabs(ui, ctx);
+                render_center_subtab_bar(app, ui, ctx);
                 workspace_header(
                     ui,
                     "ОЖИДАНИЕ ЗАПУСКА // ВЫБЕРИТЕ ИСТОЧНИКИ СЛЕВА",
@@ -1675,13 +1664,14 @@ fn show_media_center(
     let mut chart_extension = state.chart_extension.clone();
     let mut chart_scroll_to = state.chart_scroll_to;
     egui::CentralPanel::default()
-        .frame(
-            Frame::new()
-                .fill(BG)
-                .inner_margin(Margin::symmetric(18, 16)),
-        )
+        .frame(Frame::new().fill(BG).inner_margin(Margin {
+            left: 18,
+            right: 18,
+            top: 0,
+            bottom: 16,
+        }))
         .show(ctx, |ui| {
-            app.show_workspace_tabs(ui, ctx);
+            render_center_subtab_bar(app, ui, ctx);
             if let Some(animation) = freed_animation {
                 let now = ui.input(|input| input.time);
                 draw_freed_banner(ui, &animation, now);
@@ -1713,7 +1703,7 @@ fn show_media_center(
                 true,
             );
             if let Some(notice) = &model.notice {
-                ui.label(RichText::new(notice).size(11.5).color(MUTED));
+                ui.label(RichText::new(notice).size(13.5).color(MUTED));
             }
             analysis_error_banner(
                 ui,
@@ -1723,7 +1713,7 @@ fn show_media_center(
             );
             for message in delete_messages.iter().take(3) {
                 ui.add(
-                    egui::Label::new(RichText::new(message).size(11.0).color(ACCENT_BRIGHT)).wrap(),
+                    egui::Label::new(RichText::new(message).size(12.8).color(ACCENT_BRIGHT)).wrap(),
                 );
             }
             if delete_messages.len() > 3 {
@@ -1732,7 +1722,7 @@ fn show_media_center(
                         "… и ещё {} сообщений удаления.",
                         delete_messages.len() - 3
                     ))
-                    .size(11.0)
+                    .size(12.8)
                     .color(MUTED),
                 );
             }
@@ -1842,7 +1832,7 @@ fn show_media_center(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("ФИЛЬТР ФОРМАТА: .{extension}"))
-                            .size(10.0)
+                            .size(12.0)
                             .color(ACCENT_BRIGHT)
                             .strong(),
                     );
@@ -1856,7 +1846,7 @@ fn show_media_center(
             ui.add_space(7.0);
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("БЫСТРЫЕ ПРЕСЕТЫ:").size(11.0).color(MUTED));
+                ui.label(RichText::new("БЫСТРЫЕ ПРЕСЕТЫ:").size(12.8).color(MUTED));
                 if outline_button(ui, "ОСТАВИТЬ СТАРЕЙШИЕ").clicked() {
                     chosen_preset = Some(Preset::Oldest);
                 }
@@ -2012,7 +2002,7 @@ fn show_media_scanning_ui(state: &mut MediaTabState, ui: &mut Ui, animated: bool
             } else {
                 String::from("подготовка…")
             })
-            .size(12.5)
+            .size(14.0)
             .color(TEXT),
         );
         ui.add_space(18.0);
@@ -2020,14 +2010,14 @@ fn show_media_scanning_ui(state: &mut MediaTabState, ui: &mut Ui, animated: bool
         if cancelled {
             ui.label(
                 RichText::new("ОСТАНОВКА СКАНИРОВАНИЯ…")
-                    .size(11.5)
+                    .size(13.5)
                     .color(ACCENT_BRIGHT),
             );
             ui.add_space(8.0);
         }
         ui.label(
             RichText::new("Фоновая работа не блокирует окно. Остановить задачу можно слева.")
-                .size(11.0)
+                .size(12.8)
                 .color(MUTED),
         );
         ui.add_space(12.0);
@@ -2112,7 +2102,7 @@ fn show_media_removal_ui(state: &MediaTabState, ui: &mut Ui) {
         ui.add_space(16.0);
         ui.label(
             RichText::new("Каждый файл перепроверяется перед удалением.")
-                .size(11.0)
+                .size(12.8)
                 .color(MUTED),
         );
     });
@@ -2139,7 +2129,7 @@ fn show_media_empty_state(
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new("Ни один файл не удаляется без вашего подтверждения.")
-                        .size(11.0)
+                        .size(12.8)
                         .color(MUTED),
                 );
                 return;
@@ -2158,11 +2148,11 @@ fn show_media_empty_state(
                     "Измените фильтры или источники и запустите сканирование повторно."
                 }
             };
-            ui.label(RichText::new(hint).size(13.0).color(MUTED));
+            ui.label(RichText::new(hint).size(14.5).color(MUTED));
             ui.add_space(10.0);
             ui.label(
                 RichText::new("Ни один файл не удаляется без вашего подтверждения.")
-                    .size(11.0)
+                    .size(12.8)
                     .color(MUTED),
             );
         });
@@ -2200,7 +2190,7 @@ fn show_media_empty_state(
                 .strong(),
         );
         ui.add_space(10.0);
-        ui.label(RichText::new(subtitle).size(12.5).color(MUTED));
+        ui.label(RichText::new(subtitle).size(14.0).color(MUTED));
         ui.add_space(22.0);
         Frame::new()
             .fill(Color32::from_rgba_unmultiplied(18, 18, 22, 238))
@@ -2212,12 +2202,12 @@ fn show_media_empty_state(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("ПОРЯДОК ДЕЙСТВИЙ")
-                            .size(10.0)
+                            .size(12.0)
                             .color(ACCENT_BRIGHT)
                             .strong(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("3 ШАГА").size(9.5).color(MUTED));
+                        ui.label(RichText::new("3 ШАГА").size(11.5).color(MUTED));
                     });
                 });
                 ui.add_space(5.0);
@@ -2228,12 +2218,12 @@ fn show_media_empty_state(
                         ui.horizontal(|ui| {
                             step_badge(ui, index + 1);
                             ui.add_space(4.0);
-                            ui.label(RichText::new(*step).size(12.0).color(TEXT));
+                            ui.label(RichText::new(*step).size(13.5).color(TEXT));
                         });
                         if index + 1 < steps.len() {
                             ui.horizontal(|ui| {
                                 ui.add_space(6.0);
-                                ui.label(RichText::new("↓").size(11.0).color(MUTED));
+                                ui.label(RichText::new("↓").size(12.8).color(MUTED));
                             });
                         }
                     }
@@ -2247,7 +2237,7 @@ fn show_media_empty_state(
                                 ui.set_width(step_width);
                                 step_badge(ui, index + 1);
                                 ui.add_space(7.0);
-                                ui.label(RichText::new(*step).size(11.5).color(TEXT));
+                                ui.label(RichText::new(*step).size(13.5).color(TEXT));
                             });
                             if index + 1 < steps.len() {
                                 ui.add_space(2.0);
@@ -2261,7 +2251,7 @@ fn show_media_empty_state(
         ui.add_space(14.0);
         ui.label(
             RichText::new("Настройки этой вкладки независимы и сохраняются в config.json.")
-                .size(11.0)
+                .size(12.8)
                 .color(MUTED),
         );
     });
@@ -2354,12 +2344,12 @@ fn draw_media_group_card(
                         );
                         ui.label(
                             RichText::new(media_group_kind_label(media_kind, group.kind))
-                                .size(10.5)
+                                .size(12.0)
                                 .color(ACCENT_BRIGHT),
                         );
                         if let Some(distance) = media_distance_label(media_kind, group.max_distance)
                         {
-                            ui.label(RichText::new(distance).size(10.5).color(MUTED));
+                            ui.label(RichText::new(distance).size(12.0).color(MUTED));
                         }
                     });
                     ui.label(
@@ -2370,7 +2360,7 @@ fn draw_media_group_card(
                             file_count.saturating_sub(group.selected.len()),
                             group.selected.len()
                         ))
-                        .size(11.0)
+                        .size(12.8)
                         .color(MUTED),
                     );
                 });
@@ -2422,23 +2412,23 @@ fn draw_media_group_card(
                                     );
                                     if file_index == group.oldest {
                                         ui.label(
-                                            RichText::new("[СТАРЕЙШИЙ]").size(10.0).color(MUTED),
+                                            RichText::new("[СТАРЕЙШИЙ]").size(12.0).color(MUTED),
                                         );
                                     }
                                     if file_index == group.newest {
                                         ui.label(
-                                            RichText::new("[НОВЕЙШИЙ]").size(10.0).color(MUTED),
+                                            RichText::new("[НОВЕЙШИЙ]").size(12.0).color(MUTED),
                                         );
                                     }
                                     if file_index == group.best_name {
                                         ui.label(
-                                            RichText::new("[ЛУЧШЕЕ ИМЯ]").size(10.0).color(MUTED),
+                                            RichText::new("[ЛУЧШЕЕ ИМЯ]").size(12.0).color(MUTED),
                                         );
                                     }
                                     if group.best_quality == Some(file_index) {
                                         ui.label(
                                             RichText::new("[ЛУЧШЕЕ КАЧЕСТВО]")
-                                                .size(10.0)
+                                                .size(12.0)
                                                 .color(ACCENT_BRIGHT),
                                         );
                                     }
@@ -2446,14 +2436,14 @@ fn draw_media_group_card(
                                     if marked {
                                         ui.label(
                                             RichText::new("[В ОЧЕРЕДИ]")
-                                                .size(10.0)
+                                                .size(12.0)
                                                 .color(ACCENT_BRIGHT),
                                         );
                                     }
                                     if would_be_last {
                                         ui.label(
                                             RichText::new("[ПОСЛЕДНЯЯ КОПИЯ]")
-                                                .size(10.0)
+                                                .size(12.0)
                                                 .color(ACCENT_BRIGHT),
                                         );
                                     }
@@ -2461,7 +2451,7 @@ fn draw_media_group_card(
                                 if let Some(summary) = media_file_short_meta(&file) {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(summary).size(10.5).color(TEXT),
+                                            RichText::new(summary).size(12.0).color(TEXT),
                                         )
                                         .truncate(),
                                     );
@@ -2475,7 +2465,7 @@ fn draw_media_group_card(
                                                 .map(|path| path.display().to_string())
                                                 .unwrap_or_default(),
                                         )
-                                        .size(10.5)
+                                        .size(12.0)
                                         .color(MUTED),
                                     )
                                     .truncate(),
@@ -2484,12 +2474,12 @@ fn draw_media_group_card(
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format_size(file.info.size))
-                                        .size(11.5)
+                                        .size(13.5)
                                         .color(TEXT),
                                 );
                                 ui.label(
                                     RichText::new(format_timestamp(file.info.modified))
-                                        .size(10.0)
+                                        .size(12.0)
                                         .color(MUTED),
                                 );
                             });
@@ -2636,25 +2626,85 @@ fn media_comparison_pair(group: &MediaGroup, inspected: usize) -> Option<(usize,
 }
 
 fn show_media_inspector(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &egui::Context) {
-    // Тот же размер панели и видоискателя, что и в «ДУБЛИКАТЫ // ВИДЕО».
-    let width = if state.compare_mode { 520.0 } else { 368.0 };
     let kind = state.kind;
+    let has_selection = state
+        .selected_file
+        .and_then(|(group_index, file_index)| {
+            state
+                .result
+                .as_ref()?
+                .groups
+                .get(group_index)?
+                .files
+                .get(file_index)
+        })
+        .is_some();
+    let (total, free) = selected_volume_space(&state.config.folders);
+    let total_text = if total > 0 {
+        format_capacity(total)
+    } else {
+        "—".to_string()
+    };
+    let free_text = if total > 0 {
+        format_capacity(free)
+    } else {
+        "—".to_string()
+    };
+    let cache_present = tab_cache_present(&state.config);
+    let telemetry = vec![
+        ("ОБЪЁМ ВЫБРАННЫХ ДИСКОВ", total_text, false),
+        ("СВОБОДНО НА НИХ", free_text, true),
+        (
+            "ИСКЛЮЧЕНО ПАПОК",
+            state.config.exclusions.len().to_string(),
+            false,
+        ),
+        (
+            "КЭШ ТЕКУЩЕЙ ВКЛАДКИ",
+            if cache_present {
+                "ГОТОВ"
+            } else {
+                "ПУСТ"
+            }
+            .to_string(),
+            cache_present,
+        ),
+    ];
+    let monitor_mode = match (kind, state.config.mode) {
+        (MediaKind::Music, SearchMode::Similar) => "ПОХОЖИЕ / Lofty",
+        (_, SearchMode::Exact) => "ТОЧНЫЕ / BLAKE3",
+        (MediaKind::Video, SearchMode::Similar) => "ПОХОЖИЕ / dHash",
+        (MediaKind::Photo, SearchMode::Similar) => "ПОХОЖИЕ / dHash",
+        (MediaKind::Documents, SearchMode::Similar) => "ТОЧНЫЕ / BLAKE3",
+    };
+    let (help_title, help_body) = algorithm_help(kind, state.config.mode);
+    let spec = SharedInspectorSpec {
+        badge: if has_selection {
+            "● ФАЙЛ ВЫБРАН"
+        } else {
+            "○ ФАЙЛ НЕ ВЫБРАН"
+        },
+        selected: has_selection,
+        monitor_mode,
+        cache_present,
+        is_scanning: state.scanning,
+        scroll_id: "md_inspector_scroll",
+        telemetry: &telemetry,
+        help_title,
+        help_body,
+    };
     egui::SidePanel::right(format!("md_inspector_{}", kind.cache_key()))
-        .exact_width(width)
+        .exact_width(RIGHT_INSPECTOR_WIDTH)
         .resizable(false)
         .frame(
             Frame::new()
                 .fill(BG)
-                .inner_margin(Margin::symmetric(16, 14)),
+                .inner_margin(Margin::symmetric(10, 10)),
         )
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(format!("md_inspector_scroll_{}", kind.cache_key()))
-                .auto_shrink([false, false])
-                .max_height((ui.available_height() - 32.0).max(48.0))
-                .show(ui, |ui| media_inspector_body(app, state, ui));
-            ui.add_space(4.0);
-            paint_hotkey_hints(ui);
+            shared_inspector_panel(ui, RIGHT_INSPECTOR_WIDTH, &spec, |ui| {
+                media_inspector_body(app, state, ui);
+            });
         });
 }
 
@@ -2663,7 +2713,7 @@ fn media_inspector_body(app: &mut VideoDupesApp, state: &mut MediaTabState, ui: 
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("ИНСПЕКТОР")
-                .size(13.0)
+                .size(14.5)
                 .color(ACCENT_BRIGHT)
                 .strong(),
         );
@@ -2676,7 +2726,7 @@ fn media_inspector_body(app: &mut VideoDupesApp, state: &mut MediaTabState, ui: 
                 .add(
                     egui::Button::new(
                         RichText::new(label)
-                            .size(10.5)
+                            .size(12.0)
                             .color(if compare_mode { WHITE } else { TEXT })
                             .strong(),
                     )
@@ -2733,14 +2783,6 @@ fn media_inspector_body(app: &mut VideoDupesApp, state: &mut MediaTabState, ui: 
         })
     });
     let Some((file_index, group_kind, is_marked, group_size, file, compare)) = selected else {
-        empty_inspector_summary(
-            ui,
-            state.kind,
-            state.config.mode,
-            &state.config.folders,
-            state.config.exclusions.len(),
-            tab_cache_present(&state.config),
-        );
         return;
     };
 
@@ -2762,7 +2804,7 @@ fn media_inspector_body(app: &mut VideoDupesApp, state: &mut MediaTabState, ui: 
             } else {
                 "○ ОСТАЁТСЯ В ГРУППЕ"
             })
-            .size(11.0)
+            .size(12.8)
             .color(if is_marked { ACCENT_BRIGHT } else { MUTED }),
         );
         ui.label(
@@ -2772,7 +2814,7 @@ fn media_inspector_body(app: &mut VideoDupesApp, state: &mut MediaTabState, ui: 
                 group_size,
                 media_algorithm_label(state.kind, state.config.mode)
             ))
-            .size(10.5)
+            .size(12.0)
             .color(MUTED),
         );
     });
@@ -2795,7 +2837,7 @@ fn media_inspector_body(app: &mut VideoDupesApp, state: &mut MediaTabState, ui: 
         );
     });
     if let Some(MediaPreviewState::Failed(error)) = state.previews.get(&path) {
-        ui.add(egui::Label::new(RichText::new(error).size(10.5).color(ACCENT_BRIGHT)).wrap());
+        ui.add(egui::Label::new(RichText::new(error).size(12.0).color(ACCENT_BRIGHT)).wrap());
     }
     ui.add_space(8.0);
 
@@ -2966,7 +3008,7 @@ fn media_preview_thumb(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 text,
-                FontId::proportional(10.5),
+                FontId::proportional(12.0),
                 MUTED,
             );
         }
@@ -2974,7 +3016,7 @@ fn media_preview_thumb(
 }
 
 fn media_metric_row(ui: &mut Ui, label: &str, value: &str, winner: bool) {
-    ui.label(RichText::new(label).size(9.5).color(MUTED));
+    ui.label(RichText::new(label).size(11.5).color(MUTED));
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.label(
             RichText::new(if winner {
@@ -2982,7 +3024,7 @@ fn media_metric_row(ui: &mut Ui, label: &str, value: &str, winner: bool) {
             } else {
                 value.to_string()
             })
-            .size(11.0)
+            .size(12.8)
             .color(if winner { ACCENT_BRIGHT } else { TEXT })
             .strong(),
         );
@@ -3015,13 +3057,13 @@ fn media_comparison_card(ui: &mut Ui, kind: MediaKind, card: MediaCompareCard<'_
         .show(ui, |ui| {
             ui.label(
                 RichText::new(card.role)
-                    .size(11.0)
+                    .size(12.8)
                     .color(if card.inspected { ACCENT_BRIGHT } else { TEXT })
                     .strong(),
             );
             ui.label(
                 RichText::new(card.status)
-                    .size(9.5)
+                    .size(11.5)
                     .color(card.status_color),
             );
             ui.add_space(5.0);
@@ -3032,7 +3074,7 @@ fn media_comparison_card(ui: &mut Ui, kind: MediaKind, card: MediaCompareCard<'_
             ui.add(
                 egui::Label::new(
                     RichText::new(file_name(&card.file.info.path))
-                        .size(12.5)
+                        .size(14.0)
                         .color(TEXT)
                         .strong(),
                 )
@@ -3121,7 +3163,7 @@ fn show_media_compare_view(
     ui.add(
         egui::Label::new(
             RichText::new(format!("ПРОСМОТР: {inspected_name}"))
-                .size(11.5)
+                .size(13.5)
                 .color(TEXT)
                 .strong(),
         )
@@ -3143,7 +3185,7 @@ fn show_media_compare_view(
                 MediaKind::Documents => "1 : 1  //  ТОЧНЫЕ КОПИИ ДОКУМЕНТОВ  /  BLAKE3",
             },
         })
-        .size(10.0)
+        .size(12.0)
         .color(MUTED),
     );
     ui.add_space(5.0);
@@ -3199,7 +3241,7 @@ fn show_media_compare_view(
                 RichText::new(
                     "▲ ДУБЛИКАТ ИМЕЕТ БОЛЬШЕЕ РАЗРЕШЕНИЕ, БИТРЕЙТ ИЛИ ЧАСТОТУ — ПРОВЕРЬТЕ ВЫБОР ПЕРЕД УДАЛЕНИЕМ",
                 )
-                .size(10.0)
+                .size(12.0)
                 .color(ACCENT_BRIGHT),
             )
             .wrap(),
@@ -3210,7 +3252,7 @@ fn show_media_compare_view(
             RichText::new(
                 "▲ — БОЛЬШИЙ ПОКАЗАТЕЛЬ. ФОТО: ПИКСЕЛИ → ОБЪЁМ. МУЗЫКА: LOSSLESS → БИТРЕЙТ → ЧАСТОТА → ОБЪЁМ.",
             )
-            .size(9.0)
+            .size(11.5)
             .color(MUTED),
         )
         .wrap(),
@@ -3263,7 +3305,7 @@ fn media_inspector_path_actions(
         ui.add(
             egui::Label::new(
                 RichText::new(path.display().to_string())
-                    .size(11.0)
+                    .size(12.8)
                     .color(TEXT),
             )
             .wrap(),
@@ -3291,7 +3333,7 @@ fn media_inspector_path_actions(
     }
     ui.add_space(8.0);
     if let Some(error) = app.config_error.as_ref() {
-        ui.label(RichText::new(error).size(10.5).color(ACCENT_BRIGHT));
+        ui.label(RichText::new(error).size(12.0).color(ACCENT_BRIGHT));
     }
 }
 
@@ -3329,7 +3371,7 @@ fn show_media_bottom(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                     if let Some(text) = &status_text {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(text).size(11.5).color(if status_error {
+                                RichText::new(text).size(13.5).color(if status_error {
                                     ACCENT_BRIGHT
                                 } else {
                                     MUTED
@@ -3347,7 +3389,7 @@ fn show_media_bottom(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                             } else {
                                 "Проверка не изменяет файлы. Удаление — только после подтверждения."
                             })
-                            .size(11.5)
+                            .size(13.5)
                             .color(MUTED),
                         );
                     }
@@ -3357,7 +3399,7 @@ fn show_media_bottom(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                             selected_count,
                             format_size(selected_bytes)
                         ))
-                        .size(12.5)
+                        .size(14.0)
                         .color(if selected_count > 0 {
                             TEXT
                         } else {
@@ -3471,7 +3513,7 @@ fn show_media_review(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                         RichText::new(
                             "Проверьте состав очереди. Снимите отметку с файлов, которые нужно сохранить.",
                         )
-                        .size(11.5)
+                        .size(13.5)
                         .color(MUTED),
                     );
                 });
@@ -3481,7 +3523,7 @@ fn show_media_review(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
             ui.add_space(6.0);
             if review_animation.is_none() {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("СПОСОБ:").size(11.0).color(MUTED));
+                    ui.label(RichText::new("СПОСОБ:").size(12.8).color(MUTED));
                     ui.selectable_value(
                         &mut choice,
                         RemovalChoice::Trash,
@@ -3498,7 +3540,7 @@ fn show_media_review(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                         RichText::new(
                             "Безвозвратное удаление необратимо. В корзину вернуть файлы будет нельзя.",
                         )
-                        .size(11.0)
+                        .size(12.8)
                         .color(ACCENT_BRIGHT),
                     );
                 }
@@ -3509,7 +3551,7 @@ fn show_media_review(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                 };
                 ui.label(
                     RichText::new(format!("СПОСОБ: {chosen}  //  выбор зафиксирован"))
-                        .size(11.0)
+                        .size(12.8)
                         .color(MUTED),
                 );
             }
@@ -3553,7 +3595,7 @@ fn show_media_review(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             RichText::new(format!("ГРУППА {group_number}"))
-                                                .size(13.0)
+                                                .size(14.5)
                                                 .color(TEXT)
                                                 .strong(),
                                         );
@@ -3561,7 +3603,7 @@ fn show_media_review(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                                             RichText::new(format!(
                                                 "  //  ОСТАЁТСЯ: {remaining_text}  //  файлов в группе: {total_in_group}"
                                             ))
-                                            .size(11.0)
+                                            .size(12.8)
                                             .color(if remaining_names.is_empty() {
                                                 ACCENT_BRIGHT
                                             } else {
@@ -3596,7 +3638,7 @@ fn show_media_review(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                                                 .checkbox(
                                                     &mut keep_marked,
                                                     RichText::new("УДАЛИТЬ")
-                                                        .size(11.0)
+                                                        .size(12.8)
                                                         .color(ACCENT_BRIGHT),
                                                 )
                                                 .changed()
@@ -3634,7 +3676,7 @@ fn show_media_review(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                                                     RichText::new(format!(
                                                         "{first}  //  {second}"
                                                     ))
-                                                    .size(11.0)
+                                                    .size(12.8)
                                                     .color(MUTED),
                                                 );
                                                 if let Some(MediaMeta::Music(meta)) = meta {
@@ -3651,14 +3693,14 @@ fn show_media_review(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                                                     };
                                                     ui.label(
                                                         RichText::new(artist_title)
-                                                            .size(11.0)
+                                                            .size(12.8)
                                                             .color(TEXT),
                                                     );
                                                 }
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(path.display().to_string())
-                                                            .size(10.5)
+                                                            .size(12.0)
                                                             .color(MUTED),
                                                     )
                                                     .truncate(),
@@ -3684,7 +3726,7 @@ fn show_media_review(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                             "ИТОГО К УДАЛЕНИЮ: {selected_now}  //  {}",
                             format_size(selected_now_bytes)
                         ))
-                        .size(13.0)
+                        .size(14.5)
                         .color(if selected_now > 0 { TEXT } else { MUTED })
                         .strong(),
                     );
@@ -3693,7 +3735,7 @@ fn show_media_review(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                             RichText::new(
                                 "Все отметки сняты — закройте окно, чтобы ничего не удалять.",
                             )
-                            .size(11.0)
+                            .size(12.8)
                             .color(MUTED),
                         );
                     }
@@ -3708,7 +3750,7 @@ fn show_media_review(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &e
                                 "ПОДГОТОВКА УДАЛЕНИЯ  //  {:.0}%",
                                 progress * 100.0
                             ))
-                            .size(11.5)
+                            .size(13.5)
                             .color(ACCENT_BRIGHT)
                             .strong(),
                         );
@@ -3885,7 +3927,7 @@ fn draw_media_review_animation_card(
                 GroupKind::Similar => "ПОХОЖАЯ ВЕРСИЯ",
             }
         ),
-        FontId::proportional(9.5),
+        FontId::proportional(11.5),
         fx::fade(ACCENT_BRIGHT, fade),
     );
     painter.text(
@@ -3900,7 +3942,7 @@ fn draw_media_review_animation_card(
         pos2(text_x, rect.top() + 49.0),
         Align2::LEFT_TOP,
         format!("{first}  //  {second}"),
-        FontId::proportional(10.5),
+        FontId::proportional(12.0),
         fx::fade(MUTED, fade),
     );
     // След клинка обрезается карточкой, брызги вылетают за её пределы

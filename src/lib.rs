@@ -2,6 +2,7 @@
 //! дубликатов видео, фото и музыки.
 
 pub mod app;
+pub mod broken_files;
 pub mod cli;
 pub mod config;
 pub mod duplicates;

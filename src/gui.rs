@@ -1,5 +1,6 @@
 //! Тёмный десктопный интерфейс VIDEO_DUPES на eframe/egui.
 
+mod broken_files_gui;
 mod charts;
 mod inspector;
 mod media_gui;
@@ -44,13 +45,16 @@ use crate::similar::{self, MediaTools, PreviewImage, SimilarOutcome, VideoMeta};
 use crate::sound::{self, SoundEvent};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
-    LayerId, Layout, Margin, Order, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2,
+    LayerId, Layout, Margin, Order, Rect, RichText, Sense, Shape, Stroke, TextStyle, Ui, Vec2,
+    pos2, vec2,
 };
 
 use inspector::winning_side;
 use video_gui::video_cache_present;
 
 const BG: Color32 = Color32::from_rgb(11, 11, 13);
+const HEADER_BG: Color32 = Color32::from_rgb(11, 12, 16);
+const WINDOW_BORDER: Color32 = Color32::from_rgb(88, 17, 27);
 const CARD: Color32 = Color32::from_rgb(18, 18, 22);
 const CARD_ALT: Color32 = Color32::from_rgb(23, 23, 28);
 const CARD_BORDER: Color32 = Color32::from_rgb(34, 34, 40);
@@ -65,6 +69,17 @@ const WHITE: Color32 = Color32::from_rgb(248, 248, 250);
 /// Подписи и значения правого инспектора: светлее общего MUTED.
 pub(super) const INSPECTOR_LABEL: Color32 = Color32::from_rgb(184, 184, 196);
 pub(super) const INSPECTOR_VALUE: Color32 = Color32::from_rgb(242, 242, 247);
+/// Единая ширина левой панели настроек для всех разделов и подвкладок.
+pub const LEFT_SIDEBAR_WIDTH: f32 = 288.0;
+/// Единая ширина правого инспектора для всех разделов и подвкладок.
+pub const RIGHT_INSPECTOR_WIDTH: f32 = 344.0;
+/// Зафиксированные габариты верхней части «ИНСПЕКТОРА» и видоискателя
+/// «СИСТЕМНЫЙ МОНИТОР»: не зависят от вкладки и от ширины инспектора.
+const INSPECTOR_HEADER_HEIGHT: f32 = 24.0;
+const MONITOR_CARD_HEIGHT: f32 = 210.0;
+const MONITOR_RADAR_RADIUS: f32 = 84.0;
+const ACTIVE_TAB_SCANNING_ID: &str = "vd_active_tab_scanning";
+const SCAN_TOAST_SECONDS: f64 = 7.0;
 const THUMB_WIDTH: u32 = 160;
 const THUMB_HEIGHT: u32 = 90;
 const PREVIEW_WORKERS: usize = 4;
@@ -176,6 +191,8 @@ fn run_with_options(minimized: bool) -> eframe::Result<()> {
         .with_inner_size([1540.0, 930.0])
         .with_min_inner_size([1220.0, 720.0])
         .with_clamp_size_to_monitor_size(true)
+        .with_decorations(false)
+        .with_transparent(false)
         .with_title(crate::smart_organizer::MAIN_WINDOW_TITLE);
     let viewport = match window_icon() {
         Some(icon) => viewport.with_icon(icon),
@@ -208,6 +225,7 @@ pub fn dump_ui_screens(directory: &Path) -> Result<Vec<PathBuf>, String> {
 fn demo_app() -> VideoDupesApp {
     let (tx, rx) = mpsc::channel();
     let config = AppConfig {
+        system_cleanup: Default::default(),
         folders: Vec::new(),
         exclusions: Vec::new(),
         min_size_mb: 1.0,
@@ -219,7 +237,7 @@ fn demo_app() -> VideoDupesApp {
         sound_enabled: false,
         sound_tab_slash: false,
         sound_volume: sound::DEFAULT_SOUND_VOLUME,
-        include_hidden: false,
+        include_hidden: true,
         photo: TabConfig::photo_defaults(),
         music: TabConfig::music_defaults(),
         documents: TabConfig::documents_defaults(),
@@ -239,6 +257,8 @@ fn demo_app() -> VideoDupesApp {
     smart_organizer.undo_available = false;
     smart_organizer.autostart_enabled = false;
     let tools = tools_gui::ToolsState::new(&config.tools);
+    let mut broken_files = broken_files_gui::BrokenFilesState::new(&[]);
+    broken_files.undo_available = false;
     VideoDupesApp {
         extensions_input: config.extensions.join(", "),
         config,
@@ -247,6 +267,7 @@ fn demo_app() -> VideoDupesApp {
         reposition_frames: 0,
         extensions_error: None,
         drives: Vec::new(),
+        last_clicked_drive: None,
         media_tools: None,
         tx,
         rx,
@@ -283,6 +304,7 @@ fn demo_app() -> VideoDupesApp {
         system_cut_started: None,
         system_cut_seed: 0x5EED_5EED,
         system: system_gui::SystemTabState::new(),
+        broken_files,
         organizer,
         smart_organizer,
         photo_tab,
@@ -290,7 +312,7 @@ fn demo_app() -> VideoDupesApp {
         docs_tab,
         tools,
         last_dup_tab: AppTab::Video,
-        last_sys_tab: AppTab::System,
+        last_sys_tab: AppTab::Tails,
         last_sort_tab: AppTab::SortTargets,
         analysis_trash_confirm: None,
         copy_feedback: None,
@@ -307,6 +329,8 @@ fn demo_app() -> VideoDupesApp {
         video_chart_scroll_to: None,
         start_minimized: false,
         in_tray: false,
+        scan_toasts: VecDeque::new(),
+        active_scan_toast: None,
     }
 }
 
@@ -326,6 +350,7 @@ enum AppTab {
     Music,
     Documents,
     System,
+    BrokenFiles,
     Space,
     Tails,
     SortTargets,
@@ -351,11 +376,30 @@ impl AppTab {
     }
 
     fn is_system(self) -> bool {
-        matches!(self, Self::System | Self::Space | Self::Tails)
+        matches!(
+            self,
+            Self::System | Self::BrokenFiles | Self::Space | Self::Tails
+        )
     }
 
     fn is_sort(self) -> bool {
         matches!(self, Self::SortTargets | Self::SortSmart)
+    }
+
+    /// Раздел для тематического фонового водяного знака рабочей области.
+    fn tab_kind(self) -> fx::TabKind {
+        match self {
+            Self::Video => fx::TabKind::Video,
+            Self::Photo => fx::TabKind::Photo,
+            Self::Music => fx::TabKind::Music,
+            Self::Documents => fx::TabKind::Documents,
+            Self::System => fx::TabKind::System,
+            Self::BrokenFiles => fx::TabKind::BrokenFiles,
+            Self::Space => fx::TabKind::Space,
+            Self::Tails => fx::TabKind::Tails,
+            Self::SortTargets => fx::TabKind::SortTargets,
+            Self::SortSmart => fx::TabKind::SortSmart,
+        }
     }
 }
 
@@ -722,6 +766,9 @@ enum UiMessage {
         outcome: Box<crate::smart_organizer::UndoOutcome>,
         had_transaction: bool,
     },
+    BrokenScanFinished(Box<crate::broken_files::BrokenScanOutcome>),
+    BrokenMoveFinished(Box<crate::broken_files::QuarantineOutcome>),
+    BrokenUndoFinished(Box<crate::broken_files::QuarantineUndoOutcome>),
     HardlinkFinished(Box<HardlinkUiReport>),
     AnalysisTrashFinished {
         path: PathBuf,
@@ -748,6 +795,22 @@ struct StatusMessage {
     error: bool,
 }
 
+#[derive(Clone)]
+struct ScanToast {
+    target: AppTab,
+    title: String,
+    body: String,
+    started: f64,
+}
+
+#[derive(Clone, Copy)]
+enum WindowControlAction {
+    Tray,
+    Minimize,
+    ToggleMaximize,
+    Close,
+}
+
 #[derive(Clone, Copy)]
 enum Preset {
     Oldest,
@@ -757,7 +820,7 @@ enum Preset {
     Clear,
 }
 
-struct VideoDupesApp {
+pub(crate) struct VideoDupesApp {
     config: AppConfig,
     config_dirty: bool,
     config_error: Option<String>,
@@ -765,6 +828,8 @@ struct VideoDupesApp {
     extensions_input: String,
     extensions_error: Option<String>,
     drives: Vec<PathBuf>,
+    /// Последний диск, по карточке которого щёлкнули в любой вкладке.
+    last_clicked_drive: Option<PathBuf>,
     media_tools: Option<MediaTools>,
     tx: Sender<UiMessage>,
     rx: Receiver<UiMessage>,
@@ -801,6 +866,7 @@ struct VideoDupesApp {
     system_cut_started: Option<f64>,
     system_cut_seed: u32,
     system: system_gui::SystemTabState,
+    broken_files: broken_files_gui::BrokenFilesState,
     organizer: organizer_targets_gui::OrganizerTabState,
     smart_organizer: smart_organizer_gui::SmartOrganizerTabState,
     photo_tab: media_gui::MediaTabState,
@@ -832,6 +898,288 @@ struct VideoDupesApp {
     start_minimized: bool,
     /// Окно скрыто в трей; опрашиваем запрос на восстановление.
     in_tray: bool,
+    scan_toasts: VecDeque<ScanToast>,
+    active_scan_toast: Option<ScanToast>,
+}
+
+fn window_frame_radius(is_maximized: bool) -> CornerRadius {
+    let top = if is_maximized { 0 } else { 10 };
+    CornerRadius {
+        nw: top,
+        ne: top,
+        sw: 0,
+        se: 0,
+    }
+}
+
+/// Рисует тонкую тёмно-багровую рамку безрамочного окна поверх интерфейса.
+fn paint_window_frame(ctx: &egui::Context, is_maximized: bool) {
+    if is_maximized {
+        return;
+    }
+    let rect = ctx.screen_rect();
+    let layer = LayerId::new(Order::Foreground, egui::Id::new("vd_window_frame"));
+    ctx.layer_painter(layer).with_clip_rect(rect).rect_stroke(
+        rect,
+        window_frame_radius(false),
+        Stroke::new(1.0_f32, WINDOW_BORDER),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Возвращает признак развёрнутого окна и запускает resize у внешних 8 px.
+fn handle_window_edge_resize(ctx: &egui::Context) -> bool {
+    let (pointer_pos, primary_pressed, is_maximized) = ctx.input(|input| {
+        (
+            input.pointer.hover_pos(),
+            input.pointer.primary_pressed(),
+            input.viewport().maximized.unwrap_or(false),
+        )
+    });
+    if is_maximized {
+        return true;
+    }
+    let Some(pos) = pointer_pos else {
+        return false;
+    };
+    let rect = ctx.screen_rect();
+    if pos.x < rect.left() || pos.x > rect.right() || pos.y < rect.top() || pos.y > rect.bottom() {
+        return false;
+    }
+    const EDGE: f32 = 8.0;
+    let left = pos.x <= rect.left() + EDGE;
+    let right = pos.x >= rect.right() - EDGE;
+    let top = pos.y <= rect.top() + EDGE;
+    let bottom = pos.y >= rect.bottom() - EDGE;
+    let (direction, cursor) = match (top, bottom, left, right) {
+        (true, _, true, _) => (
+            egui::ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNwSe,
+        ),
+        (true, _, _, true) => (
+            egui::ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNeSw,
+        ),
+        (_, true, true, _) => (
+            egui::ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeNeSw,
+        ),
+        (_, true, _, true) => (
+            egui::ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeNwSe,
+        ),
+        (true, _, _, _) => (
+            egui::ResizeDirection::North,
+            egui::CursorIcon::ResizeVertical,
+        ),
+        (_, true, _, _) => (
+            egui::ResizeDirection::South,
+            egui::CursorIcon::ResizeVertical,
+        ),
+        (_, _, true, _) => (
+            egui::ResizeDirection::West,
+            egui::CursorIcon::ResizeHorizontal,
+        ),
+        (_, _, _, true) => (
+            egui::ResizeDirection::East,
+            egui::CursorIcon::ResizeHorizontal,
+        ),
+        _ => return false,
+    };
+    if primary_pressed {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+    }
+    ctx.set_cursor_icon(cursor);
+    false
+}
+
+fn window_control_button(ui: &mut Ui, glyph: fx::WindowGlyph, is_close: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+    let hovered = response.hovered();
+    let fill = if hovered && is_close {
+        ACCENT_BRIGHT
+    } else if hovered {
+        Color32::from_rgb(55, 16, 22)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let color = if hovered && is_close {
+        WHITE
+    } else if hovered {
+        Color32::from_rgb(255, 112, 122)
+    } else {
+        Color32::from_rgb(235, 65, 75)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+    fx::paint_window_glyph(ui.painter(), rect, glyph, color);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+#[cfg(windows)]
+fn windows_toast_context_ok() -> bool {
+    use windows_sys::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let mut state = 0;
+        if SHQueryUserNotificationState(&mut state) != 0 || state != QUNS_ACCEPTS_NOTIFICATIONS {
+            return false;
+        }
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut process_id = 0_u32;
+        GetWindowThreadProcessId(hwnd, &mut process_id);
+        process_id == std::process::id()
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_toast_context_ok() -> bool {
+    true
+}
+
+fn show_in_app_toast(ctx: &egui::Context, in_tray: bool) -> bool {
+    if in_tray {
+        return false;
+    }
+    let (focused, minimized) = ctx.input(|input| {
+        let viewport = input.viewport();
+        (
+            viewport.focused.unwrap_or(true),
+            viewport.minimized.unwrap_or(false),
+        )
+    });
+    focused && !minimized && windows_toast_context_ok()
+}
+
+/// Рисует карточку уведомления и возвращает (клик по карточке, клик по ✕).
+fn draw_scan_toast(ctx: &egui::Context, toast: &ScanToast, elapsed: f64, now: f64) -> (bool, bool) {
+    const WIDTH: f32 = 320.0;
+    const HEIGHT: f32 = 82.0;
+    let appear = fx::ease_out_cubic((elapsed / 0.24).clamp(0.0, 1.0) as f32);
+    let fade = ((SCAN_TOAST_SECONDS - elapsed) / 0.35).clamp(0.0, 1.0) as f32;
+    let alpha = appear * fade;
+    let screen = ctx.screen_rect();
+    let top_left = pos2(
+        screen.right() - 16.0 - WIDTH + (1.0 - appear) * 24.0,
+        screen.bottom() - 16.0 - HEIGHT,
+    );
+    let mut card_clicked = false;
+    let mut close_clicked = false;
+    egui::Area::new(egui::Id::new("vd_scan_toast"))
+        .order(Order::Foreground)
+        .fixed_pos(top_left)
+        .show(ctx, |ui| {
+            let (rect, response) = ui.allocate_exact_size(vec2(WIDTH, HEIGHT), Sense::click());
+            let close_rect = Rect::from_min_size(
+                pos2(rect.right() - 28.0, rect.top() + 8.0),
+                vec2(20.0, 20.0),
+            );
+            let close_response = ui.interact(
+                close_rect,
+                ui.make_persistent_id("vd_scan_toast_close"),
+                Sense::click(),
+            );
+            let painter = ui.painter();
+            // Мягкий красный ореол и тёмная непрозрачная подложка карточки.
+            painter.rect_filled(
+                rect.expand(3.0),
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(229, 9, 20, (20.0 * alpha) as u8),
+            );
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(6),
+                fx::fade(Color32::from_rgb(16, 18, 24), alpha),
+            );
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.2_f32, fx::fade(ACCENT_BRIGHT, alpha * 0.92)),
+                egui::StrokeKind::Inside,
+            );
+            let dot = pos2(rect.left() + 17.0, rect.top() + 23.0);
+            let pulse = 0.5 + 0.5 * (now as f32 * 3.6).sin();
+            painter.circle_filled(
+                dot,
+                8.0,
+                fx::fade(
+                    Color32::from_rgb(229, 9, 20),
+                    0.10 * alpha * (0.6 + 0.4 * pulse),
+                ),
+            );
+            painter.circle_filled(dot, 3.8, fx::fade(Color32::from_rgb(235, 65, 75), alpha));
+            let title_clip = Rect::from_min_max(
+                pos2(rect.left() + 29.0, rect.top() + 9.0),
+                pos2(rect.right() - 32.0, rect.top() + 33.0),
+            );
+            painter.with_clip_rect(title_clip).text(
+                pos2(rect.left() + 29.0, rect.top() + 12.0),
+                Align2::LEFT_TOP,
+                &toast.title,
+                FontId::proportional(13.0),
+                fx::fade(WHITE, alpha),
+            );
+            let body_clip = Rect::from_min_max(
+                pos2(rect.left() + 29.0, rect.top() + 35.0),
+                pos2(rect.right() - 12.0, rect.bottom() - 9.0),
+            );
+            painter.with_clip_rect(body_clip).text(
+                pos2(rect.left() + 29.0, rect.top() + 37.0),
+                Align2::LEFT_TOP,
+                &toast.body,
+                FontId::proportional(11.5),
+                fx::fade(INSPECTOR_LABEL, alpha),
+            );
+            if close_response.hovered() {
+                painter.rect_filled(
+                    close_rect,
+                    CornerRadius::same(4),
+                    fx::fade(Color32::from_rgb(55, 16, 22), alpha),
+                );
+            }
+            let center = close_rect.center();
+            let close_stroke =
+                Stroke::new(1.3_f32, fx::fade(Color32::from_rgb(235, 65, 75), alpha));
+            painter.line_segment(
+                [center + vec2(-4.0, -4.0), center + vec2(4.0, 4.0)],
+                close_stroke,
+            );
+            painter.line_segment(
+                [center + vec2(4.0, -4.0), center + vec2(-4.0, 4.0)],
+                close_stroke,
+            );
+            let track = Rect::from_min_max(
+                pos2(rect.left() + 2.0, rect.bottom() - 4.0),
+                pos2(rect.right() - 2.0, rect.bottom() - 1.5),
+            );
+            painter.rect_filled(
+                track,
+                CornerRadius::same(1),
+                fx::fade(Color32::from_rgb(40, 31, 38), alpha),
+            );
+            let remaining = (1.0 - elapsed / SCAN_TOAST_SECONDS).clamp(0.0, 1.0) as f32;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    track.min,
+                    pos2(track.left() + track.width() * remaining, track.max.y),
+                ),
+                CornerRadius::same(1),
+                fx::fade(ACCENT_BRIGHT, alpha),
+            );
+            if close_response.hovered() || response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            close_clicked = close_response.clicked();
+            card_clicked = response.clicked() && !close_clicked;
+        });
+    (card_clicked, close_clicked)
 }
 
 impl VideoDupesApp {
@@ -849,6 +1197,8 @@ impl VideoDupesApp {
         let smart_organizer =
             smart_organizer_gui::SmartOrganizerTabState::new(&config.smart_organizer);
         let tools = tools_gui::ToolsState::new(&config.tools);
+        let drives = config::detect_drives();
+        let broken_files = broken_files_gui::BrokenFilesState::new(&drives);
         let extensions_input = config.extensions.join(", ");
         Self {
             extensions_input,
@@ -857,7 +1207,8 @@ impl VideoDupesApp {
             config_error: None,
             reposition_frames: 12,
             extensions_error: None,
-            drives: config::detect_drives(),
+            drives,
+            last_clicked_drive: None,
             media_tools: similar::locate_tools(),
             tx,
             rx,
@@ -894,6 +1245,7 @@ impl VideoDupesApp {
             system_cut_started: None,
             system_cut_seed: 0,
             system: system_gui::SystemTabState::new(),
+            broken_files,
             organizer,
             smart_organizer,
             photo_tab,
@@ -901,7 +1253,7 @@ impl VideoDupesApp {
             docs_tab,
             tools,
             last_dup_tab: AppTab::Video,
-            last_sys_tab: AppTab::System,
+            last_sys_tab: AppTab::Tails,
             last_sort_tab: AppTab::SortTargets,
             analysis_trash_confirm: None,
             copy_feedback: None,
@@ -918,6 +1270,8 @@ impl VideoDupesApp {
             video_chart_scroll_to: None,
             start_minimized: false,
             in_tray: false,
+            scan_toasts: VecDeque::new(),
+            active_scan_toast: None,
         }
     }
 
@@ -954,6 +1308,84 @@ impl VideoDupesApp {
             text: text.into(),
             error,
         });
+    }
+
+    fn active_tab_scanning(&self) -> bool {
+        match self.active_tab {
+            AppTab::Video => self.scanning,
+            AppTab::Photo => self.photo_tab.scanning,
+            AppTab::Music => self.music_tab.scanning,
+            AppTab::Documents => self.docs_tab.scanning,
+            AppTab::System => self.system.scanning,
+            AppTab::BrokenFiles => self.broken_files.scanning,
+            AppTab::Space => self.tools.space_scanning(),
+            AppTab::Tails => self.tools.tails_scanning(),
+            AppTab::SortTargets => self.organizer.scanning,
+            AppTab::SortSmart => self.smart_organizer.scanning,
+        }
+    }
+
+    fn queue_scan_toast(
+        &mut self,
+        ctx: &egui::Context,
+        target: AppTab,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) {
+        if !show_in_app_toast(ctx, self.in_tray) {
+            return;
+        }
+        if self.scan_toasts.len() >= 3 {
+            self.scan_toasts.pop_front();
+        }
+        self.scan_toasts.push_back(ScanToast {
+            target,
+            title: title.into(),
+            body: body.into(),
+            started: 0.0,
+        });
+        ctx.request_repaint();
+    }
+
+    fn show_scan_toast(&mut self, ctx: &egui::Context, now: f64) {
+        if self.active_scan_toast.is_none() && self.scan_toasts.is_empty() {
+            return;
+        }
+        if !show_in_app_toast(ctx, self.in_tray) {
+            self.active_scan_toast = None;
+            self.scan_toasts.clear();
+            return;
+        }
+        if self.active_scan_toast.is_none() {
+            let Some(mut toast) = self.scan_toasts.pop_front() else {
+                return;
+            };
+            toast.started = now;
+            self.active_scan_toast = Some(toast);
+        }
+        let elapsed = self
+            .active_scan_toast
+            .as_ref()
+            .map_or(0.0, |toast| now - toast.started);
+        if elapsed >= SCAN_TOAST_SECONDS {
+            self.active_scan_toast = None;
+            ctx.request_repaint();
+            return;
+        }
+        let Some(toast) = self.active_scan_toast.clone() else {
+            return;
+        };
+        let (card_clicked, close_clicked) = draw_scan_toast(ctx, &toast, elapsed, now);
+        if close_clicked {
+            self.active_scan_toast = None;
+            ctx.request_repaint();
+        } else if card_clicked {
+            self.active_scan_toast = None;
+            self.activate_tab(ctx, toast.target);
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 
     /// Воспроизводит звуковой эффект с учётом настроек и CLI-режима.
@@ -1013,6 +1445,7 @@ impl VideoDupesApp {
                         Ok(model) => {
                             let group_count = model.groups.len();
                             let file_count = model.total_files();
+                            let reclaimable = model.reclaimable_bytes();
                             let failed = model.failed_analysis;
                             self.result = Some(model);
                             self.selected_file = None;
@@ -1051,6 +1484,15 @@ impl VideoDupesApp {
                                 )
                             };
                             send_scan_notification(body, self.config.notifications_enabled);
+                            self.queue_scan_toast(
+                                ctx,
+                                AppTab::Video,
+                                "ПОИСК ВИДЕО ЗАВЕРШЁН",
+                                format!(
+                                    "Найдено: {group_count} групп · {}",
+                                    format_size(reclaimable)
+                                ),
+                            );
                             self.play_sound(SoundEvent::ScanComplete);
                         }
                         Err(error) => {
@@ -1141,16 +1583,41 @@ impl VideoDupesApp {
                     media_gui::handle_delete_finished(self, tab, report, now);
                 }
                 Ok(UiMessage::SystemScanFinished(scan)) => {
-                    system_gui::handle_scan_finished(self, *scan);
+                    let files = scan.total_files();
+                    let bytes = scan.total_bytes();
+                    if system_gui::handle_scan_finished(self, *scan) {
+                        self.queue_scan_toast(
+                            ctx,
+                            AppTab::System,
+                            "АНАЛИЗ СИСТЕМЫ ЗАВЕРШЁН",
+                            format!("Элементов: {files} · {}", format_size(bytes)),
+                        );
+                    }
                 }
                 Ok(UiMessage::SystemCleanFinished(report)) => {
                     system_gui::handle_clean_finished(self, *report, ctx);
                 }
                 Ok(UiMessage::ToolsSpaceFinished(scan)) => {
-                    tools_gui::handle_space_finished(self, *scan);
+                    let body = format!(
+                        "Объём: {} · папок: {} · файлов: {}",
+                        format_size(scan.total_bytes),
+                        scan.folders.len(),
+                        scan.files.len()
+                    );
+                    if tools_gui::handle_space_finished(self, *scan) {
+                        self.queue_scan_toast(ctx, AppTab::Space, "АНАЛИЗ МЕСТА ЗАВЕРШЁН", body);
+                    }
                 }
                 Ok(UiMessage::ToolsTailsFinished(scan)) => {
-                    tools_gui::handle_tails_finished(self, *scan);
+                    let total_bytes: u64 = scan.items.iter().map(|item| item.bytes).sum();
+                    let body = format!(
+                        "Найдено: {} элементов · {}",
+                        scan.items.len(),
+                        format_size(total_bytes)
+                    );
+                    if tools_gui::handle_tails_finished(self, *scan) {
+                        self.queue_scan_toast(ctx, AppTab::Tails, "ПОИСК ХВОСТОВ ЗАВЕРШЁН", body);
+                    }
                 }
                 Ok(UiMessage::ToolsDeleteFinished(report)) => {
                     tools_gui::handle_delete_finished(self, report, ctx);
@@ -1189,6 +1656,15 @@ impl VideoDupesApp {
                         had_transaction,
                         ctx,
                     );
+                }
+                Ok(UiMessage::BrokenScanFinished(outcome)) => {
+                    broken_files_gui::handle_scan_finished(self, *outcome, ctx);
+                }
+                Ok(UiMessage::BrokenMoveFinished(outcome)) => {
+                    broken_files_gui::handle_move_finished(self, *outcome, ctx);
+                }
+                Ok(UiMessage::BrokenUndoFinished(outcome)) => {
+                    broken_files_gui::handle_undo_finished(self, *outcome, ctx);
                 }
                 Ok(UiMessage::HardlinkFinished(report)) => {
                     self.hardlinking = false;
@@ -1383,6 +1859,7 @@ impl VideoDupesApp {
             || self.docs_tab.scanning
             || self.docs_tab.deleting
             || self.system.is_busy()
+            || self.broken_files.is_busy()
             || self.tools.is_busy()
             || self.organizer.is_busy()
             || self.smart_organizer.is_busy()
@@ -1455,13 +1932,19 @@ impl VideoDupesApp {
     fn show_header(&mut self, ctx: &egui::Context) {
         let mut switch_to: Option<AppTab> = None;
         let mut open_general_settings = false;
+        let mut window_action: Option<WindowControlAction> = None;
         let now = ctx.input(|input| input.time);
+        let is_maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
         let (scanning, deleting) = match self.active_tab {
             AppTab::Video => (self.scanning, self.deleting || self.hardlinking),
             AppTab::Photo => (self.photo_tab.scanning, self.photo_tab.deleting),
             AppTab::Music => (self.music_tab.scanning, self.music_tab.deleting),
             AppTab::Documents => (self.docs_tab.scanning, self.docs_tab.deleting),
             AppTab::System => (self.system.scanning, self.system.cleaning),
+            AppTab::BrokenFiles => (
+                self.broken_files.scanning,
+                self.broken_files.moving || self.broken_files.undoing,
+            ),
             AppTab::Space | AppTab::Tails => (self.tools.is_busy(), false),
             AppTab::SortTargets => (self.organizer.scanning, self.organizer.moving),
             AppTab::SortSmart => (
@@ -1474,6 +1957,8 @@ impl VideoDupesApp {
         let status_text = if scanning {
             if self.active_tab == AppTab::System {
                 "ИДЁТ АНАЛИЗ СИСТЕМЫ"
+            } else if self.active_tab == AppTab::BrokenFiles {
+                "ИДЁТ ПОИСК БИТЫХ ФАЙЛОВ"
             } else if self.active_tab == AppTab::Space {
                 "ИДЁТ АНАЛИЗ МЕСТА"
             } else if self.active_tab == AppTab::Tails {
@@ -1490,6 +1975,8 @@ impl VideoDupesApp {
                 "ИДЁТ ЗАМЕНА ССЫЛКАМИ"
             } else if self.active_tab == AppTab::System {
                 "ИДЁТ ОЧИСТКА СИСТЕМЫ"
+            } else if self.active_tab == AppTab::BrokenFiles {
+                "ИДЁТ ПЕРЕНОС В КАРАНТИН"
             } else if self.active_tab == AppTab::Tails {
                 "ИДЁТ УБОРКА ХВОСТОВ"
             } else if self.active_tab.is_sort() {
@@ -1519,11 +2006,15 @@ impl VideoDupesApp {
             ("ОЧИСТКА СИСТЕМЫ", self.last_sys_tab),
             ("СОРТИРОВКА", self.last_sort_tab),
         ];
-        egui::TopBottomPanel::top("vd_header")
+        let header_panel = egui::TopBottomPanel::top("main_top_header")
             .exact_height(74.0)
-            .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(14, 8)))
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(HEADER_BG)
+                    .inner_margin(Margin::symmetric(14, 8)),
+            )
             .show(ctx, |ui| {
-                let full_rect = ui.max_rect();
                 ui.horizontal(|ui| {
                     let (icon_rect, _) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
                     paint_pentagram_rotating(
@@ -1542,7 +2033,7 @@ impl VideoDupesApp {
                         );
                         ui.label(
                             RichText::new("ОЧИСТКА, СОРТИРОВКА И КОНТРОЛЬ МЕДИА // SYSTEM")
-                                .size(9.5)
+                                .size(11.5)
                                 .color(MUTED),
                         );
                     });
@@ -1551,35 +2042,37 @@ impl VideoDupesApp {
                     let remaining = ui.available_width();
                     let probe_busy = ui.painter().layout_no_wrap(
                         status_text.to_owned(),
-                        FontId::proportional(10.5),
+                        FontId::proportional(12.0),
                         ACCENT_BRIGHT,
                     );
                     let probe_ready = ui.painter().layout_no_wrap(
                         "ГОТОВ".to_owned(),
-                        FontId::proportional(10.5),
+                        FontId::proportional(12.0),
                         TEXT,
                     );
                     let probe_settings = ui.painter().layout_no_wrap(
                         "⚙ НАСТРОЙКИ".to_owned(),
-                        FontId::proportional(10.5),
+                        FontId::proportional(12.0),
                         TEXT,
                     );
                     let badge_probe = probe_busy.size().x.max(probe_ready.size().x) + 18.0;
                     let settings_probe = (probe_settings.size().x + 22.0).max(44.0);
                     let right_reserve = badge_probe + settings_probe + 36.0;
                     let center_w = (remaining - right_reserve).max(320.0);
-                    let (center_rect, _) =
-                        ui.allocate_exact_size(vec2(center_w, 46.0), Sense::hover());
+                    let (center_rect, center_response) =
+                        ui.allocate_exact_size(vec2(center_w, 46.0), Sense::click_and_drag());
                     let gap = 6.0_f32;
                     let tab_w = ((center_rect.width() - gap * 2.0) / 3.0).clamp(118.0, 230.0);
                     let total_w = tab_w * 3.0 + gap * 2.0;
                     let start_x = center_rect.center().x - total_w / 2.0;
                     let tab_top = center_rect.center().y - 18.0;
+                    let mut tab_rects = Vec::with_capacity(main_modes.len());
                     for (index, (label, target)) in main_modes.iter().enumerate() {
                         let rect = Rect::from_min_size(
                             pos2(start_x + index as f32 * (tab_w + gap), tab_top),
                             vec2(tab_w, 36.0),
                         );
+                        tab_rects.push(rect);
                         let response = ui.interact(
                             rect,
                             ui.id().with(("vd_main_mode", index)),
@@ -1607,7 +2100,7 @@ impl VideoDupesApp {
                         };
                         let galley = ui.painter().layout_no_wrap(
                             (*label).to_owned(),
-                            FontId::proportional(11.5),
+                            FontId::proportional(13.5),
                             text_color,
                         );
                         ui.painter().galley(
@@ -1635,60 +2128,138 @@ impl VideoDupesApp {
                             switch_to = Some(*target);
                         }
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Плоский статус-бейдж без рамки и без фона кнопки.
-                        let label = if status_busy {
-                            status_text
-                        } else {
-                            "ГОТОВ"
-                        };
-                        let text_color = if status_busy { ACCENT_BRIGHT } else { TEXT };
-                        let galley = ui.painter().layout_no_wrap(
-                            label.to_owned(),
-                            FontId::proportional(10.5),
-                            text_color,
-                        );
-                        let badge_w = galley.size().x + 18.0;
-                        let (rect, _) = ui.allocate_exact_size(vec2(badge_w, 24.0), Sense::hover());
-                        let pulse = if status_busy {
-                            0.35 + 0.65 * (0.5 + 0.5 * (now as f32 * 4.4).sin())
-                        } else {
-                            1.0
-                        };
-                        let dot_color = if status_busy {
-                            blend_color(BG, ACCENT_BRIGHT, pulse)
-                        } else {
-                            Color32::from_rgb(126, 153, 133)
-                        };
-                        ui.painter().circle_filled(
-                            pos2(rect.left() + 4.0, rect.center().y),
-                            3.0,
-                            dot_color,
-                        );
-                        ui.painter().galley(
-                            pos2(rect.left() + 11.0, rect.center().y - galley.size().y / 2.0),
-                            galley,
-                            text_color,
-                        );
-                        ui.add_space(6.0);
-                        if outline_button(ui, "⚙ НАСТРОЙКИ")
-                            .on_hover_text("Общие настройки хранения, анимаций и кэша")
-                            .clicked()
-                        {
-                            open_general_settings = true;
+                    let pressed_on_tab = ui
+                        .input(|input| input.pointer.press_origin())
+                        .is_some_and(|pos| tab_rects.iter().any(|rect| rect.contains(pos)));
+                    if !pressed_on_tab {
+                        if center_response.drag_started() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                         }
-                    });
+                        if center_response.double_clicked() {
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
+                    }
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 58.0),
+                        Layout::top_down(Align::RIGHT),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = vec2(3.0, 2.0);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let close = window_control_button(ui, fx::WindowGlyph::Close, true);
+                                if close.on_hover_text("Закрыть").clicked() {
+                                    window_action = Some(WindowControlAction::Close);
+                                }
+                                let toggle = window_control_button(
+                                    ui,
+                                    if is_maximized {
+                                        fx::WindowGlyph::Restore
+                                    } else {
+                                        fx::WindowGlyph::Maximize
+                                    },
+                                    false,
+                                );
+                                if toggle
+                                    .on_hover_text(if is_maximized {
+                                        "Свернуть в окно"
+                                    } else {
+                                        "Развернуть"
+                                    })
+                                    .clicked()
+                                {
+                                    window_action = Some(WindowControlAction::ToggleMaximize);
+                                }
+                                let minimize =
+                                    window_control_button(ui, fx::WindowGlyph::Minimize, false);
+                                if minimize.on_hover_text("Свернуть").clicked() {
+                                    window_action = Some(WindowControlAction::Minimize);
+                                }
+                                let tray = window_control_button(ui, fx::WindowGlyph::Tray, false);
+                                if tray.on_hover_text("Свернуть в трей").clicked() {
+                                    window_action = Some(WindowControlAction::Tray);
+                                }
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                // Плоский статус-бейдж без рамки и без фона кнопки.
+                                let label = if status_busy {
+                                    status_text
+                                } else {
+                                    "ГОТОВ"
+                                };
+                                let text_color = if status_busy { ACCENT_BRIGHT } else { TEXT };
+                                let galley = ui.painter().layout_no_wrap(
+                                    label.to_owned(),
+                                    FontId::proportional(12.0),
+                                    text_color,
+                                );
+                                let badge_w = galley.size().x + 18.0;
+                                let (rect, _) =
+                                    ui.allocate_exact_size(vec2(badge_w, 24.0), Sense::hover());
+                                let pulse = if status_busy {
+                                    0.35 + 0.65 * (0.5 + 0.5 * (now as f32 * 4.4).sin())
+                                } else {
+                                    1.0
+                                };
+                                let dot_color = if status_busy {
+                                    blend_color(BG, ACCENT_BRIGHT, pulse)
+                                } else {
+                                    Color32::from_rgb(126, 153, 133)
+                                };
+                                ui.painter().circle_filled(
+                                    pos2(rect.left() + 4.0, rect.center().y),
+                                    3.0,
+                                    dot_color,
+                                );
+                                ui.painter().galley(
+                                    pos2(
+                                        rect.left() + 11.0,
+                                        rect.center().y - galley.size().y / 2.0,
+                                    ),
+                                    galley,
+                                    text_color,
+                                );
+                                ui.add_space(6.0);
+                                if outline_button(ui, "⚙ НАСТРОЙКИ")
+                                    .on_hover_text("Общие настройки хранения, анимаций и кэша")
+                                    .clicked()
+                                {
+                                    open_general_settings = true;
+                                }
+                            });
+                        },
+                    );
                 });
-                ui.painter().line_segment(
-                    [
-                        pos2(full_rect.left(), full_rect.bottom()),
-                        pos2(full_rect.right(), full_rect.bottom()),
-                    ],
-                    Stroke::new(1.0_f32, ACCENT),
-                );
             });
+        {
+            let rect = header_panel.response.rect;
+            ctx.layer_painter(LayerId::new(
+                Order::Foreground,
+                egui::Id::new("vd_header_border"),
+            ))
+            .with_clip_rect(rect)
+            .line_segment(
+                [
+                    pos2(rect.left(), rect.bottom() - 0.5),
+                    pos2(rect.right(), rect.bottom() - 0.5),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgb(95, 24, 32)),
+            );
+        }
         if let Some(kind) = switch_to {
             self.activate_tab(ctx, kind);
+        }
+        match window_action {
+            Some(WindowControlAction::Tray) => self.enter_tray(ctx),
+            Some(WindowControlAction::Minimize) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            Some(WindowControlAction::ToggleMaximize) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            }
+            Some(WindowControlAction::Close) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            None => {}
         }
         if self.config.animations != AnimationMode::Off {
             // Вращение логотипа требует кадров, даже когда фон и списки статичны.
@@ -1712,6 +2283,9 @@ impl VideoDupesApp {
         } else {
             self.last_sort_tab = kind;
         }
+        if kind == AppTab::BrokenFiles {
+            self.broken_files.refresh_undo_available();
+        }
         self.tab_blade_started =
             (self.config.animations == AnimationMode::Full).then(|| ctx.input(|input| input.time));
         if self.tab_blade_started.is_some() {
@@ -1728,19 +2302,13 @@ impl VideoDupesApp {
     /// Для сортировки под полосой остаётся пояснение выбранного способа.
     fn show_workspace_tabs(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let active_tab = self.active_tab;
-        let inset = workspace_tabs_inset(active_tab, ui.available_width());
-        let mut switch_to: Option<AppTab> = None;
-        if inset > 0.0 {
-            ui.horizontal(|ui| {
-                ui.add_space(inset);
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width().max(160.0));
-                    switch_to = self.workspace_tabs_content(ui, active_tab);
-                });
-            });
-        } else {
-            switch_to = self.workspace_tabs_content(ui, active_tab);
-        }
+        // Тематический водяной знак рисуется на фоне рабочей области до
+        // остальных виджетов: карточки и панели перекрывают его.
+        fx::draw_tab_watermark_bg(ui, active_tab.tab_kind(), self.config.animations);
+        // Фиксированный верхний отступ — единственный источник вертикальной
+        // позиции полосы подвкладок во всех разделах.
+        ui.add_space(CENTER_SUBTAB_TOP_SPACER);
+        let switch_to = self.workspace_tabs_content(ui, active_tab);
         if let Some(tab) = switch_to {
             self.activate_tab(ctx, tab);
         }
@@ -1754,7 +2322,8 @@ impl VideoDupesApp {
         let strip = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
             for (label, tab) in tabs {
-                if subtab_button(ui, label, *tab == active_tab).clicked() {
+                let clicked = subtab_button(ui, label, *tab == active_tab).clicked();
+                if clicked {
                     switch_to = Some(*tab);
                 }
             }
@@ -1768,7 +2337,7 @@ impl VideoDupesApp {
                 pos2(ui.max_rect().left(), separator_y),
                 pos2(ui.max_rect().right(), separator_y),
             ],
-            Stroke::new(1.0_f32, Color32::from_rgb(26, 26, 34)),
+            Stroke::new(1.0_f32, ACCENT),
         );
         ui.add_space(6.0);
         if let Some(hint) = sort_mode_hint(active_tab) {
@@ -1786,7 +2355,7 @@ impl VideoDupesApp {
                     ui.add(
                         egui::Label::new(
                             RichText::new(hint)
-                                .size(12.5)
+                                .size(14.0)
                                 .color(Color32::from_rgb(0xD0, 0xD0, 0xDC)),
                         )
                         .wrap(),
@@ -1834,6 +2403,13 @@ impl VideoDupesApp {
             }
             AppTab::System => {
                 charts::toggle_button(ui, &mut self.system.charts, now, animate);
+            }
+            AppTab::BrokenFiles => {
+                // Диаграммы для битых файлов пока не строятся, но кнопка
+                // остаётся на том же месте и в той же геометрии, что и в
+                // остальных подвкладках «ОЧИСТКИ СИСТЕМЫ».
+                let mut unavailable = charts::ChartsState::default();
+                charts::toggle_button_enabled(ui, &mut unavailable, now, animate, false);
             }
             AppTab::Space => {
                 charts::toggle_button(ui, &mut self.tools.space.charts, now, animate);
@@ -1901,7 +2477,7 @@ impl VideoDupesApp {
                     );
                     ui.label(
                         RichText::new("ХРАНЕНИЕ  //  АНИМАЦИИ  //  ЗВУК  //  КЭШ")
-                            .size(9.5)
+                            .size(11.5)
                             .color(MUTED),
                     );
                 });
@@ -1934,7 +2510,7 @@ impl VideoDupesApp {
             settings_section_heading(ui, "01", "ПОРТАТИВНЫЙ РЕЖИМ");
             ui.label(
                 RichText::new("Где хранить config.json и кэш сканирования")
-                    .size(10.5)
+                    .size(12.0)
                     .color(MUTED),
             );
             ui.add_space(5.0);
@@ -1963,7 +2539,7 @@ impl VideoDupesApp {
                     "Конфиг: {}",
                     config::config_path().display()
                 ))
-                .size(9.5)
+                .size(11.5)
                 .color(Color32::from_rgb(112, 112, 128)),
             );
             if busy {
@@ -1971,7 +2547,7 @@ impl VideoDupesApp {
                     RichText::new(
                         "Переключение режима доступно после завершения текущей операции.",
                     )
-                    .size(9.5)
+                    .size(11.5)
                     .color(ACCENT_BRIGHT),
                 );
             }
@@ -2063,7 +2639,7 @@ impl VideoDupesApp {
                         }
                         ui.label(
                             RichText::new("16-бит PCM  //  только в памяти")
-                                .size(9.0)
+                                .size(11.5)
                                 .color(Color32::from_rgb(112, 112, 128)),
                         );
                     });
@@ -2072,7 +2648,7 @@ impl VideoDupesApp {
                             RichText::new(
                                 "При режиме анимаций «Отключить» сигналы событий беззвучны; проверочный сигнал звучит всегда.",
                             )
-                            .size(9.0)
+                            .size(11.5)
                             .color(ACCENT_BRIGHT),
                         );
                     }
@@ -2094,7 +2670,7 @@ impl VideoDupesApp {
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new("КЭШ СКАНИРОВАНИЯ НА ДИСКЕ")
-                                    .size(10.5)
+                                    .size(12.0)
                                     .color(TEXT)
                                     .strong(),
                             );
@@ -2104,7 +2680,7 @@ impl VideoDupesApp {
                                     usage.files,
                                     format_size(usage.bytes)
                                 ))
-                                .size(12.5)
+                                .size(14.0)
                                 .color(if usage.bytes > 0 { TEXT } else { MUTED }),
                             );
                         });
@@ -2128,13 +2704,13 @@ impl VideoDupesApp {
                                 .map(|path| path.display().to_string())
                                 .unwrap_or_else(|| "%LOCALAPPDATA%".to_string())
                         ))
-                        .size(9.5)
+                        .size(11.5)
                         .color(Color32::from_rgb(112, 112, 128)),
                     );
                     if busy {
                         ui.label(
                             RichText::new("Очистка недоступна во время сканирования или удаления.")
-                                .size(10.0)
+                                .size(12.0)
                                 .color(ACCENT_BRIGHT),
                         );
                     }
@@ -2145,7 +2721,7 @@ impl VideoDupesApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Изменения сохраняются автоматически.")
-                        .size(10.5)
+                        .size(12.0)
                         .color(MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2341,7 +2917,7 @@ impl VideoDupesApp {
                             RichText::new(
                                 "Эти файлы не попали в группы. Можно открыть их расположение или отправить в Корзину Windows.",
                             )
-                            .size(10.5)
+                            .size(12.0)
                             .color(INSPECTOR_LABEL),
                         );
                     });
@@ -2359,7 +2935,7 @@ impl VideoDupesApp {
                                 RichText::new(
                                     "Причины ошибок не сохранены — попробуйте повторить сканирование.",
                                 )
-                                .size(11.0)
+                                .size(12.8)
                                 .color(INSPECTOR_LABEL),
                             );
                         }
@@ -2378,7 +2954,7 @@ impl VideoDupesApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(path_text)
-                                                .size(11.0)
+                                                .size(12.8)
                                                 .color(INSPECTOR_VALUE)
                                                 .strong(),
                                         )
@@ -2387,7 +2963,7 @@ impl VideoDupesApp {
                                     if !reason.is_empty() {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(reason).size(10.5).color(INSPECTOR_LABEL),
+                                                RichText::new(reason).size(12.0).color(INSPECTOR_LABEL),
                                             )
                                             .wrap(),
                                         );
@@ -2411,7 +2987,7 @@ impl VideoDupesApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Удаление — только в Корзину Windows, после подтверждения.")
-                            .size(9.5)
+                            .size(11.5)
                             .color(INSPECTOR_LABEL),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2468,7 +3044,7 @@ impl VideoDupesApp {
                 ui.add(
                     egui::Label::new(
                         RichText::new(path.display().to_string())
-                            .size(11.0)
+                            .size(12.8)
                             .color(INSPECTOR_VALUE),
                     )
                     .wrap(),
@@ -2478,7 +3054,7 @@ impl VideoDupesApp {
                     RichText::new(
                         "Файл будет перемещён в Корзину Windows и останется доступен для восстановления.",
                     )
-                    .size(10.5)
+                    .size(12.0)
                     .color(INSPECTOR_LABEL),
                 );
                 ui.add_space(10.0);
@@ -2536,6 +3112,7 @@ impl VideoDupesApp {
 
 impl eframe::App for VideoDupesApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let window_is_maximized = handle_window_edge_resize(ctx);
         let tray_enabled = self.background_tray_enabled();
         // Крестик окна и Alt+F4. Без фонового агента закрытие полностью
         // завершает процесс; с включённым агентом окно уходит в трей.
@@ -2583,11 +3160,21 @@ impl eframe::App for VideoDupesApp {
         }
         self.pump_previews(ctx);
         organizer_targets_gui::pump_previews(self, ctx);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new(ACTIVE_TAB_SCANNING_ID),
+                self.active_tab_scanning(),
+            );
+        });
         self.show_header(ctx);
         match self.active_tab {
             AppTab::Video => {
                 self.show_settings(ctx);
-                self.show_inspector(ctx);
+                if self.selected_file.is_some() {
+                    self.show_inspector(ctx);
+                } else {
+                    video_gui::show_video_empty_inspector(self, ctx);
+                }
                 self.show_center(ctx);
                 self.show_bottom_bar(ctx);
                 self.show_review(ctx);
@@ -2596,6 +3183,7 @@ impl eframe::App for VideoDupesApp {
             AppTab::Music => media_gui::show_media_workspace(self, ctx, MediaKind::Music),
             AppTab::Documents => media_gui::show_media_workspace(self, ctx, MediaKind::Documents),
             AppTab::System => system_gui::show_system_workspace(self, ctx),
+            AppTab::BrokenFiles => broken_files_gui::show_broken_files_workspace(self, ctx),
             AppTab::Space => tools_gui::show_space_workspace(self, ctx),
             AppTab::Tails => tools_gui::show_tails_workspace(self, ctx),
             AppTab::SortTargets => organizer_targets_gui::show_organizer_workspace(self, ctx),
@@ -2617,6 +3205,8 @@ impl eframe::App for VideoDupesApp {
         if !self.startup_splash.is_done() {
             self.paint_startup_splash(ctx, now);
         }
+        paint_window_frame(ctx, window_is_maximized);
+        self.show_scan_toast(ctx, now);
         if self.has_active_animation(now) {
             // Активные фазы анимируются на каждом кадре (обычно 60 FPS).
             ctx.request_repaint();
@@ -2628,6 +3218,11 @@ impl eframe::App for VideoDupesApp {
         // Лёгкий секундный тик: позволяет заметить сворачивание окна и
         // перевести его в трей даже без пользовательских событий.
         ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Непрозрачная тёмная подложка: рабочий стол не просвечивает сквозь шапку.
+        [11.0 / 255.0, 11.0 / 255.0, 13.0 / 255.0, 1.0]
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2804,7 +3399,7 @@ pub(super) fn hardlink_badge(ui: &mut Ui, path: &Path) {
     if cached_hard_link_flag(path) {
         ui.label(
             RichText::new("[ЖЁСТКАЯ ССЫЛКА]")
-                .size(10.0)
+                .size(12.0)
                 .color(ACCENT_BRIGHT),
         )
         .on_hover_text(
@@ -2948,7 +3543,7 @@ fn file_context_menu(ui: &mut Ui, path: &Path, marked: bool, can_toggle: bool) -
     ui.style_mut().spacing.item_spacing = vec2(8.0, 3.0);
     ui.set_min_width(304.0);
     let mut toggle = false;
-    let item = |text: &str| RichText::new(text).size(12.5).color(TEXT);
+    let item = |text: &str| RichText::new(text).size(14.0).color(TEXT);
     if ui.add(egui::Button::new(item("▶ Открыть файл"))).clicked() {
         if let Err(error) = open_in_player(path) {
             eprintln!("{error}");
@@ -2983,7 +3578,7 @@ fn file_context_menu(ui: &mut Ui, path: &Path, marked: bool, can_toggle: bool) -
     }
     ui.separator();
     let toggle_label = RichText::new("✓ Отметить / Снять отметку")
-        .size(12.5)
+        .size(14.0)
         .color(if can_toggle { ACCENT_BRIGHT } else { MUTED });
     let toggle_button = ui
         .add_enabled(can_toggle, egui::Button::new(toggle_label))
@@ -3029,7 +3624,7 @@ fn step_badge(ui: &mut Ui, number: usize) {
         rect.center(),
         Align2::CENTER_CENTER,
         number.to_string(),
-        FontId::proportional(12.0),
+        FontId::proportional(13.5),
         Color32::from_rgb(236, 92, 104),
     );
 }
@@ -3038,11 +3633,11 @@ fn settings_section_heading(ui: &mut Ui, index: &str, title: &str) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(index)
-                .size(10.0)
+                .size(12.0)
                 .color(ACCENT_BRIGHT)
                 .strong(),
         );
-        ui.label(RichText::new(title).size(11.5).color(TEXT).strong());
+        ui.label(RichText::new(title).size(13.5).color(TEXT).strong());
     });
 }
 
@@ -3114,7 +3709,7 @@ fn general_choice_card(
         pos2(rect.left() + 36.0, rect.top() + 16.0),
         Align2::LEFT_CENTER,
         title,
-        FontId::proportional(12.2),
+        FontId::proportional(14.0),
         if !enabled {
             MUTED
         } else if selected {
@@ -3127,7 +3722,7 @@ fn general_choice_card(
         pos2(rect.left() + 36.0, rect.top() + 34.0),
         Align2::LEFT_CENTER,
         note,
-        FontId::proportional(9.8),
+        FontId::proportional(12.0),
         if !enabled {
             Color32::from_rgb(104, 104, 116)
         } else if selected {
@@ -3236,11 +3831,10 @@ fn paint_card_icon(painter: &egui::Painter, rect: Rect, icon: Option<CardIcon>) 
     }
 }
 
-/// Узкий кастомный скроллбар для левой панели.
-fn style_thin_scroll(ui: &mut Ui) {
-    let style = ui.style_mut();
+/// Общая геометрия скроллбаров: плавающие, без сдвига ширины контента.
+fn configure_scroll_style(style: &mut egui::Style) {
     let scroll = &mut style.spacing.scroll;
-    scroll.floating = false;
+    scroll.floating = true;
     scroll.bar_width = 5.0;
     scroll.bar_inner_margin = 2.0;
     scroll.bar_outer_margin = 3.0;
@@ -3248,9 +3842,22 @@ fn style_thin_scroll(ui: &mut Ui) {
     scroll.dormant_handle_opacity = 0.55;
     scroll.active_handle_opacity = 0.85;
     scroll.interact_handle_opacity = 1.0;
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(68, 68, 82);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(116, 86, 94);
-    style.visuals.widgets.active.bg_fill = ACCENT;
+}
+
+/// Узкий тёмный скроллбар: тёмный сланец и приглушённый багровый hover,
+/// без белых вспышек при перетаскивании.
+fn style_thin_scroll(ui: &mut Ui) {
+    let style = ui.style_mut();
+    configure_scroll_style(style);
+    let slate = Color32::from_rgb(42, 44, 56);
+    let hovered = Color32::from_rgb(74, 28, 36);
+    let active = Color32::from_rgb(126, 32, 42);
+    style.visuals.widgets.inactive.bg_fill = slate;
+    style.visuals.widgets.inactive.weak_bg_fill = slate;
+    style.visuals.widgets.hovered.bg_fill = hovered;
+    style.visuals.widgets.hovered.weak_bg_fill = hovered;
+    style.visuals.widgets.active.bg_fill = active;
+    style.visuals.widgets.active.weak_bg_fill = active;
     style.visuals.extreme_bg_color = Color32::from_rgb(15, 15, 19);
 }
 
@@ -3260,8 +3867,11 @@ fn restore_content_visuals(ui: &mut Ui) {
     let style = ui.style_mut();
     style.visuals.extreme_bg_color = Color32::from_rgb(8, 8, 10);
     style.visuals.widgets.inactive.bg_fill = CARD_ALT;
+    style.visuals.widgets.inactive.weak_bg_fill = CARD_ALT;
     style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(60, 24, 29);
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(50, 24, 28);
     style.visuals.widgets.active.bg_fill = ACCENT;
+    style.visuals.widgets.active.weak_bg_fill = ACCENT;
 }
 
 /// Каркас левой панели: закреплённая шапка, прокручиваемое тело с тонким
@@ -3283,7 +3893,7 @@ fn settings_shell(
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
             ui.label(RichText::new(title).size(14.5).color(WHITE).strong());
-            ui.label(RichText::new(subtitle).size(8.8).color(MUTED));
+            ui.label(RichText::new(subtitle).size(11.5).color(MUTED));
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (ornament, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
@@ -3309,12 +3919,13 @@ fn settings_shell(
             style_thin_scroll(ui);
             egui::ScrollArea::vertical()
                 .id_salt(scroll_id)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .auto_shrink([false, false])
                 .max_height(ui.available_height())
                 .show(ui, |ui| {
                     restore_content_visuals(ui);
                     ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing = vec2(0.0, 11.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
                     add_body(ui);
                     ui.add_space(2.0);
                 });
@@ -3367,7 +3978,7 @@ fn soft_add_button(ui: &mut Ui, label: &str, burgundy: bool) -> egui::Response {
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
-    let galley = painter.layout_no_wrap(label.to_owned(), FontId::proportional(9.8), text_color);
+    let galley = painter.layout_no_wrap(label.to_owned(), FontId::proportional(12.0), text_color);
     let total = galley.size().x + 14.0;
     let start_x = rect.center().x - total * 0.5;
     let center_y = rect.center().y;
@@ -3393,7 +4004,7 @@ fn soft_add_button(ui: &mut Ui, label: &str, burgundy: bool) -> egui::Response {
 
 /// Компактный чип-пресет: скруглённый переключатель с hover-подсветкой.
 fn preset_chip(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
-    let font = FontId::proportional(9.2);
+    let font = FontId::proportional(11.5);
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         font.clone(),
@@ -3500,7 +4111,7 @@ fn filter_field_label(ui: &mut Ui, label: &str, add_field: impl FnOnce(&mut Ui))
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(label)
-                .size(9.3)
+                .size(11.5)
                 .color(Color32::from_rgb(142, 142, 158))
                 .strong(),
         );
@@ -3547,7 +4158,7 @@ pub(super) fn section_plate(ui: &mut Ui, title: &str) -> Rect {
         ],
         Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 48)),
     );
-    let font = FontId::proportional(13.0);
+    let font = FontId::proportional(14.5);
     let galley = painter.layout_no_wrap(label.to_owned(), font.clone(), INSPECTOR_VALUE);
     let x = rect.left() + 12.0;
     let y = rect.center().y - galley.size().y / 2.0;
@@ -3594,7 +4205,7 @@ fn config_card_icon<R>(
                 vec2(14.0, 14.0),
             );
             paint_card_icon(painter, icon_rect, icon);
-            let font = FontId::proportional(13.0);
+            let font = FontId::proportional(14.5);
             let galley =
                 painter.layout_no_wrap(title_text.to_owned(), font.clone(), INSPECTOR_VALUE);
             let x = head.left() + 34.0;
@@ -3613,7 +4224,7 @@ fn config_card_icon<R>(
                 left: 13,
                 right: 13,
                 top: 8,
-                bottom: 10,
+                bottom: 8,
             })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -3730,6 +4341,54 @@ fn selected_volume_space(folders: &[PathBuf]) -> (u64, u64) {
     (total, free)
 }
 
+/// Корень существующего диска для начальной папки системного диалога.
+fn drive_root_for_dialog(path: &Path) -> Option<PathBuf> {
+    if !path.is_dir() {
+        return None;
+    }
+    let root = std::path::absolute(path)
+        .ok()?
+        .ancestors()
+        .last()?
+        .to_path_buf();
+    root.is_dir().then_some(root)
+}
+
+/// Приоритет корня: последний клик по диску → выбранные диски → прочие пути.
+fn folder_dialog_root(
+    selected_drives: &[PathBuf],
+    last_active_drive: Option<&Path>,
+    existing_paths: &[PathBuf],
+) -> Option<PathBuf> {
+    last_active_drive
+        .and_then(drive_root_for_dialog)
+        .or_else(|| {
+            selected_drives
+                .iter()
+                .find_map(|path| drive_root_for_dialog(path))
+        })
+        .or_else(|| {
+            existing_paths
+                .iter()
+                .find_map(|path| drive_root_for_dialog(path))
+        })
+}
+
+/// Единая точка выбора папки для всех вкладок: диалог стартует с корня
+/// активного/выбранного диска, а не с «Документов».
+pub fn pick_folder_for_drive(
+    title: &str,
+    selected_drives: &[PathBuf],
+    last_active_drive: Option<&Path>,
+    existing_paths: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if let Some(root) = folder_dialog_root(selected_drives, last_active_drive, existing_paths) {
+        dialog = dialog.set_directory(root);
+    }
+    dialog.pick_folder()
+}
+
 /// Сетка накопителей 2×N: полноценные плитки с иконкой, заполненностью и
 /// сегментированной шкалой. Клик включает/выключает диск в источниках.
 fn drive_chip_grid(
@@ -3737,6 +4396,7 @@ fn drive_chip_grid(
     salt: &str,
     drives: &[PathBuf],
     folders: &mut Vec<PathBuf>,
+    last_clicked_drive: &mut Option<PathBuf>,
 ) -> bool {
     let mut changed = false;
     let gap = 8.0;
@@ -3749,6 +4409,7 @@ fn drive_chip_grid(
                 let selected = folders.iter().any(|folder| same_path(folder, drive));
                 let response = drive_tile(ui, egui::Id::new((salt, index)), drive, selected, width);
                 if response.clicked() {
+                    *last_clicked_drive = Some(drive.clone());
                     if selected {
                         folders.retain(|folder| !same_path(folder, drive));
                     } else if !folders.iter().any(|folder| same_path(folder, drive)) {
@@ -3764,6 +4425,62 @@ fn drive_chip_grid(
                 ui.end_row();
             }
         });
+    changed
+}
+
+/// Полный блок выбора источников, повторяющий карточку «ИСТОЧНИКИ» из
+/// вкладки «Видео»: сетка дисков 2×N с кликом по всей плитке, строки
+/// добавленных вручную папок и кнопка «ДОБАВИТЬ ПАПКУ».
+/// Возвращает `true`, если состав источников был изменён.
+pub(super) fn source_picker_block(
+    ui: &mut Ui,
+    salt: &str,
+    drives: &[PathBuf],
+    folders: &mut Vec<PathBuf>,
+    dialog_title: &str,
+    enabled: bool,
+    last_clicked_drive: &mut Option<PathBuf>,
+) -> bool {
+    let mut changed = false;
+    ui.add_enabled_ui(enabled, |ui| {
+        changed |= drive_chip_grid(ui, salt, drives, folders, last_clicked_drive);
+        let extras: Vec<PathBuf> = folders
+            .iter()
+            .filter(|folder| !config::is_drive_root(folder))
+            .cloned()
+            .collect();
+        let mut remove_folder: Option<PathBuf> = None;
+        for (index, folder) in extras.iter().enumerate() {
+            if folder_row(
+                ui,
+                (salt, "source_folder", index),
+                folder,
+                "Убрать папку из источников",
+            ) {
+                remove_folder = Some(folder.clone());
+            }
+        }
+        if let Some(folder) = remove_folder {
+            folders.retain(|item| !same_path(item, &folder));
+            changed = true;
+        }
+        if soft_add_button(ui, "ДОБАВИТЬ ПАПКУ", false).clicked() {
+            if let Some(folder) = pick_folder_for_drive(
+                dialog_title,
+                folders.as_slice(),
+                last_clicked_drive.as_deref(),
+                folders.as_slice(),
+            ) {
+                if !folders.iter().any(|item| same_path(item, &folder)) {
+                    folders.push(folder);
+                    changed = true;
+                }
+            }
+        }
+    });
+    if changed {
+        normalize_folders(folders);
+    }
     changed
 }
 
@@ -3973,10 +4690,10 @@ fn drive_tile(
     if selected {
         let galley = painter.layout_no_wrap(
             "АКТИВЕН".to_owned(),
-            FontId::proportional(7.6),
+            FontId::proportional(9.6),
             ACCENT_BRIGHT,
         );
-        let pos = pos2(rect.right() - 10.0 - galley.size().x, rect.top() + 28.0);
+        let pos = pos2(rect.right() - 10.0 - galley.size().x, rect.top() + 27.0);
         painter.circle_filled(
             pos2(pos.x - 5.0, pos.y + galley.size().y * 0.5),
             1.7,
@@ -3985,10 +4702,10 @@ fn drive_tile(
         painter.galley(pos, galley, ACCENT_BRIGHT);
     } else if hovered {
         painter.text(
-            pos2(rect.right() - 10.0, rect.top() + 28.0),
+            pos2(rect.right() - 10.0, rect.top() + 27.0),
             Align2::RIGHT_TOP,
             "ВЫБРАТЬ",
-            FontId::proportional(7.6),
+            FontId::proportional(9.6),
             Color32::from_rgb(178, 122, 130),
         );
     }
@@ -3997,10 +4714,10 @@ fn drive_tile(
         None => "нет данных".to_string(),
     };
     painter.text(
-        pos2(rect.left() + 12.0, rect.top() + 38.0),
+        pos2(rect.left() + 12.0, rect.top() + 41.0),
         Align2::LEFT_TOP,
         &free_text,
-        FontId::proportional(9.0),
+        FontId::proportional(11.5),
         if selected {
             Color32::from_rgb(255, 198, 204)
         } else {
@@ -4170,7 +4887,7 @@ fn path_row_tone(
             pos2(text_left, rect.center().y),
             Align2::LEFT_CENTER,
             &path_text,
-            FontId::proportional(10.2),
+            FontId::proportional(12.0),
             text_color,
         );
         // Кнопка [×]: собственный hover-фон и векторный крестик.
@@ -4295,7 +5012,7 @@ fn tactical_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> egui::Resp
             pos2(box_rect.right() + 10.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(10.5),
+            FontId::proportional(12.0),
             if *checked || hovered {
                 WHITE
             } else {
@@ -4381,7 +5098,7 @@ fn tactical_slider(
             pos2(rect.left() + 1.0, rect.top() + 8.0),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(9.5),
+            FontId::proportional(11.5),
             if hovered { TEXT } else { MUTED },
         );
         let readout = if integer {
@@ -4393,7 +5110,7 @@ fn tactical_slider(
             pos2(rect.right() - 1.0, rect.top() + 8.0),
             Align2::RIGHT_CENTER,
             readout,
-            FontId::proportional(11.0),
+            FontId::proportional(12.8),
             if hovered { WHITE } else { TEXT },
         );
         let base = Rect::from_min_max(
@@ -4530,7 +5247,7 @@ fn mode_choice(
                 }
                 ui.label(
                     RichText::new(title)
-                        .size(11.0)
+                        .size(12.8)
                         .color(if selected { WHITE } else { TEXT })
                         .strong(),
                 );
@@ -4538,14 +5255,14 @@ fn mode_choice(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new("АКТИВЕН")
-                                .size(7.6)
+                                .size(9.6)
                                 .color(ACCENT_BRIGHT)
                                 .strong(),
                         );
                     });
                 }
             });
-            ui.label(RichText::new(description).size(9.3).color(if selected {
+            ui.label(RichText::new(description).size(11.5).color(if selected {
                 Color32::from_rgb(198, 168, 174)
             } else {
                 MUTED
@@ -4608,7 +5325,7 @@ fn mode_choice(
 fn outline_button(ui: &mut Ui, label: &str) -> egui::Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(10.5), TEXT);
+        .layout_no_wrap(label.to_owned(), FontId::proportional(12.0), TEXT);
     let width = (galley.size().x + 22.0).max(44.0);
     outline_button_tone(ui, label, Some(width), false)
 }
@@ -4645,7 +5362,7 @@ fn outline_button_tone(
     ];
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(10.5), color);
+        .layout_no_wrap(label.to_owned(), FontId::proportional(12.0), color);
     let text_pos = if full_width {
         rect.center() - galley.size() / 2.0
     } else {
@@ -4712,7 +5429,7 @@ fn cut_button_sized(
     accent: bool,
     enabled: bool,
 ) -> egui::Response {
-    let font = FontId::proportional(12.5);
+    let font = FontId::proportional(14.0);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, text_color);
@@ -4832,7 +5549,7 @@ fn key_value_table(ui: &mut Ui, id_salt: impl std::hash::Hash, rows: &[(&str, St
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(*label)
-                                            .size(9.0)
+                                            .size(11.5)
                                             .color(INSPECTOR_LABEL)
                                             .strong(),
                                     )
@@ -4845,7 +5562,7 @@ fn key_value_table(ui: &mut Ui, id_salt: impl std::hash::Hash, rows: &[(&str, St
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(value)
-                                        .size(10.5)
+                                        .size(12.0)
                                         .color(INSPECTOR_VALUE)
                                         .strong(),
                                 )
@@ -4894,9 +5611,58 @@ fn key_value_table(ui: &mut Ui, id_salt: impl std::hash::Hash, rows: &[(&str, St
     });
 }
 
+/// Укладывает строку в заданную ширину: если текст не помещается, он
+/// обрезается с многоточием. Так длинные значения (режим/глубина) никогда
+/// не наезжают на левую подпись.
+fn fitted_galley(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> Arc<egui::Galley> {
+    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    if full.size().x <= max_width || text.is_empty() {
+        return full;
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let candidate = format!("{}…", chars.iter().collect::<String>());
+        let galley = painter.layout_no_wrap(candidate, font.clone(), color);
+        if galley.size().x <= max_width {
+            return galley;
+        }
+    }
+    painter.layout_no_wrap("…".to_owned(), font, color)
+}
+
 fn telemetry_row(ui: &mut Ui, label: &str, value: &str, accent: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-    let painter = ui.painter();
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), Sense::hover());
+    let painter = ui.painter().clone();
+    let value_color = if accent {
+        ACCENT_BRIGHT
+    } else {
+        INSPECTOR_VALUE
+    };
+    let label_color = INSPECTOR_LABEL;
+    let full_width = rect.width().max(40.0);
+    let max_value_width = (full_width * 0.56).clamp(32.0, (full_width - 28.0).max(32.0));
+    let value_galley = fitted_galley(
+        &painter,
+        value,
+        FontId::proportional(12.0),
+        value_color,
+        max_value_width,
+    );
+    let max_label_width = (full_width - value_galley.size().x - 10.0).max(16.0);
+    let label_galley = fitted_galley(
+        &painter,
+        label,
+        FontId::proportional(11.5),
+        label_color,
+        max_label_width,
+    );
     painter.line_segment(
         [
             pos2(rect.left(), rect.bottom() - 0.5),
@@ -4904,23 +5670,21 @@ fn telemetry_row(ui: &mut Ui, label: &str, value: &str, accent: bool) {
         ],
         Stroke::new(1.0_f32, Color32::from_rgb(27, 27, 34)),
     );
-    painter.text(
-        pos2(rect.left() + 1.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(9.0),
-        INSPECTOR_LABEL,
+    painter.galley(
+        pos2(
+            rect.left() + 1.0,
+            rect.center().y - label_galley.size().y * 0.5,
+        ),
+        label_galley,
+        label_color,
     );
-    painter.text(
-        pos2(rect.right() - 1.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        value,
-        FontId::proportional(10.5),
-        if accent {
-            ACCENT_BRIGHT
-        } else {
-            INSPECTOR_VALUE
-        },
+    painter.galley(
+        pos2(
+            rect.right() - 1.0 - value_galley.size().x,
+            rect.center().y - value_galley.size().y * 0.5,
+        ),
+        value_galley,
+        value_color,
     );
 }
 
@@ -4960,8 +5724,8 @@ fn algorithm_help(kind: MediaKind, mode: SearchMode) -> (&'static str, &'static 
 fn paint_hotkey_hints(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
     let painter = ui.painter();
-    let key_font = FontId::proportional(8.5);
-    let caption_font = FontId::proportional(8.0);
+    let key_font = FontId::proportional(10.5);
+    let caption_font = FontId::proportional(10.0);
     let key_fill = Color32::from_rgb(28, 28, 36);
     let key_border = Color32::from_rgb(52, 52, 66);
     let key_text = Color32::from_rgb(226, 226, 230);
@@ -5004,12 +5768,15 @@ fn paint_hotkey_hints(ui: &mut Ui) {
 
 /// Верхняя половина пустого INSPECTOR: видоискатель с пентаграммой,
 /// координатной сеткой, бегущими телеметрическими метками и пульсацией.
-fn paint_empty_monitor(ui: &mut Ui, mode_label: &str, cache_present: bool) {
-    let width = ui.available_width();
-    let height = (width * 0.88).clamp(186.0, 286.0);
+fn paint_empty_monitor(ui: &mut Ui, mode_label: &str, cache_present: bool, is_scanning: bool) {
+    // Габариты видоискателя жёстко зафиксированы общими константами, а не
+    // зависят от вкладки: переключение разделов не должно менять размер радара.
+    let width = ui.available_width().max(120.0);
+    let height = MONITOR_CARD_HEIGHT;
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let time = ui.input(|input| input.time) as f32;
-    let pulse = 0.5 + 0.5 * (time * 2.25).sin();
+    let (spin, activity) = fx::radar_motion(ui.ctx(), is_scanning);
+    let pulse = 0.5 + 0.5 * (time * (2.25 + 2.10 * activity)).sin();
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(9, 9, 13));
     painter.rect_stroke(
@@ -5058,9 +5825,9 @@ fn paint_empty_monitor(ui: &mut Ui, mode_label: &str, cache_present: bool) {
         index += 1;
     }
 
-    let center = rect.center() + vec2(0.0, 3.0);
-    let min_side = rect.width().min(rect.height());
-    let reticle = min_side * 0.305;
+    let center = rect.center();
+    // Внешнее кольцо всегда ровно 84 px от центра — одинаково на всех вкладках.
+    let reticle = MONITOR_RADAR_RADIUS / 1.28;
     let at = |radius: f32, angle: f32| center + vec2(angle.cos() * radius, angle.sin() * radius);
 
     // Направляющие видоискателя.
@@ -5080,9 +5847,9 @@ fn paint_empty_monitor(ui: &mut Ui, mode_label: &str, cache_present: bool) {
         guide,
     );
 
-    // Внешняя шкала: 36 делений, медленно вращается.
+    // Внешняя шкала: 36 делений; при сканировании вращается вместе с радаром.
     for tick in 0..36 {
-        let angle = time * 0.14 + tick as f32 * std::f32::consts::TAU / 36.0;
+        let angle = time * 0.14 + spin + tick as f32 * std::f32::consts::TAU / 36.0;
         let major = tick % 3 == 0;
         painter.line_segment(
             [
@@ -5105,8 +5872,15 @@ fn paint_empty_monitor(ui: &mut Ui, mode_label: &str, cache_present: bool) {
 
     // Концентрические дуги, вращающиеся навстречу друг другу.
     for (scale, segments, span, spin, width, alpha) in [
-        (1.06_f32, 8_usize, 0.24_f32, time * 0.52, 1.5_f32, 0.58_f32),
-        (0.88, 6, 0.32, -time * 0.78, 2.0, 0.48),
+        (
+            1.06_f32,
+            8_usize,
+            0.24_f32,
+            time * 0.52 + spin,
+            1.5_f32,
+            0.58_f32,
+        ),
+        (0.88, 6, 0.32, -time * 0.78 - spin, 2.0, 0.48),
     ] {
         for segment in 0..segments {
             let angle = spin + segment as f32 * std::f32::consts::TAU / segments as f32;
@@ -5116,6 +5890,15 @@ fn paint_empty_monitor(ui: &mut Ui, mode_label: &str, cache_present: bool) {
                     at(reticle * scale, angle + span * 0.5),
                 ],
                 Stroke::new(width, fx::blood(alpha * (0.65 + 0.35 * pulse))),
+            );
+        }
+    }
+    if activity > 0.01 {
+        for (trail, alpha) in [(0.22_f32, 0.16_f32), (0.11, 0.30), (0.0, 0.62)] {
+            let angle = spin - trail;
+            painter.line_segment(
+                [center, at(reticle * 1.28, angle)],
+                Stroke::new(1.4_f32, fx::blood(alpha * activity)),
             );
         }
     }
@@ -5131,13 +5914,14 @@ fn paint_empty_monitor(ui: &mut Ui, mode_label: &str, cache_present: bool) {
     let sigil_color = blend_color(
         Color32::from_rgb(106, 28, 36),
         Color32::from_rgb(226, 38, 51),
-        0.20 + 0.55 * pulse,
+        (0.20 + 0.55 * pulse + 0.18 * activity).min(0.95),
     );
     let sigil_side = reticle / 0.46;
-    paint_pentagram(
+    paint_pentagram_rotating(
         &painter,
         Rect::from_center_size(center, vec2(sigil_side, sigil_side)),
         sigil_color,
+        spin,
     );
     painter.circle_filled(
         center,
@@ -5152,29 +5936,44 @@ fn paint_empty_monitor(ui: &mut Ui, mode_label: &str, cache_present: bool) {
     paint_viewfinder_corners(&painter, rect.shrink(7.0), ACCENT_BRIGHT, 14.0, 1.6);
 
     // Живые угловые телеметрические метки.
-    let mono = FontId::monospace(8.0);
+    let mono = FontId::monospace(10.0);
     let telemetry_color = INSPECTOR_LABEL;
-    painter.text(
-        pos2(rect.left() + 15.0, rect.top() + 14.0),
-        Align2::LEFT_TOP,
-        format!("РЕЖИМ: {mode_label}"),
+    let cache_color = if cache_present {
+        ACCENT_BRIGHT
+    } else {
+        INSPECTOR_LABEL
+    };
+    let cache_galley = painter.layout_no_wrap(
+        if cache_present {
+            "КЭШ: ГОТОВ".to_owned()
+        } else {
+            "КЭШ: ПУСТ".to_owned()
+        },
+        mono.clone(),
+        cache_color,
+    );
+    painter.galley(
+        pos2(
+            rect.right() - 15.0 - cache_galley.size().x,
+            rect.top() + 14.0,
+        ),
+        cache_galley.clone(),
+        cache_color,
+    );
+    // Левый режим обрезается многоточием до ширины, свободной от правого
+    // статуса кэша: подписи никогда не пересекаются.
+    let mode_max_width = (rect.width() - 30.0 - cache_galley.size().x - 10.0).max(32.0);
+    let mode_galley = fitted_galley(
+        &painter,
+        &format!("РЕЖИМ: {mode_label}"),
         mono.clone(),
         telemetry_color,
+        mode_max_width,
     );
-    painter.text(
-        pos2(rect.right() - 15.0, rect.top() + 14.0),
-        Align2::RIGHT_TOP,
-        if cache_present {
-            "КЭШ: ГОТОВ"
-        } else {
-            "КЭШ: ПУСТ"
-        },
-        mono.clone(),
-        if cache_present {
-            ACCENT_BRIGHT
-        } else {
-            INSPECTOR_LABEL
-        },
+    painter.galley(
+        pos2(rect.left() + 15.0, rect.top() + 14.0),
+        mode_galley,
+        telemetry_color,
     );
     let blink = 0.42 + 0.58 * (time * 2.6).sin().max(0.0);
     painter.circle_filled(
@@ -5192,10 +5991,68 @@ fn paint_empty_monitor(ui: &mut Ui, mode_label: &str, cache_present: bool) {
     painter.text(
         pos2(rect.right() - 15.0, rect.bottom() - 22.0),
         Align2::RIGHT_CENTER,
-        "ОЖИДАНИЕ",
+        if is_scanning {
+            "СКАНИРОВАНИЕ"
+        } else {
+            "ОЖИДАНИЕ"
+        },
         mono,
-        INSPECTOR_LABEL,
+        if is_scanning {
+            ACCENT_BRIGHT
+        } else {
+            INSPECTOR_LABEL
+        },
     );
+}
+
+/// Единая верхняя часть правого «ИНСПЕКТОРА»: строка заголовка высотой 24 px
+/// со статусом, заголовок «СИСТЕМНЫЙ МОНИТОР» и карточка радара фиксированного
+/// размера. При выбранной строке (`radar = None`) вызывающая сторона рисует
+/// детали сразу под заголовком — геометрия шапки при этом не меняется.
+pub(super) fn render_inspector_top_radar(
+    ui: &mut Ui,
+    badge: &str,
+    selected: bool,
+    radar: Option<(&str, bool, bool)>,
+) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), INSPECTOR_HEADER_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_height(INSPECTOR_HEADER_HEIGHT);
+                ui.set_max_height(INSPECTOR_HEADER_HEIGHT);
+                ui.label(RichText::new("ИНСПЕКТОР").size(12.8).color(WHITE).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(badge)
+                                .size(10.5)
+                                .color(if selected {
+                                    ACCENT_BRIGHT
+                                } else {
+                                    INSPECTOR_LABEL
+                                })
+                                .strong(),
+                        )
+                        .truncate(),
+                    );
+                });
+            },
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("СИСТЕМНЫЙ МОНИТОР")
+                .size(12.0)
+                .color(TEXT)
+                .strong(),
+        );
+        ui.add_space(4.0);
+        if let Some((mode_label, cache_present, is_scanning)) = radar {
+            paint_empty_monitor(ui, mode_label, cache_present, is_scanning);
+        }
+    });
 }
 
 fn empty_inspector_summary(
@@ -5206,24 +6063,6 @@ fn empty_inspector_summary(
     exclusions: usize,
     cache_present: bool,
 ) {
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("СИСТЕМНЫЙ МОНИТОР")
-                .size(10.5)
-                .color(TEXT)
-                .strong(),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new("● ФАЙЛ НЕ ВЫБРАН")
-                    .size(9.5)
-                    .color(ACCENT_BRIGHT)
-                    .strong(),
-            );
-        });
-    });
-    ui.add_space(2.0);
     let mode_label = match (kind, mode) {
         (MediaKind::Music, SearchMode::Similar) => "ПОХОЖИЕ / Lofty",
         (_, SearchMode::Exact) => "ТОЧНЫЕ / BLAKE3",
@@ -5231,7 +6070,16 @@ fn empty_inspector_summary(
         (MediaKind::Photo, SearchMode::Similar) => "ПОХОЖИЕ / dHash",
         (MediaKind::Documents, SearchMode::Similar) => "ТОЧНЫЕ / BLAKE3",
     };
-    paint_empty_monitor(ui, mode_label, cache_present);
+    let is_scanning = ui.ctx().data(|data| {
+        data.get_temp::<bool>(egui::Id::new(ACTIVE_TAB_SCANNING_ID))
+            .unwrap_or(false)
+    });
+    render_inspector_top_radar(
+        ui,
+        "● ФАЙЛ НЕ ВЫБРАН",
+        false,
+        Some((mode_label, cache_present, is_scanning)),
+    );
     // Плавная пульсация центра — 20 обновлений в секунду, только пока
     // инспектор пуст; это не мешает анимациям сканирования (60 FPS).
     ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -5240,10 +6088,10 @@ fn empty_inspector_summary(
         RichText::new(
             "Выберите файл в списке дубликатов — здесь появятся кадр, масштабная линейка и метаданные.",
         )
-        .size(9.5)
+        .size(11.5)
         .color(INSPECTOR_LABEL),
     );
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
     let (total, free) = selected_volume_space(folders);
     let total_text = if total > 0 {
@@ -5291,17 +6139,188 @@ fn empty_inspector_summary(
             }
         },
     );
-    ui.add_space(7.0);
+    ui.add_space(4.0);
     let (line_a, line_b) = algorithm_help(kind, mode);
     config_card(ui, "СПРАВКА ПО АЛГОРИТМУ", |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(
             RichText::new(line_a)
-                .size(10.0)
+                .size(12.0)
                 .color(INSPECTOR_VALUE)
                 .strong(),
         );
-        ui.add(egui::Label::new(RichText::new(line_b).size(9.5).color(INSPECTOR_LABEL)).wrap());
+        ui.add(egui::Label::new(RichText::new(line_b).size(11.5).color(INSPECTOR_LABEL)).wrap());
     });
+}
+
+/// Описание содержимого общего правого «ИНСПЕКТОРА» для системных и
+/// сортировочных подвкладок. Детали выбранной строки рисует вызывающая
+/// сторона; монитор, телеметрия и справка общие для всех вкладок.
+pub(super) struct SharedInspectorSpec<'a> {
+    pub badge: &'a str,
+    pub selected: bool,
+    pub monitor_mode: &'a str,
+    pub cache_present: bool,
+    pub is_scanning: bool,
+    pub scroll_id: &'a str,
+    pub telemetry: &'a [(&'a str, String, bool)],
+    pub help_title: &'a str,
+    pub help_body: &'a str,
+}
+
+/// Общая правая панель «ИНСПЕКТОР»: заголовок со статусом, «СИСТЕМНЫЙ
+/// МОНИТОР» с анимированной пентаграммой или деталями выбранной строки,
+/// «ТЕЛЕМЕТРИЯ ОБЛАСТИ ПОИСКА» и «СПРАВКА ПО АЛГОРИТМУ».
+pub(super) fn shared_inspector_panel(
+    ui: &mut Ui,
+    width: f32,
+    spec: &SharedInspectorSpec<'_>,
+    draw_selected: impl FnOnce(&mut Ui),
+) {
+    let inner_w = (width - 24.0)
+        .min((ui.available_width() - 24.0).max(120.0))
+        .max(120.0);
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(10, 10))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
+            style_thin_scroll(ui);
+            egui::ScrollArea::vertical()
+                .id_salt(spec.scroll_id)
+                .scroll_bar_visibility(
+                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                )
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    restore_content_visuals(ui);
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
+                    let radar = (!spec.selected).then_some((
+                        spec.monitor_mode,
+                        spec.cache_present,
+                        spec.is_scanning,
+                    ));
+                    render_inspector_top_radar(ui, spec.badge, spec.selected, radar);
+                    if spec.selected {
+                        draw_selected(ui);
+                    } else {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Кликните по строке — здесь появятся полный путь, размер и назначение.",
+                            )
+                            .size(11.5)
+                            .color(INSPECTOR_LABEL),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    config_card(ui, "ТЕЛЕМЕТРИЯ ОБЛАСТИ ПОИСКА", |ui| {
+                        for (label, value, accent) in spec.telemetry {
+                            telemetry_row(ui, label, value, *accent);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    config_card(ui, "СПРАВКА ПО АЛГОРИТМУ", |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new(spec.help_title)
+                                .size(12.0)
+                                .color(INSPECTOR_VALUE)
+                                .strong(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(spec.help_body)
+                                    .size(11.5)
+                                    .color(INSPECTOR_LABEL),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+        });
+}
+
+/// Карточка «ПОРЯДОК ДЕЙСТВИЙ // 3 ШАГА»: нумерованные шаги с пояснениями.
+pub(super) fn order_steps_card(ui: &mut Ui, title: &str, steps: &[(&str, &str)]) {
+    config_card(ui, title, |ui| {
+        // Горизонтальная сетка из трёх колонок, как в «ПОИСК ДУБЛИКАТОВ → ВИДЕО»:
+        // одинаковые по ширине шаги со стрелками между ними.
+        let inner_width = ui.available_width().max(180.0);
+        let gap = 6.0_f32;
+        let arrow_width = 16.0_f32;
+        let arrows = steps.len().saturating_sub(1) as f32;
+        let step_width = ((inner_width - arrows * (arrow_width + gap * 2.0))
+            / steps.len().max(1) as f32)
+            .max(84.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, 0.0);
+            for (index, (head, body)) in steps.iter().enumerate() {
+                ui.vertical(|ui| {
+                    ui.set_width(step_width);
+                    ui.set_min_width(step_width);
+                    let (badge, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        badge,
+                        CornerRadius::same(2),
+                        Color32::from_rgb(64, 14, 20),
+                    );
+                    ui.painter().text(
+                        badge.center(),
+                        Align2::CENTER_CENTER,
+                        format!("{}", index + 1),
+                        FontId::proportional(12.5),
+                        ACCENT_BRIGHT,
+                    );
+                    ui.add_space(5.0);
+                    ui.label(RichText::new(*head).size(12.0).color(WHITE).strong());
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(RichText::new(*body).size(11.0).color(MUTED)).wrap());
+                });
+                if index + 1 < steps.len() {
+                    ui.label(RichText::new("→").size(14.0).color(ACCENT_BRIGHT).strong());
+                }
+            }
+        });
+    });
+}
+
+/// Содержимое выбранной строки для общего правого «ИНСПЕКТОРА».
+pub(super) struct InspectorDetails {
+    pub title: String,
+    pub subtitle: String,
+    pub rows: Vec<(String, String)>,
+}
+
+pub(super) fn draw_inspector_details(ui: &mut Ui, details: &InspectorDetails) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(&details.title)
+                .size(13.0)
+                .color(WHITE)
+                .strong(),
+        )
+        .truncate(),
+    )
+    .on_hover_text(&details.title);
+    if !details.subtitle.is_empty() {
+        ui.add(egui::Label::new(RichText::new(&details.subtitle).size(11.5).color(MUTED)).wrap());
+    }
+    ui.add_space(3.0);
+    for (label, value) in &details.rows {
+        ui.label(
+            RichText::new(label)
+                .size(10.5)
+                .color(ACCENT_BRIGHT)
+                .strong(),
+        );
+        ui.add(egui::Label::new(RichText::new(value).size(11.5).color(TEXT)).wrap());
+        ui.add_space(2.0);
+    }
 }
 
 fn painter_ticks(ui: &mut Ui, track: Rect, divisions: usize) {
@@ -5568,7 +6587,7 @@ pub(super) fn group_accent_indicator(ui: &mut Ui) {
 /// Кликабельная подвкладка второго уровня без выпадающих списков: активная
 /// отмечается ярким текстом и тонкой красной линией снизу.
 fn subtab_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
-    let font = FontId::proportional(11.5);
+    let font = FontId::proportional(13.5);
     let text_color = if selected {
         INSPECTOR_VALUE
     } else {
@@ -5578,8 +6597,13 @@ fn subtab_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), text_color);
     let width = galley.size().x + 22.0;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, CENTER_SUBTAB_ROW_HEIGHT), Sense::click());
     let hovered = response.hovered();
+    if selected {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(2), Color32::from_rgb(58, 16, 22));
+    }
     if hovered && !selected {
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(22, 22, 28));
@@ -5627,28 +6651,16 @@ fn workspace_subtabs(active: AppTab) -> &'static [(&'static str, AppTab)] {
         ]
     } else if active.is_system() {
         &[
-            ("ОЧИСТКА МУСОРА", AppTab::System),
-            ("АНАЛИЗ МЕСТА", AppTab::Space),
             ("УБОРКА ХВОСТОВ", AppTab::Tails),
+            ("БИТЫЕ ФАЙЛЫ", AppTab::BrokenFiles),
+            ("АНАЛИЗ МЕСТА", AppTab::Space),
+            ("ОЧИСТКА МУСОРА", AppTab::System),
         ]
     } else {
         &[
             ("ПО ЦЕЛЕВЫМ ПАПКАМ", AppTab::SortTargets),
             ("УМНАЯ РАСКЛАДКА", AppTab::SortSmart),
         ]
-    }
-}
-
-/// Горизонтальный отступ полосы подвкладок для разделов, где левая панель
-/// настроек рисуется вручную внутри CentralPanel (`show_system_workspace`).
-/// Для сортировки полоса уже вызывается внутри центральной колонки и отступа
-/// не требует; у ВИДЕО/ФОТО/МУЗЫКИ/ДОКУМЕНТОВ SidePanel сам сдвигает центр.
-fn workspace_tabs_inset(active: AppTab, available_width: f32) -> f32 {
-    if active == AppTab::System {
-        let sidebar_w = 348.0_f32.min((available_width * 0.38).max(280.0));
-        sidebar_w + 14.0
-    } else {
-        0.0
     }
 }
 
@@ -5664,6 +6676,20 @@ fn sort_mode_hint(tab: AppTab) -> Option<&'static str> {
         ),
         _ => None,
     }
+}
+
+/// Верхний отступ полосы подвкладок от верха CentralPanel. Один и тот же
+/// для «ПОИСКА ДУБЛИКАТОВ», «ОЧИСТКИ СИСТЕМЫ» и «СОРТИРОВКИ».
+const CENTER_SUBTAB_TOP_SPACER: f32 = 16.0;
+/// Высота строки подвкладок (включая подчёркивание активной вкладки).
+const CENTER_SUBTAB_ROW_HEIGHT: f32 = 32.0;
+
+/// Единая верхняя полоса центральной области: подвкладки, правая кнопка
+/// «📊 ДИАГРАММЫ», разделитель и подсказка режима. Вызывается первой строкой
+/// CentralPanel во всех разделах, поэтому полоса всегда имеет одну и ту же
+/// вертикальную и горизонтальную геометрию.
+pub(crate) fn render_center_subtab_bar(app: &mut VideoDupesApp, ui: &mut Ui, ctx: &egui::Context) {
+    app.show_workspace_tabs(ui, ctx);
 }
 
 /// Сводка рабочей области под строкой подвкладок: фиксированная высота,
@@ -5683,7 +6709,7 @@ pub(super) fn workspace_header(
         |ui| {
             if let Some(badge) = badge {
                 ui.add_space(8.0);
-                ui.label(RichText::new(badge).size(11.0).color(ACCENT_BRIGHT));
+                ui.label(RichText::new(badge).size(12.8).color(ACCENT_BRIGHT));
             }
             ui.add_space(10.0);
             if ui.available_width() > 0.0 {
@@ -5700,7 +6726,7 @@ pub(super) fn workspace_header(
                     );
                     if !details.is_empty() && ui.available_width() > 24.0 {
                         ui.add(
-                            egui::Label::new(RichText::new(details).size(11.5).color(MUTED))
+                            egui::Label::new(RichText::new(details).size(13.5).color(MUTED))
                                 .truncate(),
                         );
                     }
@@ -5731,7 +6757,7 @@ pub(super) fn analysis_error_banner(
         [ui.available_width(), 30.0],
         egui::Button::new(
             RichText::new(label)
-                .size(11.0)
+                .size(12.8)
                 .color(INSPECTOR_VALUE)
                 .strong(),
         )
@@ -5960,7 +6986,7 @@ fn paint_preview_ruler(painter: &egui::Painter, rect: Rect) {
             pos2(x, band.top() + 8.0),
             anchor,
             label,
-            FontId::monospace(7.5),
+            FontId::monospace(9.5),
             Color32::from_rgb(190, 158, 166),
         );
     }
@@ -5974,7 +7000,7 @@ fn paint_preview_chrome(painter: &egui::Painter, rect: Rect, badge: Option<&str>
     if let Some(badge) = badge.filter(|text| !text.is_empty()) {
         let galley = painter.layout_no_wrap(
             badge.to_owned(),
-            FontId::proportional(9.0),
+            FontId::proportional(11.5),
             Color32::from_rgb(245, 240, 242),
         );
         let inset = 9.0;
@@ -6050,11 +7076,11 @@ fn draw_freed_banner(ui: &mut Ui, animation: &FreedAnimation, now: f64) {
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("ОСВОБОЖДЕНО ОТ ДУБЛИКАТОВ")
-                                .size(11.0)
+                                .size(12.8)
                                 .color(ACCENT_BRIGHT)
                                 .strong(),
                         );
-                        ui.label(RichText::new(note).size(10.0).color(MUTED));
+                        ui.label(RichText::new(note).size(12.0).color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
@@ -6065,7 +7091,7 @@ fn draw_freed_banner(ui: &mut Ui, animation: &FreedAnimation, now: f64) {
                         );
                     });
                 });
-                ui.add(egui::Label::new(RichText::new(details).size(10.0).color(MUTED)).wrap());
+                ui.add(egui::Label::new(RichText::new(details).size(12.0).color(MUTED)).wrap());
                 ui.add_space(4.0);
                 let width = ui.available_width();
                 let (bar, _) = ui.allocate_exact_size(vec2(width, 2.0), Sense::hover());
@@ -6107,7 +7133,7 @@ fn preview_thumb(ui: &mut Ui, state: Option<&PreviewState>, size: Vec2) {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 text,
-                FontId::proportional(10.0),
+                FontId::proportional(12.0),
                 MUTED,
             );
         }
@@ -6177,6 +7203,17 @@ fn apply_theme(ctx: &egui::Context) {
     style.spacing.item_spacing = vec2(8.0, 6.0);
     style.spacing.button_padding = vec2(10.0, 5.0);
     style.spacing.interact_size.y = 24.0;
+    configure_scroll_style(&mut style);
+    // Глобальная типографика: вторичные подписи не меньше 12 pt, основной
+    // текст 14.5 pt, заголовки 18 pt, моноширинный 13 pt.
+    style.text_styles = [
+        (TextStyle::Small, FontId::proportional(13.5)),
+        (TextStyle::Body, FontId::proportional(14.5)),
+        (TextStyle::Button, FontId::proportional(14.5)),
+        (TextStyle::Heading, FontId::proportional(18.0)),
+        (TextStyle::Monospace, FontId::monospace(14.5)),
+    ]
+    .into();
     ctx.set_style(style);
 }
 
@@ -7115,6 +8152,82 @@ mod tests {
             );
         }
         app.smart_organizer.scanning = false;
+    }
+
+    #[test]
+    fn header_drag_area_does_not_block_main_tab_clicks() {
+        let ctx = egui::Context::default();
+        let mut app = empty_test_app();
+        app.last_sys_tab = AppTab::System;
+        let raw = |events: Vec<egui::Event>, time: f64| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1540.0, 900.0))),
+            time: Some(time),
+            events,
+            ..egui::RawInput::default()
+        };
+        let output = ctx.run(raw(Vec::new(), 0.5), |ctx| app.show_header(ctx));
+        let tab_center = output
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                if let Shape::Text(text) = &clipped.shape {
+                    if text.galley.text() == "ОЧИСТКА СИСТЕМЫ" && text.pos.y < 100.0 {
+                        return Some(Rect::from_min_size(text.pos, text.galley.size()).center());
+                    }
+                }
+                None
+            })
+            .expect("главная вкладка должна быть отрисована");
+        let _ = ctx.run(
+            raw(vec![egui::Event::PointerMoved(tab_center)], 0.6),
+            |ctx| {
+                app.show_header(ctx);
+            },
+        );
+        let click = |pressed| egui::Event::PointerButton {
+            pos: tab_center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(raw(vec![click(true), click(false)], 0.7), |ctx| {
+            app.show_header(ctx);
+        });
+        assert_eq!(app.active_tab, AppTab::System);
+    }
+
+    #[test]
+    fn folder_dialog_root_uses_existing_drive_root_in_priority_order() {
+        let dir = std::env::temp_dir().join(format!("vd_picker_root_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let expected = std::path::absolute(&dir)
+            .unwrap()
+            .ancestors()
+            .last()
+            .unwrap()
+            .to_path_buf();
+        let missing = dir.join("does-not-exist");
+
+        assert_eq!(
+            folder_dialog_root(std::slice::from_ref(&missing), Some(&dir), &[]),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            folder_dialog_root(&[missing.clone(), dir.clone()], None, &[]),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            folder_dialog_root(
+                std::slice::from_ref(&missing),
+                None,
+                std::slice::from_ref(&dir),
+            ),
+            Some(expected.clone())
+        );
+        assert_eq!(folder_dialog_root(&[missing], None, &[]), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

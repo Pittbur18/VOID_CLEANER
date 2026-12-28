@@ -385,7 +385,11 @@ fn is_windows_service_directory(name: &OsStr) -> bool {
 fn is_protected_name(name: &OsStr) -> bool {
     is_windows_service_directory(name)
         || name.to_str().is_some_and(|name| {
-            name.eq_ignore_ascii_case(".git")
+            name.eq_ignore_ascii_case("windows")
+                || name.eq_ignore_ascii_case("program files")
+                || name.eq_ignore_ascii_case("program files (x86)")
+                || name.eq_ignore_ascii_case("programdata")
+                || name.eq_ignore_ascii_case(".git")
                 || name.eq_ignore_ascii_case("desktop.ini")
                 || name.eq_ignore_ascii_case("thumbs.db")
         })

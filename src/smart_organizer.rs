@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -40,7 +41,7 @@ impl SmartMode {
     pub fn hint(self) -> &'static str {
         match self {
             Self::SemanticCategories => {
-                "Изображения · Документы · Видео · Аудио · Архивы · Программы · Прочее. Категории создаются в исходных папках."
+                "Плоские папки прямо в выбранной папке: Изображения · Документы · Видео · Аудио · Архивы · Программы · Прочее."
             }
             Self::Extensions => {
                 "PDF · JPG · MP4 … (заглавными). Проекты, игры и установленные программы автоматически защищены."
@@ -58,12 +59,13 @@ impl SmartMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanDepth {
-    /// Только файлы непосредственно в исходной папке (по умолчанию).
-    #[default]
+    /// Точка: только файлы непосредственно в исходной папке.
     TopLevel,
     /// Рекурсивно, но категории создаются внутри каждой подпапки.
     LocalRecursive,
-    /// «Пылесос»: сбор всех файлов из подпапок в категории корня.
+    /// Основной режим: рекурсивный сбор файлов из всех вложенных подпапок
+    /// в категории корня выбранной папки с удалением опустевших подпапок.
+    #[default]
     Vacuum,
 }
 
@@ -72,20 +74,22 @@ impl ScanDepth {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::TopLevel => "ТОЛЬКО ВЕРХНИЙ УРОВЕНЬ",
+            Self::TopLevel => "ТОЧЕЧНАЯ СОРТИРОВКА (ТОЛЬКО ВЕРХНИЙ УРОВЕНЬ)",
             Self::LocalRecursive => "ЛОКАЛЬНАЯ РЕКУРСИВНАЯ СОРТИРОВКА",
-            Self::Vacuum => "РЕЖИМ «ПЫЛЕСОС» (СБОР В КОРЕНЬ)",
+            Self::Vacuum => "СОБРАТЬ ИЗ ПОДПАПОК И РАССОРТИРОВАТЬ",
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::TopLevel => "Вложенные папки не затрагиваются.",
+            Self::TopLevel => {
+                "Точечный режим: вложенные папки не затрагиваются. Подходит для очень больших папок с файлами на верхнем уровне."
+            }
             Self::LocalRecursive => {
-                "Файлы раскладываются по категориям внутри каждой подпапки. Папки проектов и программ пропускаются."
+                "В смысловом режиме файлы собираются в плоские категории выбранной папки; в режиме расширений категории создаются внутри каждой подпапки. Папки проектов и программ пропускаются."
             }
             Self::Vacuum => {
-                "Все файлы из подпапок собираются в категории корневой папки, опустевшие подпапки удаляются."
+                "Все файлы из вложенных подпапок собираются в категории в корне выбранной папки, опустевшие подпапки удаляются (с записью в Undo). Папки ПО, игр и проектов защищены."
             }
         }
     }
@@ -123,12 +127,14 @@ pub struct SmartOrganizerConfig {
 impl Default for SmartOrganizerConfig {
     fn default() -> Self {
         Self {
-            sources: crate::config::default_folders(),
+            // Корни дисков никогда не выбираются автоматически: пользователь
+            // сам указывает конкретную папку в браузере папок.
+            sources: Vec::new(),
             include_video: true,
             include_photo: true,
             include_music: true,
             mode: SmartMode::SemanticCategories,
-            depth: ScanDepth::TopLevel,
+            depth: ScanDepth::Vacuum,
             min_files_threshold: 3,
             cooldown_minutes: 20,
             auto_sort_enabled: false,
@@ -177,14 +183,74 @@ pub fn files_identical(left: &Path, right: &Path) -> io::Result<bool> {
     Ok(blake3_file(left)? == blake3_file(right)?)
 }
 
+/// Потоковое сравнение BLAKE3 с проверкой отмены между блоками чтения:
+/// остановка срабатывает даже на очень больших файлах. `None` — отменено.
+fn files_identical_cancellable(
+    left: &Path,
+    right: &Path,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<Option<bool>> {
+    let left_meta = fs::metadata(left)?;
+    let right_meta = fs::metadata(right)?;
+    if !left_meta.is_file() || !right_meta.is_file() || left_meta.len() != right_meta.len() {
+        return Ok(Some(false));
+    }
+    let hash = |path: &Path| -> io::Result<Option<blake3::Hash>> {
+        let mut file = File::open(path)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            if scan_cancelled(cancel) {
+                return Ok(None);
+            }
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(Some(hasher.finalize()))
+    };
+    let Some(left_hash) = hash(left)? else {
+        return Ok(None);
+    };
+    let Some(right_hash) = hash(right)? else {
+        return Ok(None);
+    };
+    Ok(Some(left_hash == right_hash))
+}
+
 fn is_cross_device(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::CrossesDevices || error.raw_os_error() == Some(17)
+}
+
+/// Снимает с файла/каталога атрибут «только для чтения» перед переносом или
+/// удалением. Остальные атрибуты Windows (скрытый, системный и т. п.)
+/// сохраняются; на других платформах делать нечего.
+#[cfg(windows)]
+fn clear_readonly_for_removal(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn clear_readonly_for_removal(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Перенос без перезаписи. На Windows `fs::rename` не перезаписывает
 /// существующий файл; при переносе между томами выполняется копирование
 /// в новый файл (`create_new`) с последующим удалением исходника.
 fn move_file_no_overwrite(source: &Path, destination: &Path) -> io::Result<()> {
+    // Windows может отклонить перенос/удаление read-only файла (особенно
+    // межтомовый copy+delete) — заранее снимаем атрибут «только для чтения».
+    clear_readonly_for_removal(source)?;
     match fs::rename(source, destination) {
         Ok(()) => Ok(()),
         Err(error) if is_cross_device(&error) => {
@@ -321,12 +387,15 @@ pub const SEMANTIC_CATEGORIES: [&str; 7] = [
 pub const OTHER_CATEGORY: &str = "Прочее";
 
 /// Маркеры разработки: подпапки с ними никогда не разбираются.
-pub const DEV_MARKERS: [&str; 8] = [
+pub const DEV_MARKERS: [&str; 11] = [
     ".git",
+    ".svn",
     "node_modules",
     ".venv",
     "__pycache__",
     "target",
+    ".toolchain",
+    "vendor",
     ".gradle",
     ".idea",
     ".vscode",
@@ -355,8 +424,8 @@ const PROGRAM_EXTENSIONS: [&str; 15] = [
     "wsf", "lnk",
 ];
 
-/// Системные каталоги, внутри которых «Пылесос» запрещён.
-const SYSTEM_VACUUM_NAMES: [&str; 7] = [
+/// Системные каталоги, внутри которых сортировка запрещена.
+const SYSTEM_VACUUM_NAMES: [&str; 11] = [
     "windows",
     "program files",
     "program files (x86)",
@@ -364,6 +433,32 @@ const SYSTEM_VACUUM_NAMES: [&str; 7] = [
     "appdata",
     "system32",
     "syswow64",
+    "$recycle.bin",
+    "system volume information",
+    "recovery",
+    "boot",
+];
+
+/// Имена каталогов игровых лаунчеров и установленных игр: такие папки
+/// пропускаются целиком, даже если внутри нет характерных расширений.
+const GAME_APP_MARKERS: [&str; 6] = [
+    "steamlibrary",
+    "steamapps",
+    "epic games",
+    "gog games",
+    "ubisoft",
+    "riot games",
+];
+
+/// Системные и служебные каталоги, которые обход пропускает сразу, не
+/// заходя внутрь. Это дешёвая проверка по имени до любых обращений к диску.
+const SYSTEM_SKIP_DIRS: [&str; 6] = [
+    "$recycle.bin",
+    "system volume information",
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
 ];
 
 /// Расширение файла в нижнем регистре (без точки); пустая строка, если его нет.
@@ -421,6 +516,15 @@ fn is_dev_marker_directory(path: &Path) -> bool {
     DEV_MARKERS.contains(&name.as_str())
 }
 
+/// Каталог игрового лаунчера/библиотеки игр (SteamLibrary, steamapps,
+/// Epic Games, GOG Games, Ubisoft, Riot Games и их варианты с суффиксами).
+fn is_game_or_launcher_directory(path: &Path) -> bool {
+    let name = name_lower(path);
+    GAME_APP_MARKERS
+        .iter()
+        .any(|marker| name == *marker || name.contains(marker))
+}
+
 /// Признаки установленной программы/игры: рядом лежат `.exe` и
 /// `.dll`/`.pak`/`.dat`, либо есть папки `bin`/`data`/`*_data`.
 fn looks_like_program_directory(path: &Path) -> bool {
@@ -443,7 +547,7 @@ fn looks_like_program_directory(path: &Path) -> bool {
         let extension = extension_lower(Path::new(&name));
         match extension.as_str() {
             "exe" => has_exe = true,
-            "dll" | "pak" | "dat" => has_data = true,
+            "dll" | "pak" | "vpk" | "bin" | "dat" | "unity3d" | "asi" => has_data = true,
             _ => {}
         }
     }
@@ -452,7 +556,9 @@ fn looks_like_program_directory(path: &Path) -> bool {
 
 /// Защищённая подпапка: маркер разработки или установленная программа/игра.
 pub fn is_protected_dir(path: &Path) -> bool {
-    is_dev_marker_directory(path) || looks_like_program_directory(path)
+    is_dev_marker_directory(path)
+        || is_game_or_launcher_directory(path)
+        || looks_like_program_directory(path)
 }
 
 /// Папка-спутник HTML-сохранения `<имя>_files` с соседним `<имя>.html`.
@@ -491,12 +597,22 @@ fn is_category_dir_name(name: &str, mode: SmartMode) -> bool {
     }
 }
 
-/// Жёсткий предохранитель «Пылесоса»: корни дисков, системные каталоги и
-/// профиль пользователя целиком. Возвращает причину запрета.
+/// Жёсткий предохранитель выбранной папки: корни дисков, системные
+/// каталоги, корень `C:\Users` и домашний каталог пользователя
+/// (подпапки вроде Desktop/Downloads разрешены), а также сами папки
+/// ПО/игр/проектов. Возвращает причину запрета.
 pub fn vacuum_guard(root: &Path) -> Result<(), String> {
     if crate::config::is_drive_root(root) || root.parent().is_none() {
         return Err(
-            "«Пылесос» запрещён на корне диска (C:\\, D:\\ и т. д.) — выберите конкретную папку."
+            "Сортировка запрещена на корне диска (C:\\, D:\\ и т. д.) — выберите конкретную папку."
+                .to_string(),
+        );
+    }
+    // C:\Users и C:\Users\<username> — целиком запрещены; вложенные
+    // пользовательские папки (Desktop, Downloads, Documents) разрешены.
+    if is_users_root_or_profile(root) {
+        return Err(
+            "Сортировка запрещена в корне C:\\Users или в домашнем каталоге пользователя — выберите конкретную папку вроде Desktop или Downloads."
                 .to_string(),
         );
     }
@@ -507,7 +623,7 @@ pub fn vacuum_guard(root: &Path) -> Result<(), String> {
         let name = part.to_string_lossy().to_ascii_lowercase();
         if SYSTEM_VACUUM_NAMES.contains(&name.as_str()) {
             return Err(format!(
-                "«Пылесос» запрещён в системной директории «{name}». Выберите пользовательскую папку."
+                "Сортировка запрещена в системной директории «{name}». Выберите пользовательскую папку."
             ));
         }
     }
@@ -515,12 +631,62 @@ pub fn vacuum_guard(root: &Path) -> Result<(), String> {
         let profile = PathBuf::from(profile);
         if same_directory(&profile, root) {
             return Err(
-                "«Пылесос» запрещён в корне профиля пользователя — выберите конкретную папку."
+                "Сортировка запрещена в корне профиля пользователя — выберите конкретную папку."
                     .to_string(),
             );
         }
     }
+    // Сама выбранная папка не должна быть установленной программой/игрой,
+    // игровой библиотекой или каталогом проекта.
+    if is_protected_dir(root) {
+        return Err(
+            "Папка похожа на установленную программу, игру или проект — сортировка запрещена, выберите папку с файлами для разбора."
+                .to_string(),
+        );
+    }
     Ok(())
+}
+
+/// `true` для `C:\Users` (одноимённый корень) и `C:\Users\<username>`
+/// (домашний каталог), но не для вложенных папок пользователя.
+fn is_users_root_or_profile(root: &Path) -> bool {
+    let mut parts: Vec<String> = Vec::new();
+    for component in root.components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {}
+            std::path::Component::Normal(part) => {
+                parts.push(part.to_string_lossy().to_ascii_lowercase());
+            }
+            _ => return false,
+        }
+    }
+    parts.first().is_some_and(|first| first == "users") && parts.len() <= 2
+}
+
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+
+/// Атрибуты файла/каталога Windows; вне Windows — 0.
+fn file_attributes(path: &Path) -> u32 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            return metadata.file_attributes();
+        }
+    }
+    let _ = path;
+    0
+}
+
+/// Скрытый или «только для чтения» элемент, который можно добрать повтором.
+fn is_hidden_or_readonly(path: &Path) -> bool {
+    file_attributes(path) & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY) != 0
+}
+
+fn has_system_attribute(path: &Path) -> bool {
+    file_attributes(path) & FILE_ATTRIBUTE_SYSTEM != 0
 }
 
 fn is_hidden_or_system(path: &Path) -> bool {
@@ -528,17 +694,71 @@ fn is_hidden_or_system(path: &Path) -> bool {
     if JUNK_FILES.contains(&name.as_str()) {
         return true;
     }
+    file_attributes(path) & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+}
+
+/// Точка повторной обработки (симлинк, junction, mount point). Обход не
+/// должен заходить в такие каталоги, иначе возможны циклы и выход за пределы
+/// выбранной папки.
+fn is_reparse_point(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-        const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
-        if let Ok(metadata) = fs::metadata(path) {
-            let attributes = metadata.file_attributes();
-            return attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
         }
     }
+    let _ = path;
     false
+}
+
+/// Имя системного/служебного каталога, который нельзя обходить.
+fn is_system_skip_dir(path: &Path) -> bool {
+    let name = name_lower(path);
+    SYSTEM_SKIP_DIRS.contains(&name.as_str()) || name == "appdata"
+}
+
+/// Каталог, скрытый для браузера папок и обхода: системный, скрытый,
+/// служебный, junction или маркер разработки.
+pub fn is_browsing_hidden_dir(path: &Path) -> bool {
+    is_system_skip_dir(path)
+        || is_dev_marker_directory(path)
+        || is_reparse_point(path)
+        || is_hidden_or_system(path)
+}
+
+/// Локальные диски (фиксированные, съёмные, RAM-диск) для плиток выбора.
+#[cfg(windows)]
+pub fn available_drives() -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    // SAFETY: GetLogicalDrives не принимает аргументов и не владеет памятью.
+    let mask = unsafe { GetLogicalDrives() };
+    let mut drives = Vec::new();
+    for index in 0..26_u32 {
+        if mask & (1_u32 << index) == 0 {
+            continue;
+        }
+        let letter = (b'A' + index as u8) as char;
+        let root = format!("{letter}:\\");
+        let wide: Vec<u16> = std::ffi::OsStr::new(&root)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: указатель на NUL-терминированную UTF-16 строку валиден.
+        let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        // DRIVE_REMOVABLE = 2, DRIVE_FIXED = 3, DRIVE_RAMDISK = 6.
+        if matches!(drive_type, 2 | 3 | 6) {
+            drives.push(PathBuf::from(root));
+        }
+    }
+    drives
+}
+
+#[cfg(not(windows))]
+pub fn available_drives() -> Vec<PathBuf> {
+    vec![PathBuf::from("/")]
 }
 
 /// Проверка занятости файла другим процессом через WinAPI (открытие на запись
@@ -600,14 +820,19 @@ pub fn is_file_locked(path: &Path) -> bool {
     }
 }
 
-fn directory_size(path: &Path) -> u64 {
+fn directory_size(path: &Path, cancel: Option<&AtomicBool>) -> u64 {
     WalkDir::new(path)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|entry| !entry.file_type().is_symlink())
+        .filter_entry(|entry| {
+            !entry.file_type().is_symlink()
+                && !is_reparse_point(entry.path())
+                && !scan_cancelled(cancel)
+        })
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file())
         .filter_map(|entry| entry.metadata().ok())
+        .take_while(|_| !scan_cancelled(cancel))
         .map(|metadata| metadata.len())
         .sum()
 }
@@ -634,14 +859,18 @@ pub struct SmartOptions {
     pub depth: ScanDepth,
     pub min_files_threshold: usize,
     pub cooldown_minutes: u64,
+    /// Обход скрытых и «только для чтения» пользовательских файлов/папок.
+    /// Включён по умолчанию; системные каталоги исключаются всегда.
+    pub include_hidden_and_readonly: bool,
 }
 
 impl Default for SmartOptions {
     fn default() -> Self {
         Self {
-            depth: ScanDepth::TopLevel,
+            depth: ScanDepth::Vacuum,
             min_files_threshold: 3,
             cooldown_minutes: 20,
+            include_hidden_and_readonly: true,
         }
     }
 }
@@ -678,6 +907,10 @@ pub struct SmartPlan {
     /// Сколько подпапок пропущено как проекты/программы.
     pub skipped_protected: u64,
     pub skipped_junk: u64,
+    /// Сколько файлов/папок пропущено из-за атрибутов HIDDEN/READONLY,
+    /// пока обход идёт без `include_hidden_and_readonly`.
+    #[serde(default)]
+    pub skipped_hidden_readonly: usize,
     pub skipped_locked: u64,
     pub skipped_cooldown: u64,
     pub skipped_duplicates: u64,
@@ -850,6 +1083,19 @@ fn scan_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
+/// Публикует текущий каталог обхода без блокировки фонового потока.
+fn publish_current_dir(current_dir: Option<&Mutex<String>>, path: &Path) {
+    let Some(slot) = current_dir else {
+        return;
+    };
+    if let Ok(mut guard) = slot.try_lock() {
+        let next = path.display().to_string();
+        if *guard != next {
+            *guard = next;
+        }
+    }
+}
+
 /// То же, что [`smart_sort_plan`], но дополнительно сообщает в `progress`
 /// количество уже просмотренных файлов. UI читает счётчик в каждом кадре,
 /// пока идёт построение Dry-Run плана.
@@ -859,6 +1105,20 @@ pub fn smart_sort_plan_with_progress(
     options: SmartOptions,
     cancel: Option<&AtomicBool>,
     progress: Option<&AtomicU64>,
+) -> SmartPlan {
+    smart_sort_plan_with_progress_and_dir(sources, layout, options, cancel, progress, None)
+}
+
+/// Полная версия планировщика: дополнительно сообщает текущий каталог обхода
+/// через разделяемую строку. Мьютекс обновляется только при смене каталога,
+/// а UI читает его через `try_lock`, поэтому конкуренции за блокировку нет.
+pub fn smart_sort_plan_with_progress_and_dir(
+    sources: &[PathBuf],
+    layout: SmartLayout,
+    options: SmartOptions,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&AtomicU64>,
+    current_dir: Option<&Mutex<String>>,
 ) -> SmartPlan {
     let mut plan = SmartPlan {
         depth: options.depth,
@@ -883,6 +1143,7 @@ pub fn smart_sort_plan_with_progress(
             &mut next_bundle,
             cancel,
             progress,
+            current_dir,
         );
     }
     plan.items.sort_by(|left, right| {
@@ -904,17 +1165,26 @@ fn plan_root(
     next_bundle: &mut u32,
     cancel: Option<&AtomicBool>,
     progress: Option<&AtomicU64>,
+    current_dir: Option<&Mutex<String>>,
 ) {
     if !source.is_dir() {
         plan.errors
             .push(format!("источник не найден: {}", source.display()));
         return;
     }
-    if options.depth == ScanDepth::Vacuum {
-        if let Err(reason) = vacuum_guard(source) {
-            plan.errors.push(reason);
-            return;
-        }
+    if crate::config::is_drive_root(source) || source.parent().is_none() {
+        plan.errors.push(
+            "Сортировка корня диска целиком запрещена — откройте диск в браузере папок и выберите конкретную папку."
+                .to_string(),
+        );
+        return;
+    }
+    // Жёсткий предохранитель действует для любого режима: и «Пылесос»,
+    // и точечная сортировка, и локальная рекурсия не должны запускаться на
+    // корнях дисков, системных/пользовательских корнях и папках ПО/игр.
+    if let Err(reason) = vacuum_guard(source) {
+        plan.errors.push(reason);
+        return;
     }
     let mut raw: Vec<RawItem> = Vec::new();
     let root = source.to_path_buf();
@@ -925,18 +1195,23 @@ fn plan_root(
     let mut filter_errors = 0_u64;
     let protected_counter = std::cell::Cell::new(0_u64);
     let protected_list = std::cell::RefCell::new(Vec::<PathBuf>::new());
+    let hidden_readonly_counter = std::cell::Cell::new(0_usize);
     let walker = walker.filter_entry(|entry| {
         if entry.depth() == 0 {
             return true;
+        }
+        if scan_cancelled(cancel) {
+            return false;
         }
         let path = entry.path();
         if entry.file_type().is_symlink() {
             return false;
         }
         if entry.file_type().is_dir() {
-            // Скрытые/системные каталоги (включая служебные точки Windows)
-            // не обходим: это безопаснее и избавляет от ошибок доступа.
-            if is_hidden_or_system(path) {
+            // Системные/служебные каталоги и junction/reparse-point не
+            // обходим никогда: обход не должен выходить за пределы выбранной
+            // папки и зацикливаться, даже с включёнными скрытыми элементами.
+            if is_reparse_point(path) || is_system_skip_dir(path) {
                 return false;
             }
             if options.depth == ScanDepth::TopLevel {
@@ -946,9 +1221,19 @@ fn plan_root(
             if is_category_dir_name(&name, mode) || is_html_companion_dir(path) {
                 return false;
             }
-            if is_dev_marker_directory(path) || looks_like_program_directory(path) {
+            if is_protected_dir(path) {
                 protected_counter.set(protected_counter.get() + 1);
                 protected_list.borrow_mut().push(path.to_path_buf());
+                return false;
+            }
+            // Каталоги с системным атрибутом не обходим даже при повторе.
+            if has_system_attribute(path) {
+                return false;
+            }
+            // Скрытый/read-only каталог — именно та причина пропуска, которую
+            // устраняет повтор с include_hidden_and_readonly.
+            if !options.include_hidden_and_readonly && is_hidden_or_readonly(path) {
+                hidden_readonly_counter.set(hidden_readonly_counter.get() + 1);
                 return false;
             }
         }
@@ -962,6 +1247,7 @@ fn plan_root(
         match entry {
             Ok(entry) => {
                 if entry.file_type().is_dir() {
+                    publish_current_dir(current_dir, entry.path());
                     if entry.depth() == 0 || options.depth == ScanDepth::LocalRecursive {
                         scopes.push(entry.path().to_path_buf());
                     }
@@ -969,7 +1255,14 @@ fn plan_root(
                     if let Some(counter) = progress {
                         counter.fetch_add(1, Ordering::Relaxed);
                     }
-                    files.push(entry.path().to_path_buf());
+                    let path = entry.path();
+                    let Ok(metadata) = fs::metadata(path) else {
+                        continue;
+                    };
+                    let lower = name_lower(path);
+                    if passes_file_filters(plan, path, &metadata, options, now, &lower) {
+                        files.push(path.to_path_buf());
+                    }
                 }
             }
             Err(_) => filter_errors += 1,
@@ -979,6 +1272,7 @@ fn plan_root(
         return;
     }
     plan.skipped_protected += protected_counter.get();
+    plan.skipped_hidden_readonly += hidden_readonly_counter.get();
     plan.protected_paths.extend(protected_list.into_inner());
     plan.errors
         .push_matches_or_add(filter_errors, "ошибок обхода");
@@ -988,15 +1282,31 @@ fn plan_root(
     scopes.sort();
     scopes.dedup();
 
+    // Группируем файлы по родительским каталогам один раз: раньше каждая
+    // область заново фильтровала весь список, что на больших деревьях давало
+    // квадратичную сложность.
+    let files_by_parent: HashMap<PathBuf, Vec<&PathBuf>> = if options.depth == ScanDepth::Vacuum {
+        HashMap::new()
+    } else {
+        let mut map: HashMap<PathBuf, Vec<&PathBuf>> = HashMap::new();
+        for file in &files {
+            if let Some(parent) = file.parent() {
+                map.entry(parent.to_path_buf()).or_default().push(file);
+            }
+        }
+        map
+    };
+
     // Группируем файлы по областям и формируем неразлучные связки.
     for scope in &scopes {
         if scan_cancelled(cancel) {
             return;
         }
-        let scope_files: Vec<&PathBuf> = files
-            .iter()
-            .filter(|f| options.depth == ScanDepth::Vacuum || f.parent() == Some(scope.as_path()))
-            .collect();
+        let scope_files: Vec<&PathBuf> = if options.depth == ScanDepth::Vacuum {
+            files.iter().collect()
+        } else {
+            files_by_parent.get(scope).cloned().unwrap_or_default()
+        };
         if scope_files.is_empty() {
             continue;
         }
@@ -1039,9 +1349,6 @@ fn plan_root(
                 continue;
             };
             let ext = extension_lower(file);
-            if !passes_file_filters(plan, file, &metadata, options, now, &lower) {
-                continue;
-            }
             consumed.insert(actual_file);
             consumed.insert(actual_dir.clone());
             let bundle = *next_bundle;
@@ -1064,7 +1371,7 @@ fn plan_root(
                 source: directory.clone(),
                 scope: scope.clone(),
                 category,
-                size: directory_size(&directory),
+                size: directory_size(&directory, cancel),
                 is_dir: true,
                 stem: base,
                 extension: String::new(),
@@ -1116,10 +1423,6 @@ fn plan_root(
             let Ok(video_meta) = fs::metadata(file) else {
                 continue;
             };
-            // Если видео отфильтровано — субтитры останутся самостоятельными файлами.
-            if !passes_file_filters(plan, file, &video_meta, options, now, &lower) {
-                continue;
-            }
             let bundle_id = if subtitles.is_empty() {
                 None
             } else {
@@ -1152,16 +1455,6 @@ fn plan_root(
                 let Ok(meta) = fs::metadata(&subtitle) else {
                     continue;
                 };
-                if !passes_file_filters(
-                    plan,
-                    &subtitle,
-                    &meta,
-                    options,
-                    now,
-                    &lower_name(&subtitle),
-                ) {
-                    continue;
-                }
                 consumed.insert(lower_name(&subtitle));
                 plan.scanned += 1;
                 raw.push(RawItem {
@@ -1190,9 +1483,6 @@ fn plan_root(
             let Ok(meta) = fs::metadata(file) else {
                 continue;
             };
-            if !passes_file_filters(plan, file, &meta, options, now, &lower) {
-                continue;
-            }
             consumed.insert(lower);
             plan.scanned += 1;
             let ext = extension_lower(file);
@@ -1220,18 +1510,21 @@ fn plan_root(
         let mut counts: HashMap<(PathBuf, String), usize> = HashMap::new();
         for item in &raw {
             if !item.is_dir {
-                *counts
-                    .entry((item.scope.clone(), item.category.clone()))
-                    .or_insert(0) += 1;
+                let key = if mode == SmartMode::SemanticCategories {
+                    (root.clone(), item.category.clone())
+                } else {
+                    (item.scope.clone(), item.category.clone())
+                };
+                *counts.entry(key).or_insert(0) += 1;
             }
         }
         for item in &mut raw {
-            if item.category != OTHER_CATEGORY
-                && counts
-                    .get(&(item.scope.clone(), item.category.clone()))
-                    .copied()
-                    .unwrap_or(0)
-                    < threshold
+            let key = if mode == SmartMode::SemanticCategories {
+                (root.clone(), item.category.clone())
+            } else {
+                (item.scope.clone(), item.category.clone())
+            };
+            if item.category != OTHER_CATEGORY && counts.get(&key).copied().unwrap_or(0) < threshold
             {
                 item.category = OTHER_CATEGORY.to_string();
             }
@@ -1256,10 +1549,15 @@ fn plan_root(
             index + 1
         };
         let group = &raw[index..end];
-        let destination_dir = match options.depth {
-            ScanDepth::Vacuum => root.join(&raw[index].category),
-            ScanDepth::TopLevel => root.join(&raw[index].category),
-            ScanDepth::LocalRecursive => raw[index].scope.join(&raw[index].category),
+        // Смысловые категории всегда лежат плоско и непосредственно в выбранной
+        // папке: никаких вложенных категорий, дат, исполнителей или обёрток.
+        // Режим «Строго по расширениям» сохраняет прежнюю локальную раскладку.
+        let destination_dir = match (mode, options.depth) {
+            (SmartMode::SemanticCategories, _) => root.join(&raw[index].category),
+            (SmartMode::Extensions, ScanDepth::LocalRecursive) => {
+                raw[index].scope.join(&raw[index].category)
+            }
+            (SmartMode::Extensions, _) => root.join(&raw[index].category),
         };
         let base_stem = raw[index].stem.clone();
         let mut suffix = 0_u32;
@@ -1297,13 +1595,23 @@ fn plan_root(
                 break candidate_names;
             }
             // Одиночный файл: если совпадает размер и BLAKE3 — это дубль.
+            if scan_cancelled(cancel) {
+                return;
+            }
             if group.len() == 1 && !group[0].is_dir {
                 let destination = destination_dir.join(&candidate_names[0]);
-                if destination.exists()
-                    && files_identical(&group[0].source, &destination).unwrap_or(false)
-                {
-                    duplicate_of = Some(destination);
-                    break candidate_names;
+                if destination.exists() {
+                    match files_identical_cancellable(&group[0].source, &destination, cancel) {
+                        Ok(Some(true)) => {
+                            duplicate_of = Some(destination);
+                            break candidate_names;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                    if scan_cancelled(cancel) {
+                        return;
+                    }
                 }
             }
             suffix += 1;
@@ -1356,7 +1664,7 @@ fn passes_file_filters(
     now: SystemTime,
     lower_name: &str,
 ) -> bool {
-    if JUNK_FILES.contains(&lower_name) || is_hidden_or_system(path) {
+    if JUNK_FILES.contains(&lower_name) {
         plan.skipped_junk += 1;
         return false;
     }
@@ -1369,12 +1677,23 @@ fn passes_file_filters(
         plan.skipped_junk += 1;
         return false;
     }
+    if has_system_attribute(path) {
+        plan.skipped_junk += 1;
+        return false;
+    }
     if is_file_locked(path) {
         plan.skipped_locked += 1;
         return false;
     }
     if is_fresh_file(path, now, options.cooldown_minutes) {
         plan.skipped_cooldown += 1;
+        return false;
+    }
+    // Проверяем скрытость/read-only последней: если файл всё равно не прошёл
+    // бы по другой причине, повтор с включёнными скрытыми элементами его не
+    // доберёт, и баннер не должен его учитывать.
+    if !options.include_hidden_and_readonly && is_hidden_or_readonly(path) {
+        plan.skipped_hidden_readonly += 1;
         return false;
     }
     true
@@ -1414,9 +1733,7 @@ fn vacuum_remove_empty_dirs(root: &Path, keep: &HashSet<PathBuf>) -> Vec<PathBuf
         .filter_entry(|entry| {
             entry.depth() == 0
                 || (!entry.file_type().is_symlink()
-                    && !(entry.file_type().is_dir()
-                        && (is_dev_marker_directory(entry.path())
-                            || looks_like_program_directory(entry.path()))))
+                    && !(entry.file_type().is_dir() && is_protected_dir(entry.path())))
         })
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_dir())
@@ -1432,14 +1749,18 @@ fn vacuum_remove_empty_dirs(root: &Path, keep: &HashSet<PathBuf>) -> Vec<PathBuf
         {
             continue;
         }
-        if is_dev_marker_directory(&directory) || looks_like_program_directory(&directory) {
+        if is_protected_dir(&directory) {
             continue;
         }
         if child_directories(&directory).is_empty()
             && fs::read_dir(&directory).is_ok_and(|mut entries| entries.next().is_none())
-            && fs::remove_dir(&directory).is_ok()
         {
-            removed.push(directory);
+            // Каталог мог остаться с атрибутом «только для чтения» — снимаем
+            // его, иначе Windows может отклонить удаление пустой подпапки.
+            let _ = clear_readonly_for_removal(&directory);
+            if fs::remove_dir(&directory).is_ok() {
+                removed.push(directory);
+            }
         }
     }
     removed
@@ -1798,6 +2119,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         if shortcut.exists() {
             fs::remove_file(&shortcut)
                 .map_err(|error| format!("не удалось удалить ярлык автозапуска: {error}"))?;
+            refresh_shell_icons();
         }
         return Ok(());
     }
@@ -1847,7 +2169,19 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
             .Save(PCWSTR(shortcut_wide.as_ptr()), true)
             .map_err(|error| format!("не удалось сохранить ярлык автозапуска: {error}"))?;
     }
+    // Ярлык ссылается на значок из ресурсов exe; уведомляем оболочку, чтобы
+    // Проводник сразу перечитал его и не показывал закэшированный пустой значок.
+    refresh_shell_icons();
     Ok(())
+}
+
+/// Сбрасывает кэш значков Проводника после создания/удаления ярлыка.
+#[cfg(windows)]
+fn refresh_shell_icons() {
+    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
 }
 
 /// Заглушка для не-Windows сборок (проект — Windows-приложение).
@@ -1895,6 +2229,7 @@ pub fn run_auto_sort_from_config(
             depth: config.depth,
             min_files_threshold: config.min_files_threshold,
             cooldown_minutes: config.cooldown_minutes,
+            include_hidden_and_readonly: true,
         },
         None,
     );
@@ -2361,6 +2696,7 @@ mod tests {
             depth,
             min_files_threshold: 1,
             cooldown_minutes: 0,
+            include_hidden_and_readonly: false,
         }
     }
 
@@ -2369,6 +2705,150 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, bytes).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn set_windows_attributes(path: &Path, flags: &[&str]) {
+        let status = std::process::Command::new("attrib")
+            .args(flags)
+            .arg(path)
+            .status()
+            .expect("attrib должен запускаться");
+        assert!(status.success(), "attrib {flags:?} для {}", path.display());
+    }
+
+    #[cfg(windows)]
+    fn clear_windows_readonly(root: &Path) {
+        fn clear(path: &Path) {
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    let child = entry.path();
+                    if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                        clear(&child);
+                    }
+                    if let Ok(metadata) = fs::symlink_metadata(&child) {
+                        let mut permissions = metadata.permissions();
+                        if permissions.readonly() {
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            permissions.set_readonly(false);
+                            let _ = fs::set_permissions(&child, permissions);
+                        }
+                    }
+                }
+            }
+            if let Ok(metadata) = fs::symlink_metadata(path) {
+                let mut permissions = metadata.permissions();
+                if permissions.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    permissions.set_readonly(false);
+                    let _ = fs::set_permissions(path, permissions);
+                }
+            }
+        }
+        clear(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn smart_retry_includes_hidden_and_readonly_after_zero_plan() {
+        let root = smart_test_root("hidden_retry");
+        let source = root.join("in");
+        write_file(&source.join("secret.jpg"), b"hidden-jpeg");
+        write_file(&source.join("locked.jpg"), b"readonly-jpeg");
+        write_file(
+            &source.join("hidden_dir").join("inside.jpg"),
+            b"hidden-dir-jpeg",
+        );
+        write_file(
+            &source.join("readonly_dir").join("inside.jpg"),
+            b"readonly-dir-jpeg",
+        );
+        // Защищённые каталоги должны остаться заблокированными и в повторе.
+        write_file(&source.join("Windows").join("system.jpg"), b"system-jpeg");
+        write_file(&source.join("Game").join("game.exe"), b"exe");
+        write_file(&source.join("Game").join("engine.dll"), b"dll");
+        write_file(&source.join("Game").join("texture.jpg"), b"game-jpeg");
+
+        set_windows_attributes(&source.join("secret.jpg"), &["+h"]);
+        set_windows_attributes(&source.join("locked.jpg"), &["+r"]);
+        set_windows_attributes(&source.join("hidden_dir"), &["+h"]);
+        set_windows_attributes(&source.join("readonly_dir"), &["+r"]);
+
+        let layout = smart_layout(SmartMode::SemanticCategories, ScanDepth::LocalRecursive);
+        let normal = smart_sort_plan(
+            std::slice::from_ref(&source),
+            layout,
+            smart_options(ScanDepth::LocalRecursive),
+            None,
+        );
+        assert!(normal.items.is_empty(), "{:?}", normal.items);
+        assert_eq!(normal.skipped_hidden_readonly, 4, "2 файла + 2 папки");
+        assert_eq!(normal.skipped_junk, 0);
+        assert_eq!(normal.scanned, 0);
+        assert!(
+            normal.skipped_protected >= 1,
+            "{}",
+            normal.skipped_protected
+        );
+
+        let mut options = smart_options(ScanDepth::LocalRecursive);
+        options.include_hidden_and_readonly = true;
+        let retry = smart_sort_plan(std::slice::from_ref(&source), layout, options, None);
+        assert!(retry.errors.is_empty(), "{:?}", retry.errors);
+        assert_eq!(retry.skipped_hidden_readonly, 0);
+        assert_eq!(retry.items.len(), 4, "{:?}", retry.items);
+        assert!(
+            retry
+                .items
+                .iter()
+                .all(|item| !item.source.to_string_lossy().contains("Windows")),
+            "системный каталог не должен попасть в план"
+        );
+        assert!(
+            retry
+                .items
+                .iter()
+                .all(|item| !item.source.to_string_lossy().contains("Game")),
+            "защищённая папка игры не должна попасть в план"
+        );
+        for expected in [
+            "secret.jpg",
+            "locked.jpg",
+            "hidden_dir\\inside.jpg",
+            "readonly_dir\\inside.jpg",
+        ] {
+            assert!(
+                retry
+                    .items
+                    .iter()
+                    .any(|item| item.source.ends_with(expected)),
+                "{expected} должен быть в плане повтора: {:?}",
+                retry.items
+            );
+        }
+
+        let outcome = execute_smart_plan(&retry);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(outcome.moved, 4);
+        assert!(source.join("Изображения").join("secret.jpg").is_file());
+        assert!(source.join("Изображения").join("locked.jpg").is_file());
+        assert!(
+            source.join("Изображения").join("inside.jpg").is_file(),
+            "файл из вложенной папки должен попасть в плоскую категорию выбранной папки"
+        );
+        assert!(
+            source.join("Изображения").join("inside (1).jpg").is_file(),
+            "одноимённый файл из второй подпапки получает суффикс в той же категории"
+        );
+        for nested in ["hidden_dir", "readonly_dir"] {
+            assert!(
+                !source.join(nested).join("Изображения").exists(),
+                "вложенные категории в смысловом режиме не создаются"
+            );
+        }
+
+        clear_windows_readonly(&root);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2476,6 +2956,7 @@ mod tests {
             depth: ScanDepth::TopLevel,
             min_files_threshold: 3,
             cooldown_minutes: 0,
+            include_hidden_and_readonly: false,
         };
         let plan = smart_sort_plan(
             std::slice::from_ref(&source),
@@ -2557,7 +3038,7 @@ mod tests {
         assert!(only.source.ends_with("photo.jpg"));
         assert_eq!(
             only.destination,
-            source.join("Normal").join("Изображения").join("photo.jpg")
+            source.join("Изображения").join("photo.jpg")
         );
         assert!(plan.skipped_protected >= 4, "{}", plan.skipped_protected);
         assert!(
@@ -2606,6 +3087,34 @@ mod tests {
             plan.scanned
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn smart_plan_refuses_drive_roots_at_any_depth_and_default_is_empty() {
+        assert!(
+            SmartOrganizerConfig::default().sources.is_empty(),
+            "корни дисков не должны выбираться автоматически"
+        );
+        for depth in [
+            ScanDepth::TopLevel,
+            ScanDepth::LocalRecursive,
+            ScanDepth::Vacuum,
+        ] {
+            let plan = smart_sort_plan(
+                &[PathBuf::from(r"C:\")],
+                smart_layout(SmartMode::SemanticCategories, depth),
+                smart_options(depth),
+                None,
+            );
+            assert!(plan.items.is_empty(), "{depth:?}");
+            assert!(
+                plan.errors
+                    .iter()
+                    .any(|error| error.contains("корня диска")),
+                "{depth:?}: {:?}",
+                plan.errors
+            );
+        }
     }
 
     #[test]
@@ -2841,6 +3350,63 @@ mod tests {
             );
             // Сначала снимаем junction, чтобы remove_dir_all не трогал цель.
             let _ = fs::remove_dir(&loop_dir);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn smart_semantic_categories_are_flat_in_selected_folder() {
+        let root = smart_test_root("flat_semantic");
+        let source = root.join("chosen");
+        write_file(&source.join("111.mp3"), b"audio");
+        write_file(&source.join("sub").join("clip.mp4"), b"video");
+        write_file(&source.join("doc.pdf"), b"pdf");
+        write_file(&source.join("pic.jpg"), b"jpeg");
+        write_file(&source.join("app.msi"), b"msi");
+        write_file(&source.join("arch.zip"), b"zip");
+        write_file(&source.join("blob.xyz"), b"other");
+        for depth in [ScanDepth::Vacuum, ScanDepth::LocalRecursive] {
+            let plan = smart_sort_plan(
+                std::slice::from_ref(&source),
+                smart_layout(SmartMode::SemanticCategories, depth),
+                SmartOptions {
+                    depth,
+                    min_files_threshold: 1,
+                    cooldown_minutes: 0,
+                    include_hidden_and_readonly: false,
+                },
+                None,
+            );
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            for (name, category) in [
+                ("111.mp3", "Аудио"),
+                ("clip.mp4", "Видео"),
+                ("doc.pdf", "Документы"),
+                ("pic.jpg", "Изображения"),
+                ("app.msi", "Программы"),
+                ("arch.zip", "Архивы"),
+                ("blob.xyz", OTHER_CATEGORY),
+            ] {
+                let item = plan
+                    .items
+                    .iter()
+                    .find(|item| item.source.file_name().is_some_and(|n| n == name))
+                    .unwrap_or_else(|| panic!("{depth:?}: нет {name}"));
+                assert_eq!(
+                    item.destination,
+                    source.join(category).join(name),
+                    "{depth:?}: только плоская категория в выбранной папке"
+                );
+            }
+            assert!(
+                plan.items.iter().all(|item| {
+                    item.destination
+                        .parent()
+                        .and_then(Path::parent)
+                        .is_some_and(|parent| parent == source)
+                }),
+                "{depth:?}: никаких промежуточных обёрток и вложенных папок"
+            );
         }
         let _ = fs::remove_dir_all(&root);
     }

@@ -12,12 +12,13 @@ pub(super) struct CompareView {
 impl VideoDupesApp {
     pub(super) fn show_inspector(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("vd_inspector")
-            .exact_width(if self.compare_mode { 520.0 } else { 368.0 })
+            // Как в tools_gui.rs: единая компактная ширина без растяжения.
+            .exact_width(super::RIGHT_INSPECTOR_WIDTH)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(BG)
-                    .inner_margin(Margin::symmetric(16, 14)),
+                    .inner_margin(Margin::symmetric(14, 12)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()

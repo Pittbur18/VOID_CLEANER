@@ -937,6 +937,22 @@ pub fn scan_candidates_with_cancel(
 ///   удалось вычислить безопасное назначение внутри целевой папки. Для каждого
 ///   такого файла `matched_targets` содержит все цели (пользователь выбирает
 ///   одну при конфликте), а `scan.layouts` — относительное назначение.
+fn is_protected_system_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "windows"
+                | "program files"
+                | "program files (x86)"
+                | "programdata"
+                | "$recycle.bin"
+                | "system volume information"
+                | "desktop.ini"
+                | "thumbs.db"
+        )
+    })
+}
+
 pub fn scan_candidates_with_layout(
     sources: &[PathBuf],
     targets: &[OrganizerTarget],
@@ -993,6 +1009,9 @@ pub fn scan_candidates_with_layout(
                 }
                 let path = entry.path();
                 if entry.file_type().is_symlink() {
+                    return false;
+                }
+                if is_protected_system_name(entry.file_name()) {
                     return false;
                 }
                 !targets
@@ -1179,6 +1198,7 @@ fn is_cross_device(error: &io::Error) -> bool {
 /// существующий файл; при переносе между томами выполняется копирование
 /// в новый файл (`create_new`) с последующим удалением исходника.
 fn move_file_no_overwrite(source: &Path, destination: &Path) -> io::Result<()> {
+    crate::removal::clear_readonly_for_removal(source)?;
     match fs::rename(source, destination) {
         Ok(()) => Ok(()),
         Err(error) if is_cross_device(&error) => {

@@ -75,7 +75,7 @@ pub struct TabConfig {
     /// Допуск разницы длительности для музыки, секунд.
     pub duration_tolerance_sec: f64,
     /// Искать скрытые файлы и папки (кроме корзины и системных каталогов).
-    #[serde(default)]
+    #[serde(default = "default_include_hidden")]
     pub include_hidden: bool,
 }
 
@@ -89,7 +89,7 @@ impl TabConfig {
             mode: SearchMode::Exact,
             similarity_threshold: 8,
             duration_tolerance_sec: 2.0,
-            include_hidden: false,
+            include_hidden: true,
         }
     }
 
@@ -139,6 +139,11 @@ fn default_sound_volume() -> f32 {
     crate::sound::DEFAULT_SOUND_VOLUME
 }
 
+/// Скрытые и read-only пользовательские файлы включаются по умолчанию.
+fn default_include_hidden() -> bool {
+    true
+}
+
 /// Настройки системных инструментов «Анализ места» и «Уборка хвостов».
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -149,6 +154,18 @@ pub struct ToolsConfig {
     pub tails_root: Option<PathBuf>,
     /// Чекбоксы категорий: пустые папки, 0 байт, временные хвосты, битые ярлыки.
     pub tails_enabled: [bool; 4],
+}
+
+/// Сохраняемые настройки вкладки «ОЧИСТКА МУСОРА»: фильтр возраста файлов
+/// и пользовательские исключения. Оба поля имеют `#[serde(default)]`, чтобы
+/// старые `config.json` читались без миграции.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SystemCleanupConfig {
+    /// Минимальный возраст файлов в днях: 0, 3, 7 или 30.
+    pub min_age_days: u8,
+    /// Файлы и каталоги, которые нельзя сканировать и удалять.
+    pub exclusions: Vec<PathBuf>,
 }
 
 impl Default for ToolsConfig {
@@ -189,7 +206,7 @@ pub struct AppConfig {
     #[serde(default = "default_sound_volume")]
     pub sound_volume: f32,
     /// Искать скрытые файлы и папки (кроме корзины и системных каталогов).
-    #[serde(default)]
+    #[serde(default = "default_include_hidden")]
     pub include_hidden: bool,
     /// Настройки вкладки «ФОТО» (отдельные цели, фильтры, режим и кэш в GUI).
     #[serde(default = "default_photo_config")]
@@ -212,6 +229,9 @@ pub struct AppConfig {
     pub smart_organizer: SmartOrganizerConfig,
     /// Настройки «Анализа места» и «Уборки хвостов».
     pub tools: ToolsConfig,
+    /// Настройки вкладки «ОЧИСТКА МУСОРА»: возраст и исключения.
+    #[serde(default)]
+    pub system_cleanup: SystemCleanupConfig,
 }
 
 impl Default for AppConfig {
@@ -228,7 +248,7 @@ impl Default for AppConfig {
             sound_enabled: false,
             sound_tab_slash: false,
             sound_volume: crate::sound::DEFAULT_SOUND_VOLUME,
-            include_hidden: false,
+            include_hidden: true,
             photo: TabConfig::photo_defaults(),
             music: TabConfig::music_defaults(),
             documents: TabConfig::documents_defaults(),
@@ -237,6 +257,7 @@ impl Default for AppConfig {
             organizer: OrganizerConfig::default(),
             smart_organizer: SmartOrganizerConfig::default(),
             tools: ToolsConfig::default(),
+            system_cleanup: SystemCleanupConfig::default(),
         }
     }
 }
@@ -1185,5 +1206,23 @@ mod tests {
             .expect("должен выбраться более свежий конфиг");
         assert_eq!(selected_path, fallback);
         assert_eq!(loaded.animations, AnimationMode::BackgroundOnly);
+    }
+
+    #[test]
+    fn system_cleanup_preferences_default_and_roundtrip() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.system_cleanup.min_age_days, 0);
+        assert!(legacy.system_cleanup.exclusions.is_empty());
+
+        let mut config = AppConfig::default();
+        config.system_cleanup.min_age_days = 30;
+        config.system_cleanup.exclusions = vec![PathBuf::from(r"C:\Games\keep")];
+        let stored = serde_json::to_string(&config).unwrap();
+        let restored: AppConfig = serde_json::from_str(&stored).unwrap();
+        assert_eq!(restored.system_cleanup.min_age_days, 30);
+        assert_eq!(
+            restored.system_cleanup.exclusions,
+            vec![PathBuf::from(r"C:\Games\keep")]
+        );
     }
 }

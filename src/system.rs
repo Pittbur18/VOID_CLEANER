@@ -20,8 +20,11 @@ use crate::scan::FileInfo;
 /// Файлы TEMP моложе 24 часов не трогаем: их могут держать активные
 /// процессы, браузеры, установщики и драйверы.
 pub const TEMP_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Кэш иконок и Prefetch моложе 30 дней не трогаем: файлы могут быть
+/// активны, а свежий Prefetch нужен Windows для ускорения запуска.
+pub const ICON_PREFETCH_MIN_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Сколько самых крупных файлов категории показывать в раскрытом списке.
-pub const TOP_FILES_LIMIT: usize = 12;
+pub const TOP_FILES_LIMIT: usize = 15;
 /// Порог «крупной» папки для предпросмотра осиротевших данных (1 ГиБ).
 pub const ORPHAN_MIN_BYTES: u64 = 1024 * 1024 * 1024;
 /// Папка считается неактивной, если внутри нет файлов моложе 180 дней.
@@ -42,10 +45,30 @@ pub enum SystemCategory {
     /// выключена по умолчанию; каталоги сборки дополнительно требуют
     /// явной отметки каждого кандидата.
     DevCaches,
+    /// Архивы и очереди отчётов об ошибках Windows (WER).
+    WerReports,
+    /// Кэш службы оптимизации доставки Windows.
+    DeliveryOptimization,
+    /// Архивные логи и CAB-файлы установки Windows.
+    OldWindowsLogs,
+    /// Временные кэши установщиков и обновляторов программ.
+    InstallerCaches,
+    /// Распакованные установщики драйверов NVIDIA и AMD.
+    GpuInstallers,
+    /// Только веб- и загрузочные кэши игровых лаунчеров Steam и Epic Games.
+    LauncherCache,
+    /// Только медиа- и GPU-кэши Telegram Desktop и Discord.
+    MessengerCache,
+    /// Устаревший кэш иконок Проводника и старый Prefetch Windows.
+    IconPrefetch,
 }
 
 impl SystemCategory {
-    pub const ALL: [Self; 7] = [
+    /// Количество категорий. Массивы состояния GUI и отчётов имеют этот
+    /// размер; индексы прежних категорий не меняются.
+    pub const COUNT: usize = 15;
+
+    pub const ALL: [Self; Self::COUNT] = [
         Self::Temp,
         Self::GpuCache,
         Self::Thumbnails,
@@ -53,6 +76,14 @@ impl SystemCategory {
         Self::WindowsUpdate,
         Self::RecycleBin,
         Self::DevCaches,
+        Self::WerReports,
+        Self::DeliveryOptimization,
+        Self::OldWindowsLogs,
+        Self::InstallerCaches,
+        Self::GpuInstallers,
+        Self::LauncherCache,
+        Self::MessengerCache,
+        Self::IconPrefetch,
     ];
 
     pub fn index(self) -> usize {
@@ -64,6 +95,14 @@ impl SystemCategory {
             Self::WindowsUpdate => 4,
             Self::RecycleBin => 5,
             Self::DevCaches => 6,
+            Self::WerReports => 7,
+            Self::DeliveryOptimization => 8,
+            Self::OldWindowsLogs => 9,
+            Self::InstallerCaches => 10,
+            Self::GpuInstallers => 11,
+            Self::LauncherCache => 12,
+            Self::MessengerCache => 13,
+            Self::IconPrefetch => 14,
         }
     }
 
@@ -76,6 +115,14 @@ impl SystemCategory {
             Self::WindowsUpdate => "КЭШ ЗАГРУЗОК ЦЕНТРА ОБНОВЛЕНИЙ WINDOWS",
             Self::RecycleBin => "СИСТЕМНАЯ КОРЗИНА ($Recycle.Bin)",
             Self::DevCaches => "ТЯЖЁЛЫЕ КЭШИ РАЗРАБОТКИ, ШЕЙДЕРОВ И ЛАУНЧЕРОВ",
+            Self::WerReports => "ОТЧЁТЫ ОБ ОШИБКАХ (WER)",
+            Self::DeliveryOptimization => "КЭШ ОПТИМИЗАЦИИ ДОСТАВКИ",
+            Self::OldWindowsLogs => "СТАРЫЕ ЛОГИ WINDOWS",
+            Self::InstallerCaches => "КЭШ УСТАНОВЩИКОВ ПРОГРАММ",
+            Self::GpuInstallers => "УСТАНОВЩИКИ ДРАЙВЕРОВ GPU",
+            Self::LauncherCache => "КЭШ ИГРОВЫХ ЛАУНЧЕРОВ",
+            Self::MessengerCache => "КЭШ МЕССЕНДЖЕРОВ",
+            Self::IconPrefetch => "КЭШ ИКОНОК И СТАРЫЙ PREFETCH",
         }
     }
 
@@ -89,6 +136,14 @@ impl SystemCategory {
             Self::WindowsUpdate => "Центр обновлений",
             Self::RecycleBin => "Корзина",
             Self::DevCaches => "Кэши разработки",
+            Self::WerReports => "Отчёты WER",
+            Self::DeliveryOptimization => "Кэш доставки",
+            Self::OldWindowsLogs => "Логи Windows",
+            Self::InstallerCaches => "Кэш установщиков",
+            Self::GpuInstallers => "Установщики драйверов GPU",
+            Self::LauncherCache => "Кэш игровых лаунчеров",
+            Self::MessengerCache => "Кэш мессенджеров",
+            Self::IconPrefetch => "Кэш иконок и старый Prefetch",
         }
     }
 
@@ -116,13 +171,94 @@ impl SystemCategory {
             Self::DevCaches => {
                 "Осторожно: очищаются только перечисленные кэши шейдеров и лаунчеров, плюс отдельно отмеченные каталоги сборки в выбранных вами папках. Всё перемещается в корзину Windows; заблокированные файлы пропускаются. Папки из списка «только предпросмотр» никогда не удаляются."
             }
+            Self::WerReports => {
+                "Безопасно: архивы и очередь уже отправленных отчётов об ошибках. Удаляются только файлы внутри ReportArchive и ReportQueue; активные и заблокированные пропускаются."
+            }
+            Self::DeliveryOptimization => {
+                "Безопасно: временный кэш оптимизации доставки. Служба заново загрузит нужные фрагменты; без прав администратора категория просто пропускается."
+            }
+            Self::OldWindowsLogs => {
+                "Безопасно: только архивные файлы .log и .cab в CBS и Panther. Активные журналы, занятые системой, не затрагиваются."
+            }
+            Self::InstallerCaches => {
+                "Безопасно: SquirrelTemp и только временные журналы/трассировки в Package Cache. Зарегистрированные MSI-пакеты, CAB-полезная нагрузка и установленные программы не удаляются."
+            }
+            Self::GpuInstallers => {
+                "Безопасно: только распакованные установочные наборы NVIDIA и AMD в C:\\NVIDIA и C:\\AMD. Установленные драйверы, системные папки и данные пользователя не затрагиваются."
+            }
+            Self::LauncherCache => {
+                "Безопасно: только веб- и загрузочные кэши Steam (appcache\\httpcache, depotcache) и Epic Games (Saved\\webcache*). Игры, steamapps, сохранения и настройки не затрагиваются."
+            }
+            Self::MessengerCache => {
+                "Осторожно: только медиа- и GPU-кэши Telegram Desktop и Discord. Ключи сессий, базы tdata и токены входа не затрагиваются."
+            }
+            Self::IconPrefetch => {
+                "Безопасно: только iconcache_*.db и старый Prefetch (*.pf) старше 30 дней. Проводник и Windows пересоздадут нужные файлы; свежие и занятые файлы пропускаются."
+            }
         }
     }
 
-    /// Галочка по умолчанию: кэш обновлений и новая категория выключены,
-    /// остальные категории включены (поведение прежних шести сохранено).
+    /// Галочка по умолчанию: кэш обновлений, тяжёлые кэши разработки и кэш
+    /// мессенджеров выключены, остальные категории включены.
     pub fn default_selected(self) -> bool {
-        !matches!(self, Self::WindowsUpdate | Self::DevCaches)
+        !matches!(
+            self,
+            Self::WindowsUpdate | Self::DevCaches | Self::MessengerCache
+        )
+    }
+
+    /// Применяется ли к категории пользовательский фильтр возраста.
+    /// Корзина очищается целиком оболочкой Windows, её возраст не известен.
+    pub fn supports_age_filter(self) -> bool {
+        self != Self::RecycleBin
+    }
+
+    /// Категория требует предупреждающего бейджа «ОСТОРОЖНО».
+    pub fn cautious(self) -> bool {
+        matches!(self, Self::DevCaches | Self::MessengerCache)
+    }
+}
+
+/// Пользовательский фильтр возраста файлов для волатильных кэшей и TEMP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AgeFilter {
+    /// Без дополнительного ограничения (базовые пороги категорий остаются).
+    #[default]
+    All,
+    Days3,
+    Days7,
+    Days30,
+}
+
+impl AgeFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Days3, Self::Days7, Self::Days30];
+
+    pub fn days(self) -> u64 {
+        match self {
+            Self::All => 0,
+            Self::Days3 => 3,
+            Self::Days7 => 7,
+            Self::Days30 => 30,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Все файлы",
+            Self::Days3 => "> 3 дней",
+            Self::Days7 => "> 7 дней",
+            Self::Days30 => "> 30 дней",
+        }
+    }
+
+    /// Восстанавливает фильтр из сохранённого числа дней.
+    pub fn from_days(days: u8) -> Self {
+        match days {
+            0 => Self::All,
+            1..=3 => Self::Days3,
+            4..=7 => Self::Days7,
+            _ => Self::Days30,
+        }
     }
 }
 
@@ -135,6 +271,14 @@ pub struct SystemLocations {
     pub thumbnail_dirs: Vec<PathBuf>,
     pub wer_dirs: Vec<PathBuf>,
     pub update_dirs: Vec<PathBuf>,
+    /// Архивы и очереди отчётов WER в профиле пользователя и ProgramData.
+    pub wer_report_dirs: Vec<PathBuf>,
+    /// Кэш службы оптимизации доставки Windows.
+    pub delivery_optimization_dirs: Vec<PathBuf>,
+    /// Каталоги архивных журналов установки Windows.
+    pub old_windows_log_dirs: Vec<PathBuf>,
+    /// Временные каталоги установщиков (SquirrelTemp, Package Cache).
+    pub installer_cache_dirs: Vec<PathBuf>,
     /// Корни `%LOCALAPPDATA%` / `%APPDATA%` для только предпросматриваемых
     /// «осиротевших» папок. Никогда не используются как цели удаления.
     pub local_app_data: PathBuf,
@@ -176,6 +320,7 @@ impl SystemLocations {
         let windows = drive.join("Windows");
         let nvidia = local.join("NVIDIA");
         let wer = program_data.join("Microsoft").join("Windows").join("WER");
+        let local_wer = local.join("Microsoft").join("Windows").join("WER");
         Self {
             temp_dirs: dedupe(vec![temp, windows.join("Temp")]),
             gpu_cache_dirs: dedupe(vec![
@@ -192,6 +337,28 @@ impl SystemLocations {
                 wer.join("ReportQueue"),
             ]),
             update_dirs: vec![windows.join("SoftwareDistribution").join("Download")],
+            wer_report_dirs: dedupe(vec![
+                local_wer.join("ReportArchive"),
+                local_wer.join("ReportQueue"),
+                wer.join("ReportArchive"),
+                wer.join("ReportQueue"),
+            ]),
+            delivery_optimization_dirs: vec![
+                windows
+                    .join("ServiceProfiles")
+                    .join("NetworkService")
+                    .join("AppData")
+                    .join("Local")
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("DeliveryOptimization")
+                    .join("Cache"),
+            ],
+            old_windows_log_dirs: vec![windows.join("Logs").join("CBS"), windows.join("Panther")],
+            installer_cache_dirs: dedupe(vec![
+                local.join("SquirrelTemp"),
+                local.join("Package Cache"),
+            ]),
             system_drive: drive,
             local_app_data: local,
             roaming_app_data: roaming,
@@ -212,7 +379,68 @@ impl SystemLocations {
                 vec![self.system_drive.join("$Recycle.Bin")]
             }
             SystemCategory::DevCaches => self.dev_cache_dirs(),
+            SystemCategory::WerReports => self.wer_report_dirs.clone(),
+            SystemCategory::DeliveryOptimization => self.delivery_optimization_dirs.clone(),
+            SystemCategory::OldWindowsLogs => self.old_windows_log_dirs.clone(),
+            SystemCategory::InstallerCaches => self.installer_cache_dirs.clone(),
+            SystemCategory::GpuInstallers => filter_existing(vec![
+                self.system_drive.join("NVIDIA"),
+                self.system_drive.join("AMD"),
+            ]),
+            SystemCategory::LauncherCache => self.launcher_cache_dirs(),
+            SystemCategory::MessengerCache => self.messenger_cache_dirs(),
+            SystemCategory::IconPrefetch => filter_existing(vec![
+                self.local_app_data
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Explorer"),
+                self.system_drive.join("Windows").join("Prefetch"),
+            ]),
         }
+    }
+
+    /// Только веб-/загрузочные кэши Steam и Epic Games. Игры и сохранения
+    /// находятся вне этих корней и никогда не обходятся.
+    pub fn launcher_cache_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if self.local_app_data.is_absolute() {
+            let local = &self.local_app_data;
+            dirs.push(local.join("Steam").join("appcache").join("httpcache"));
+            dirs.push(local.join("Steam").join("depotcache"));
+            let saved = local.join("EpicGamesLauncher").join("Saved");
+            dirs.push(saved.join("webcache"));
+            // Все версии CEF-кэша Epic: `webcache` и `webcache*` в `Saved`.
+            if let Ok(entries) = fs::read_dir(&saved) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("webcache") {
+                        dirs.push(entry.path());
+                    }
+                }
+            }
+        }
+        filter_existing(dedupe(dirs))
+    }
+
+    /// Только кэши Telegram Desktop и Discord. Корни `tdata` и профили
+    /// целиком сюда не входят: ключи сессий и токены недостижимы для очистки.
+    pub fn messenger_cache_dirs(&self) -> Vec<PathBuf> {
+        if !self.roaming_app_data.is_absolute() {
+            return Vec::new();
+        }
+        let roaming = &self.roaming_app_data;
+        let telegram = roaming
+            .join("Telegram Desktop")
+            .join("tdata")
+            .join("user_data");
+        let discord = roaming.join("discord");
+        filter_existing(dedupe(vec![
+            telegram.join("cache"),
+            telegram.join("media_cache"),
+            discord.join("Cache"),
+            discord.join("Code Cache"),
+            discord.join("GPUCache"),
+        ]))
     }
 
     /// Строгий белый список безопасных подкаталогов для кэшей шейдеров и
@@ -286,6 +514,15 @@ fn dedupe(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         }
     }
     result
+}
+
+/// Оставляет только реально существующие каталоги (без перехода по ссылкам
+/// и без создания путей). Нужен для необязательных корней новых категорий.
+fn filter_existing(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+        .collect()
 }
 
 /// Корень системного тома из значения `SystemDrive` (по умолчанию `C:\`).
@@ -387,9 +624,12 @@ pub struct OrphanVerdict {
 
 #[derive(Debug, Clone, Default)]
 pub struct SystemScan {
-    pub categories: [CategoryScan; 7],
+    pub categories: [CategoryScan; SystemCategory::COUNT],
     pub free_bytes: u64,
     pub total_bytes: u64,
+    /// Размер `C:\Windows.old`, если каталог присутствует. Только для
+    /// информационного баннера: приложение никогда не удаляет его само.
+    pub windows_old_bytes: u64,
     /// Каталоги сборки в выбранных пользователем корнях. Только для ручной
     /// поштучной отметки; в `CategoryScan` и `selected_bytes` не входят.
     pub dev_build_candidates: Vec<DevBuildCandidate>,
@@ -418,21 +658,48 @@ impl SystemScan {
             .fold(0_u64, u64::saturating_add)
     }
 
-    pub fn selected_bytes(&self, selected: &[bool; 7]) -> u64 {
+    pub fn selected_bytes(&self, selected: &[bool]) -> u64 {
         SystemCategory::ALL
             .iter()
-            .filter(|category| selected[category.index()])
+            .filter(|category| selected.get(category.index()).copied().unwrap_or(false))
             .map(|category| self.category(*category).bytes)
             .fold(0_u64, u64::saturating_add)
     }
 
-    pub fn selected_files(&self, selected: &[bool; 7]) -> u64 {
+    pub fn selected_files(&self, selected: &[bool]) -> u64 {
         SystemCategory::ALL
             .iter()
-            .filter(|category| selected[category.index()])
+            .filter(|category| selected.get(category.index()).copied().unwrap_or(false))
             .map(|category| self.category(*category).files)
             .fold(0_u64, u64::saturating_add)
     }
+}
+
+/// Настройки фонового анализа системы.
+#[derive(Debug, Clone, Default)]
+pub struct SystemScanOptions {
+    /// Пользовательский фильтр возраста для волатильных кэшей и TEMP.
+    pub age_filter: AgeFilter,
+    /// Пути, исключённые пользователем (файлы или каталоги).
+    pub exclusions: Vec<PathBuf>,
+    /// По явному запросу добавляет предпросмотр «осиротевших» папок.
+    pub include_orphan_preview: bool,
+    /// Дополнительно посчитать размер `C:\Windows.old` для баннера.
+    pub detect_windows_old: bool,
+}
+
+/// Настройки очистки: возраст, исключения и явно выбранные каталоги сборки.
+#[derive(Debug, Clone, Default)]
+pub struct CleanOptions {
+    pub age_filter: AgeFilter,
+    /// Постоянные пользовательские исключения.
+    pub exclusions: Vec<PathBuf>,
+    /// Временно снятые пользователем элементы (файлы/каталоги).
+    pub excluded_items: Vec<PathBuf>,
+    /// Явно отмеченные каталоги сборки для категории `DevCaches`.
+    pub build_dirs: Vec<PathBuf>,
+    /// Создать точку восстановления перед удалением (нужны права админа).
+    pub create_restore_point: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -454,7 +721,11 @@ pub struct CleanReport {
     /// Сколько байт новой категории перенесено в корзину (место освободится
     /// после её очистки). Входит и в `freed_bytes` как «убрано с исходного места».
     pub trashed_bytes: u64,
-    pub per_category: [CategoryClean; 7],
+    pub per_category: [CategoryClean; SystemCategory::COUNT],
+    /// Точка восстановления была запрошена и успешно создана.
+    pub restore_point_created: bool,
+    /// Точка восстановления была запрошена, но не создана; очистка отменена.
+    pub restore_point_failed: bool,
 }
 
 impl CleanReport {
@@ -508,6 +779,15 @@ pub fn is_within(root: &Path, candidate: &Path) -> bool {
     candidate_key.starts_with(&root_key)
         && (root_key.ends_with('\\')
             || candidate_key.as_bytes().get(root_key.len()) == Some(&b'\\'))
+}
+
+/// Пользовательское исключение: путь совпадает с исключённым файлом/папкой
+/// или находится внутри исключённой папки. Регистр и разделители не важны.
+pub fn is_excluded_path(exclusions: &[PathBuf], path: &Path) -> bool {
+    exclusions.iter().any(|excluded| {
+        excluded.is_absolute()
+            && (normalized_key(excluded) == normalized_key(path) || is_within(excluded, path))
+    })
 }
 
 /// Системный корень, который нельзя удалять или выбирать корнем очистки:
@@ -831,6 +1111,33 @@ pub fn temp_age_ok(modified: Option<SystemTime>, now: SystemTime) -> bool {
         .unwrap_or(false)
 }
 
+/// Минимальный возраст файлов категории с учётом пользовательского фильтра.
+/// Базовые пороги TEMP (24 ч) и иконок/Prefetch (30 дней) не уменьшаются.
+pub fn required_age(category: SystemCategory, filter: AgeFilter) -> Duration {
+    if !category.supports_age_filter() {
+        return Duration::ZERO;
+    }
+    let selected = Duration::from_secs(filter.days().saturating_mul(24 * 60 * 60));
+    match category {
+        SystemCategory::Temp => selected.max(TEMP_MIN_AGE),
+        SystemCategory::IconPrefetch => selected.max(ICON_PREFETCH_MIN_AGE),
+        _ => selected,
+    }
+}
+
+/// Проверка возраста с учётом порога категории. Для порога 0 ограничений
+/// нет; для ненулевого порога неизвестный mtime считается небезопасным.
+pub fn file_age_ok(modified: Option<SystemTime>, now: SystemTime, min_age: Duration) -> bool {
+    if min_age.is_zero() {
+        return true;
+    }
+    modified.is_some_and(|modified| {
+        now.duration_since(modified)
+            .map(|age| age >= min_age)
+            .unwrap_or(false)
+    })
+}
+
 /// Для кэша эскизов разрешены только `thumbcache_*.db` и `iconcache_*.db`.
 pub fn name_allowed(category: SystemCategory, file_name: &std::ffi::OsStr) -> bool {
     match category {
@@ -840,8 +1147,58 @@ pub fn name_allowed(category: SystemCategory, file_name: &std::ffi::OsStr) -> bo
                 && name.ends_with(".db")
         }
         SystemCategory::DevCaches => is_safe_dev_cache_name(file_name),
+        SystemCategory::OldWindowsLogs => Path::new(file_name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("log") || extension.eq_ignore_ascii_case("cab")
+            }),
+        SystemCategory::IconPrefetch => {
+            let name = file_name.to_string_lossy().to_ascii_lowercase();
+            (name.starts_with("iconcache_") && name.ends_with(".db"))
+                || (name.ends_with(".pf") && name.len() > 3)
+        }
         _ => true,
     }
+}
+
+/// В категории `IconPrefetch` Проводник даёт только `iconcache_*.db`, а
+/// `Prefetch` — только `*.pf`. Имя проверяется вместе с конкретным корнем.
+pub fn icon_prefetch_name_allowed(root: &Path, file_name: &std::ffi::OsStr) -> bool {
+    let Some(root_name) = root.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_string_lossy().to_ascii_lowercase();
+    if root_name.eq_ignore_ascii_case("Prefetch") {
+        lower.ends_with(".pf") && lower.len() > 3
+    } else if root_name.eq_ignore_ascii_case("Explorer") {
+        lower.starts_with("iconcache_") && lower.ends_with(".db")
+    } else {
+        false
+    }
+}
+
+/// В `Package Cache` удаляются только временные журналы и трассировки.
+/// Зарегистрированные MSI/CAB-файлы и остальные данные установщика не
+/// затрагиваются. `SquirrelTemp` — выделенный временный каталог, в нём можно
+/// очищать все файлы.
+pub fn installer_cache_name_allowed(root: &Path, file_name: &std::ffi::OsStr) -> bool {
+    let is_package_cache = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("Package Cache"));
+    if !is_package_cache {
+        return true;
+    }
+    Path::new(file_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "log" | "tmp" | "etl" | "dmp"
+            )
+        })
 }
 
 fn is_reparse_meta(meta: &fs::Metadata) -> bool {
@@ -892,18 +1249,47 @@ fn collect_eligible(
     category: SystemCategory,
     now: SystemTime,
 ) -> (Vec<(PathBuf, u64)>, u64, u64) {
-    collect_eligible_with_cancel(root, category, now, &AtomicBool::new(false))
+    collect_eligible_with_options(
+        root,
+        category,
+        now,
+        AgeFilter::All,
+        &[],
+        &[],
+        &AtomicBool::new(false),
+    )
 }
 
-fn collect_eligible_with_cancel(
+/// Набор фильтров обхода: возраст, постоянные исключения и временно
+/// снятые пользователем элементы.
+#[derive(Debug, Clone, Copy)]
+struct EligibleFilter<'a> {
+    age: AgeFilter,
+    exclusions: &'a [PathBuf],
+    excluded_items: &'a [PathBuf],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_eligible_with_options(
     root: &Path,
     category: SystemCategory,
     now: SystemTime,
+    age_filter: AgeFilter,
+    exclusions: &[PathBuf],
+    excluded_items: &[PathBuf],
     cancel: &AtomicBool,
 ) -> (Vec<(PathBuf, u64)>, u64, u64) {
+    let filter = EligibleFilter {
+        age: age_filter,
+        exclusions,
+        excluded_items,
+    };
     let mut files = Vec::new();
     let mut errors = 0_u64;
     let mut protected = 0_u64;
+    if is_excluded_path(filter.exclusions, root) || is_excluded_path(filter.excluded_items, root) {
+        return (files, errors, protected);
+    }
     let Ok(meta) = fs::symlink_metadata(root) else {
         return (files, errors, protected);
     };
@@ -914,7 +1300,12 @@ fn collect_eligible_with_cancel(
         .follow_links(false)
         .min_depth(1)
         .into_iter()
-        .filter_entry(|entry| entry.depth() == 0 || !is_reparse_entry(entry));
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || (!is_reparse_entry(entry)
+                    && !is_excluded_path(filter.exclusions, entry.path())
+                    && !is_excluded_path(filter.excluded_items, entry.path()))
+        });
     for entry in walker {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -947,13 +1338,21 @@ fn collect_eligible_with_cancel(
         if !name_allowed(category, name) {
             continue;
         }
+        if category == SystemCategory::InstallerCaches && !installer_cache_name_allowed(root, name)
+        {
+            continue;
+        }
         if category == SystemCategory::DevCaches && !dev_cache_relative_allowed(root, path) {
+            continue;
+        }
+        if category == SystemCategory::IconPrefetch && !icon_prefetch_name_allowed(root, name) {
             continue;
         }
         if !is_safe_delete_target(root, path) {
             continue;
         }
-        if category == SystemCategory::Temp && !temp_age_ok(meta.modified().ok(), now) {
+        let min_age = required_age(category, filter.age);
+        if !file_age_ok(meta.modified().ok(), now, min_age) {
             continue;
         }
         files.push((path.to_path_buf(), meta.len()));
@@ -1163,6 +1562,23 @@ pub fn scan_system_with_cancel_and_preview(
     cancel: Arc<AtomicBool>,
     include_orphan_preview: bool,
 ) -> SystemScan {
+    scan_system_with_options(
+        locations,
+        cancel,
+        &SystemScanOptions {
+            include_orphan_preview,
+            ..SystemScanOptions::default()
+        },
+    )
+}
+
+/// Анализ с пользовательским фильтром возраста, исключениями и
+/// необязательным детектором `C:\Windows.old`.
+pub fn scan_system_with_options(
+    locations: &SystemLocations,
+    cancel: Arc<AtomicBool>,
+    options: &SystemScanOptions,
+) -> SystemScan {
     let now = SystemTime::now();
     let mut scan = SystemScan {
         categories: std::array::from_fn(|_| CategoryScan::default()),
@@ -1187,8 +1603,15 @@ pub fn scan_system_with_cancel_and_preview(
                 {
                     continue;
                 }
-                let (files, errors, _protected) =
-                    collect_eligible_with_cancel(&root, category, now, &cancel);
+                let (files, errors, _protected) = collect_eligible_with_options(
+                    &root,
+                    category,
+                    now,
+                    options.age_filter,
+                    &options.exclusions,
+                    &[],
+                    &cancel,
+                );
                 result.errors = result.errors.saturating_add(errors);
                 for (path, bytes) in files {
                     result.files = result.files.saturating_add(1);
@@ -1202,7 +1625,10 @@ pub fn scan_system_with_cancel_and_preview(
         }
         scan.categories[category.index()] = result;
     }
-    if include_orphan_preview && !cancel.load(Ordering::Relaxed) {
+    if options.detect_windows_old && !cancel.load(Ordering::Relaxed) {
+        scan.windows_old_bytes = windows_old_size(&locations.system_drive, &cancel);
+    }
+    if options.include_orphan_preview && !cancel.load(Ordering::Relaxed) {
         scan.orphan_preview =
             collect_orphan_preview(locations, now, &cancel, OrphanPolicy::default());
         scan.orphan_preview_scanned = true;
@@ -1213,6 +1639,68 @@ pub fn scan_system_with_cancel_and_preview(
     scan
 }
 
+/// Размер `C:\Windows.old` (без перехода по ссылкам). Вызывается только из
+/// фонового анализа: сам обход может быть длительным. Ноль — каталога нет,
+/// он недоступен или это reparse-точка.
+pub fn windows_old_size(system_drive: &Path, cancel: &AtomicBool) -> u64 {
+    let root = system_drive.join("Windows.old");
+    let Ok(meta) = fs::symlink_metadata(&root) else {
+        return 0;
+    };
+    if !meta.is_dir() || is_reparse_meta(&meta) {
+        return 0;
+    }
+    summarize_dir(&root, cancel, None).map_or(0, |summary| summary.bytes)
+}
+
+const RESTORE_POINT_SCRIPT: &str =
+    "Checkpoint-Computer -Description 'VOID_CLEANER' -RestorePointType 'MODIFY_SETTINGS'";
+
+/// Создаёт точку восстановления Windows. Требует прав администратора.
+#[cfg(windows)]
+pub fn create_restore_point() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", RESTORE_POINT_SCRIPT])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|error| format!("не удалось запустить PowerShell: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Checkpoint-Computer завершился с кодом {}",
+            status.code().unwrap_or(-1)
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn create_restore_point() -> Result<(), String> {
+    Err("точка восстановления поддерживается только в Windows".to_string())
+}
+
+/// Запускает штатную очистку диска Windows (`cleanmgr.exe`) для ручной
+/// очистки `Windows.old`. Приложение само этот каталог не удаляет.
+pub fn launch_disk_cleanup() -> Result<(), String> {
+    std::process::Command::new("cleanmgr.exe")
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("не удалось запустить cleanmgr.exe: {error}"))
+}
+
+/// Открывает Проводник с выделенным файлом или каталогом.
+pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    let argument = format!("/select,{}", path.display());
+    std::process::Command::new("explorer.exe")
+        .arg(argument)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("не удалось открыть Проводник: {error}"))
+}
+
 /// Удаляет файлы выбранных категорий. Заблокированные файлы молча
 /// пропускаются и учитываются в `skipped_locked`, остальные ошибки — в
 /// `skipped_other`; процесс никогда не прерывается из-за одного файла.
@@ -1220,7 +1708,7 @@ pub fn scan_system_with_cancel_and_preview(
 /// Прежние шесть категорий сохраняют безвозвратное удаление. Новая
 /// категория `DevCaches` перемещает файлы в корзину Windows; каталоги
 /// сборки требуют отдельного выбора через `clean_selected_with_build_dirs`.
-pub fn clean_selected(locations: &SystemLocations, selected: &[bool; 7]) -> CleanReport {
+pub fn clean_selected(locations: &SystemLocations, selected: &[bool]) -> CleanReport {
     clean_selected_with_build_dirs(locations, selected, &[], Arc::new(AtomicBool::new(false)))
 }
 
@@ -1228,7 +1716,7 @@ pub fn clean_selected(locations: &SystemLocations, selected: &[bool; 7]) -> Clea
 /// остаются учтёнными в отчёте, обход прекращается на ближайшей итерации.
 pub fn clean_selected_with_cancel(
     locations: &SystemLocations,
-    selected: &[bool; 7],
+    selected: &[bool],
     cancel: Arc<AtomicBool>,
 ) -> CleanReport {
     clean_selected_with_build_dirs(locations, selected, &[], cancel)
@@ -1241,17 +1729,45 @@ pub fn clean_selected_with_cancel(
 /// «Осиротевшие» папки сюда не передаются и не могут быть удалены.
 pub fn clean_selected_with_build_dirs(
     locations: &SystemLocations,
-    selected: &[bool; 7],
+    selected: &[bool],
     build_dirs: &[PathBuf],
+    cancel: Arc<AtomicBool>,
+) -> CleanReport {
+    clean_selected_with_options(
+        locations,
+        selected,
+        &CleanOptions {
+            build_dirs: build_dirs.to_vec(),
+            ..CleanOptions::default()
+        },
+        cancel,
+    )
+}
+
+/// Очистка с полными настройками: фильтр возраста, постоянные и временные
+/// исключения, явные каталоги сборки и точка восстановления.
+pub fn clean_selected_with_options(
+    locations: &SystemLocations,
+    selected: &[bool],
+    options: &CleanOptions,
     cancel: Arc<AtomicBool>,
 ) -> CleanReport {
     let now = SystemTime::now();
     let mut report = CleanReport::default();
+    if options.create_restore_point {
+        if create_restore_point().is_ok() {
+            report.restore_point_created = true;
+        } else {
+            // Без запрошенной точки восстановления не удаляем ничего.
+            report.restore_point_failed = true;
+            return report;
+        }
+    }
     for category in SystemCategory::ALL {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if !selected[category.index()] {
+        if !selected.get(category.index()).copied().unwrap_or(false) {
             continue;
         }
         let mut per = CategoryClean::default();
@@ -1280,8 +1796,15 @@ pub fn clean_selected_with_build_dirs(
                 {
                     continue;
                 }
-                let (files, _errors, protected) =
-                    collect_eligible_with_cancel(&root, category, now, &cancel);
+                let (files, _errors, protected) = collect_eligible_with_options(
+                    &root,
+                    category,
+                    now,
+                    options.age_filter,
+                    &options.exclusions,
+                    &options.excluded_items,
+                    &cancel,
+                );
                 report.skipped_protected = report.skipped_protected.saturating_add(protected);
                 for (path, bytes) in files {
                     if cancel.load(Ordering::Relaxed) {
@@ -1297,6 +1820,7 @@ pub fn clean_selected_with_build_dirs(
                         recycle_dev_cache_file(&root, &path, bytes, &mut per, &mut report);
                         continue;
                     }
+                    let _ = crate::removal::clear_readonly_for_removal(&path);
                     match fs::remove_file(&path) {
                         Ok(()) => {
                             per.freed_bytes = per.freed_bytes.saturating_add(bytes);
@@ -1312,8 +1836,14 @@ pub fn clean_selected_with_build_dirs(
                     }
                 }
             }
-            if category == SystemCategory::DevCaches && !build_dirs.is_empty() {
-                clean_dev_build_dirs(locations, build_dirs, &cancel, &mut per, &mut report);
+            if category == SystemCategory::DevCaches && !options.build_dirs.is_empty() {
+                clean_dev_build_dirs(
+                    locations,
+                    &options.build_dirs,
+                    &cancel,
+                    &mut per,
+                    &mut report,
+                );
             }
         }
         report.per_category[category.index()] = per;
@@ -1876,6 +2406,10 @@ mod tests {
             thumbnail_dirs: Vec::new(),
             wer_dirs: Vec::new(),
             update_dirs: Vec::new(),
+            wer_report_dirs: Vec::new(),
+            delivery_optimization_dirs: Vec::new(),
+            old_windows_log_dirs: Vec::new(),
+            installer_cache_dirs: Vec::new(),
             local_app_data: base.join("local"),
             roaming_app_data: base.join("roaming"),
             program_data: base.join("program_data"),
@@ -2028,6 +2562,44 @@ mod tests {
         assert_eq!(locations.folders(SystemCategory::ErrorDumps).len(), 3);
         assert_eq!(locations.folders(SystemCategory::WindowsUpdate).len(), 1);
         assert_eq!(locations.folders(SystemCategory::RecycleBin).len(), 1);
+        let wer_reports = locations.folders(SystemCategory::WerReports);
+        assert_eq!(wer_reports.len(), 4);
+        assert!(wer_reports.iter().any(|p| {
+            normalized_key(p).ends_with("localappdata\\microsoft\\windows\\wer\\reportarchive")
+                || normalized_key(p).ends_with("microsoft\\windows\\wer\\reportarchive")
+        }));
+        assert!(
+            wer_reports
+                .iter()
+                .any(|p| normalized_key(p).ends_with("wer\\reportqueue"))
+        );
+        let delivery = locations.folders(SystemCategory::DeliveryOptimization);
+        assert_eq!(delivery.len(), 1);
+        assert!(normalized_key(&delivery[0]).ends_with("deliveryoptimization\\cache"));
+        let old_logs = locations.folders(SystemCategory::OldWindowsLogs);
+        assert_eq!(old_logs.len(), 2);
+        assert!(
+            old_logs
+                .iter()
+                .any(|p| normalized_key(p).ends_with("logs\\cbs"))
+        );
+        assert!(
+            old_logs
+                .iter()
+                .any(|p| normalized_key(p).ends_with("panther"))
+        );
+        let installers = locations.folders(SystemCategory::InstallerCaches);
+        assert_eq!(installers.len(), 2);
+        assert!(
+            installers
+                .iter()
+                .any(|p| normalized_key(p).ends_with("squirreltemp"))
+        );
+        assert!(
+            installers
+                .iter()
+                .any(|p| normalized_key(p).ends_with("package cache"))
+        );
         let gpu = locations.folders(SystemCategory::GpuCache);
         assert!(
             gpu.iter()
@@ -2054,6 +2626,10 @@ mod tests {
             SystemCategory::Thumbnails,
             SystemCategory::ErrorDumps,
             SystemCategory::WindowsUpdate,
+            SystemCategory::WerReports,
+            SystemCategory::DeliveryOptimization,
+            SystemCategory::OldWindowsLogs,
+            SystemCategory::InstallerCaches,
         ] {
             for folder in locations.folders(category) {
                 assert!(
@@ -2187,12 +2763,16 @@ mod tests {
             thumbnail_dirs: Vec::new(),
             wer_dirs: vec![root.clone()],
             update_dirs: Vec::new(),
+            wer_report_dirs: Vec::new(),
+            delivery_optimization_dirs: Vec::new(),
+            old_windows_log_dirs: Vec::new(),
+            installer_cache_dirs: Vec::new(),
             local_app_data: root.join("local"),
             roaming_app_data: root.join("roaming"),
             program_data: root.join("program_data"),
             dev_roots: Vec::new(),
         };
-        let mut selected = [false; 7];
+        let mut selected = [false; 11];
         selected[SystemCategory::ErrorDumps.index()] = true;
         let report = clean_selected(&locations, &selected);
         assert_eq!(report.freed_files, 1);
@@ -2211,7 +2791,8 @@ mod tests {
 
     #[test]
     fn dev_category_is_appended_disabled_and_preserves_existing_defaults() {
-        assert_eq!(SystemCategory::ALL.len(), 7);
+        assert_eq!(SystemCategory::ALL.len(), SystemCategory::COUNT);
+        assert_eq!(SystemCategory::COUNT, 15);
         for (position, category) in SystemCategory::ALL.iter().enumerate() {
             assert_eq!(category.index(), position);
         }
@@ -2330,6 +2911,10 @@ mod tests {
             thumbnail_dirs: Vec::new(),
             wer_dirs: Vec::new(),
             update_dirs: Vec::new(),
+            wer_report_dirs: Vec::new(),
+            delivery_optimization_dirs: Vec::new(),
+            old_windows_log_dirs: Vec::new(),
+            installer_cache_dirs: Vec::new(),
             local_app_data: local.clone(),
             roaming_app_data: PathBuf::from("C:\\Users\\User\\AppData\\Roaming"),
             program_data: PathBuf::from("C:\\ProgramData"),
@@ -2584,7 +3169,7 @@ mod tests {
         assert!(scan.orphan_preview.is_empty());
 
         // Даже выбранная категория DevCaches не удаляет папки предпросмотра.
-        let mut selected = [false; 7];
+        let mut selected = [false; 11];
         selected[SystemCategory::DevCaches.index()] = true;
         let report = clean_selected(&locations, &selected);
         assert_eq!(report.freed_files, 0);
@@ -2605,7 +3190,7 @@ mod tests {
         let locations = dev_test_locations(&base, vec![root.clone()]);
         let node_modules = root.join("dev").join("node_modules");
 
-        let mut selected = [false; 7];
+        let mut selected = [false; 11];
         selected[SystemCategory::DevCaches.index()] = true;
 
         // По умолчанию (без поштучной отметки) каталог сборки не трогается.
@@ -2613,7 +3198,7 @@ mod tests {
         assert!(node_modules.join("a.js").exists());
 
         // Отметка без выбранной категории игнорируется.
-        let none = [false; 7];
+        let none = [false; 11];
         let _ = clean_selected_with_build_dirs(
             &locations,
             &none,
@@ -2632,6 +3217,460 @@ mod tests {
         assert!(outside.join("node_modules").join("b.js").exists());
         assert!(report.skipped_other >= 1);
         assert!(node_modules.join("a.js").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn new_safe_categories_are_enabled_and_marked_safe() {
+        for category in [
+            SystemCategory::WerReports,
+            SystemCategory::DeliveryOptimization,
+            SystemCategory::OldWindowsLogs,
+            SystemCategory::InstallerCaches,
+        ] {
+            assert!(category.default_selected(), "{category:?}");
+            assert!(category.safety().starts_with("Безопасно"), "{category:?}");
+            assert_eq!(
+                category.index(),
+                SystemCategory::ALL
+                    .iter()
+                    .position(|item| *item == category)
+                    .expect("category must be in ALL")
+            );
+        }
+        // Прежняя небезопасная категория и кэш обновлений остаются выключены.
+        assert!(!SystemCategory::DevCaches.default_selected());
+        assert!(!SystemCategory::WindowsUpdate.default_selected());
+    }
+
+    #[test]
+    fn old_logs_and_installer_filters_are_strict() {
+        let allowed = |name: &str| name_allowed(SystemCategory::OldWindowsLogs, name.as_ref());
+        assert!(allowed("CBS.log"));
+        assert!(allowed("archive.cab"));
+        assert!(allowed("setup.LOG"));
+        assert!(!allowed("active.log.tmp"));
+        assert!(!allowed("notes.txt"));
+        assert!(!allowed("CBS.log.old"));
+
+        let package_cache = Path::new("C:\\Users\\User\\AppData\\Local\\Package Cache");
+        assert!(installer_cache_name_allowed(
+            package_cache,
+            OsStr::new("install.log")
+        ));
+        assert!(installer_cache_name_allowed(
+            package_cache,
+            OsStr::new("temp.tmp")
+        ));
+        assert!(installer_cache_name_allowed(
+            package_cache,
+            OsStr::new("trace.etl")
+        ));
+        assert!(!installer_cache_name_allowed(
+            package_cache,
+            OsStr::new("registered.msi")
+        ));
+        assert!(!installer_cache_name_allowed(
+            package_cache,
+            OsStr::new("payload.cab")
+        ));
+        let squirrel = Path::new("C:\\Users\\User\\AppData\\Local\\SquirrelTemp");
+        assert!(installer_cache_name_allowed(
+            squirrel,
+            OsStr::new("app.nupkg")
+        ));
+        assert!(installer_cache_name_allowed(
+            squirrel,
+            OsStr::new("Update.exe")
+        ));
+    }
+
+    #[test]
+    fn new_safe_categories_scan_and_clean_only_whitelisted_files() {
+        let base = temp_tree("new_safe");
+        let mut locations = dev_test_locations(&base, Vec::new());
+        let wer_root = base.join("wer");
+        let old_logs = base.join("cbs");
+        let panther = base.join("panther");
+        let delivery = base.join("delivery_cache");
+        let squirrel = base.join("SquirrelTemp");
+        let package_cache = base.join("Package Cache");
+        locations.wer_report_dirs = vec![wer_root.clone()];
+        locations.delivery_optimization_dirs = vec![delivery.clone()];
+        locations.old_windows_log_dirs = vec![old_logs.clone(), panther.clone()];
+        locations.installer_cache_dirs = vec![squirrel.clone(), package_cache.clone()];
+
+        let wer_report = wer_root.join("ReportArchive").join("report.wer");
+        let browser_cache = wer_root
+            .join("Google")
+            .join("Chrome")
+            .join("User Data")
+            .join("Default")
+            .join("Cache")
+            .join("data_0");
+        let old_log = old_logs.join("CBS.log");
+        let old_cab = panther.join("setup.cab");
+        let other_file = panther.join("notes.txt");
+        let delivery_file = delivery.join("chunk.bin");
+        let squirrel_file = squirrel.join("app.nupkg");
+        let package_log = package_cache.join("install.log");
+        let package_msi = package_cache.join("registered.msi");
+        let package_cab = package_cache.join("payload.cab");
+
+        for path in [
+            &wer_report,
+            &browser_cache,
+            &old_log,
+            &old_cab,
+            &other_file,
+            &delivery_file,
+            &squirrel_file,
+            &package_log,
+            &package_msi,
+            &package_cab,
+        ] {
+            write_bytes(path, 16);
+        }
+
+        let scan = scan_system_with_cancel(&locations, Arc::new(AtomicBool::new(false)));
+        assert_eq!(scan.category(SystemCategory::WerReports).files, 1);
+        assert_eq!(scan.category(SystemCategory::DeliveryOptimization).files, 1);
+        assert_eq!(scan.category(SystemCategory::OldWindowsLogs).files, 2);
+        assert_eq!(scan.category(SystemCategory::InstallerCaches).files, 2);
+
+        let mut selected = [false; 11];
+        for category in [
+            SystemCategory::WerReports,
+            SystemCategory::DeliveryOptimization,
+            SystemCategory::OldWindowsLogs,
+            SystemCategory::InstallerCaches,
+        ] {
+            selected[category.index()] = true;
+        }
+        let report = clean_selected(&locations, &selected);
+        assert_eq!(report.freed_files, 6);
+        assert_eq!(report.skipped_protected, 1);
+        for removed in [
+            &wer_report,
+            &old_log,
+            &old_cab,
+            &delivery_file,
+            &squirrel_file,
+            &package_log,
+        ] {
+            assert!(
+                !removed.exists(),
+                "должен быть удалён {}",
+                removed.display()
+            );
+        }
+        for kept in [&browser_cache, &other_file, &package_msi, &package_cab] {
+            assert!(kept.exists(), "должен остаться {}", kept.display());
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn new_cache_categories_scan_only_their_whitelisted_roots() {
+        let base = temp_tree("new_cache_categories");
+        let mut locations = dev_test_locations(&base, Vec::new());
+        let system = base.join("sys");
+        locations.system_drive = system.clone();
+        locations.temp_dirs = Vec::new();
+
+        let nvidia = system
+            .join("NVIDIA")
+            .join("DisplayDriver")
+            .join("setup.exe");
+        let amd = system.join("AMD").join("setup.exe");
+        let steam_http = locations
+            .local_app_data
+            .join("Steam")
+            .join("appcache")
+            .join("httpcache")
+            .join("data_0");
+        let steam_depot = locations
+            .local_app_data
+            .join("Steam")
+            .join("depotcache")
+            .join("depot.bin");
+        let steam_game = locations
+            .local_app_data
+            .join("Steam")
+            .join("steamapps")
+            .join("common")
+            .join("game.pak");
+        let steam_save = locations
+            .local_app_data
+            .join("Steam")
+            .join("userdata")
+            .join("123")
+            .join("save.dat");
+        let epic = locations
+            .local_app_data
+            .join("EpicGamesLauncher")
+            .join("Saved")
+            .join("webcache")
+            .join("cache.bin");
+        let epic_versioned = locations
+            .local_app_data
+            .join("EpicGamesLauncher")
+            .join("Saved")
+            .join("webcache_456")
+            .join("cache2.bin");
+
+        let telegram = locations
+            .roaming_app_data
+            .join("Telegram Desktop")
+            .join("tdata")
+            .join("user_data");
+        let telegram_cache = telegram.join("cache").join("media_0");
+        let telegram_media = telegram.join("media_cache").join("media_1");
+        let telegram_keys = locations
+            .roaming_app_data
+            .join("Telegram Desktop")
+            .join("tdata")
+            .join("key_datas")
+            .join("key");
+        let discord = locations.roaming_app_data.join("discord");
+        let discord_cache = discord.join("Cache").join("Cache_Data").join("data_0");
+        let discord_code = discord.join("Code Cache").join("js").join("index");
+        let discord_gpu = discord.join("GPUCache").join("data_1");
+        let discord_login = discord.join("Local Storage").join("leveldb").join("token");
+
+        let explorer = locations
+            .local_app_data
+            .join("Microsoft")
+            .join("Windows")
+            .join("Explorer");
+        let icon_old = explorer.join("iconcache_48.db");
+        let icon_new = explorer.join("iconcache_256.db");
+        let prefetch = system.join("Windows").join("Prefetch");
+        let prefetch_old = prefetch.join("ntoskrnl.pf");
+        let prefetch_new = prefetch.join("fresh.pf");
+
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(40 * 24 * 60 * 60);
+        let recent = now - Duration::from_secs(24 * 60 * 60);
+        for (path, age) in [
+            (&nvidia, None),
+            (&amd, None),
+            (&steam_http, None),
+            (&steam_depot, None),
+            (&steam_game, None),
+            (&steam_save, None),
+            (&epic, None),
+            (&epic_versioned, None),
+            (&telegram_cache, None),
+            (&telegram_media, None),
+            (&telegram_keys, None),
+            (&discord_cache, None),
+            (&discord_code, None),
+            (&discord_gpu, None),
+            (&discord_login, None),
+            (&icon_old, Some(old)),
+            (&icon_new, Some(recent)),
+            (&prefetch_old, Some(old)),
+            (&prefetch_new, Some(recent)),
+        ] {
+            write_bytes(path, 16);
+            if let Some(when) = age {
+                age_file(path, when);
+            }
+        }
+
+        let scan = scan_system_with_options(
+            &locations,
+            Arc::new(AtomicBool::new(false)),
+            &SystemScanOptions {
+                detect_windows_old: true,
+                ..SystemScanOptions::default()
+            },
+        );
+        assert_eq!(scan.category(SystemCategory::GpuInstallers).files, 2);
+        assert_eq!(scan.category(SystemCategory::LauncherCache).files, 4);
+        assert_eq!(scan.category(SystemCategory::MessengerCache).files, 5);
+        assert_eq!(scan.category(SystemCategory::IconPrefetch).files, 2);
+
+        // Ни игры Steam, ни ключи Telegram, ни Local Storage Discord не
+        // попадают в списки очистки.
+        for folder in locations.folders(SystemCategory::LauncherCache) {
+            assert!(
+                !normalized_key(&folder).contains("steamapps")
+                    && !normalized_key(&folder).contains("userdata")
+            );
+        }
+        for folder in locations.folders(SystemCategory::MessengerCache) {
+            let key = normalized_key(&folder);
+            assert!(!key.ends_with("\\tdata"));
+            assert!(!key.contains("local storage"));
+        }
+        assert!(
+            !locations
+                .folders(SystemCategory::LauncherCache)
+                .contains(&locations.local_app_data.join("Steam"))
+        );
+
+        let mut selected = [false; SystemCategory::COUNT];
+        for category in [
+            SystemCategory::GpuInstallers,
+            SystemCategory::LauncherCache,
+            SystemCategory::MessengerCache,
+            SystemCategory::IconPrefetch,
+        ] {
+            selected[category.index()] = true;
+        }
+        let report = clean_selected(&locations, &selected);
+        assert_eq!(report.freed_files, 13);
+        for removed in [
+            &nvidia,
+            &amd,
+            &steam_http,
+            &steam_depot,
+            &epic,
+            &epic_versioned,
+            &telegram_cache,
+            &telegram_media,
+            &discord_cache,
+            &discord_code,
+            &discord_gpu,
+            &icon_old,
+            &prefetch_old,
+        ] {
+            assert!(
+                !removed.exists(),
+                "должен быть удалён {}",
+                removed.display()
+            );
+        }
+        for kept in [
+            &steam_game,
+            &steam_save,
+            &telegram_keys,
+            &discord_login,
+            &icon_new,
+            &prefetch_new,
+        ] {
+            assert!(kept.exists(), "должен остаться {}", kept.display());
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn age_filter_and_user_exclusions_limit_temp_cleanup() {
+        let base = temp_tree("age_exclusions");
+        let mut locations = dev_test_locations(&base, Vec::new());
+        let temp = base.join("temp");
+        locations.temp_dirs = vec![temp.clone()];
+        let old = temp.join("old.tmp");
+        let excluded = temp.join("excluded.tmp");
+        let unchecked = temp.join("unchecked.tmp");
+        let fresh = temp.join("fresh.tmp");
+        for path in [&old, &excluded, &unchecked, &fresh] {
+            write_bytes(path, 10);
+        }
+        age_file(
+            &old,
+            SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60),
+        );
+        age_file(
+            &excluded,
+            SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60),
+        );
+        age_file(
+            &unchecked,
+            SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60),
+        );
+        age_file(&fresh, SystemTime::now() - Duration::from_secs(2 * 60 * 60));
+
+        // Без пользовательского фильтра TEMP всё равно пропускает свежий файл.
+        let scan = scan_system_with_options(
+            &locations,
+            Arc::new(AtomicBool::new(false)),
+            &SystemScanOptions::default(),
+        );
+        assert_eq!(scan.category(SystemCategory::Temp).files, 3);
+
+        // С фильтром > 3 дней, постоянным исключением и снятым элементом
+        // остаётся только один старый файл.
+        let options = CleanOptions {
+            age_filter: AgeFilter::Days3,
+            exclusions: vec![excluded.clone()],
+            excluded_items: vec![unchecked.clone()],
+            ..CleanOptions::default()
+        };
+        let scan = scan_system_with_options(
+            &locations,
+            Arc::new(AtomicBool::new(false)),
+            &SystemScanOptions {
+                age_filter: options.age_filter,
+                exclusions: options.exclusions.clone(),
+                ..SystemScanOptions::default()
+            },
+        );
+        assert_eq!(scan.category(SystemCategory::Temp).files, 2);
+
+        assert_eq!(
+            required_age(SystemCategory::Temp, AgeFilter::All),
+            TEMP_MIN_AGE
+        );
+        assert!(
+            required_age(SystemCategory::Temp, AgeFilter::Days7) >= Duration::from_secs(7 * 86_400)
+        );
+        assert!(
+            required_age(SystemCategory::IconPrefetch, AgeFilter::All) >= ICON_PREFETCH_MIN_AGE
+        );
+        assert_eq!(
+            required_age(SystemCategory::RecycleBin, AgeFilter::Days30),
+            Duration::ZERO
+        );
+        assert_eq!(AgeFilter::from_days(7), AgeFilter::Days7);
+        assert_eq!(AgeFilter::from_days(30).days(), 30);
+
+        let mut clean_options = options;
+        clean_options.excluded_items.push(unchecked.clone());
+        let mut selected = [false; SystemCategory::COUNT];
+        selected[SystemCategory::Temp.index()] = true;
+        let report = clean_selected_with_options(
+            &locations,
+            &selected,
+            &clean_options,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(report.freed_files, 1);
+        assert!(!old.exists());
+        for kept in [&excluded, &unchecked, &fresh] {
+            assert!(kept.exists(), "должен остаться {}", kept.display());
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_old_size_is_detected_but_never_cleaned() {
+        let base = temp_tree("windows_old");
+        let system = base.join("sys");
+        let old_dir = system.join("Windows.old");
+        write_bytes(&old_dir.join("Windows").join("old.bin"), 30);
+        write_bytes(&old_dir.join("Users").join("profile.dat"), 12);
+        let size = windows_old_size(&system, &AtomicBool::new(false));
+        assert_eq!(size, 42);
+
+        let mut locations = dev_test_locations(&base, Vec::new());
+        locations.system_drive = system.clone();
+        let scan = scan_system_with_options(
+            &locations,
+            Arc::new(AtomicBool::new(false)),
+            &SystemScanOptions {
+                detect_windows_old: true,
+                ..SystemScanOptions::default()
+            },
+        );
+        assert_eq!(scan.windows_old_bytes, 42);
+
+        let mut selected = [true; SystemCategory::COUNT];
+        selected[SystemCategory::RecycleBin.index()] = false;
+        let _ = clean_selected(&locations, &selected);
+        assert!(old_dir.join("Windows").join("old.bin").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

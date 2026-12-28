@@ -8,9 +8,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use egui::emath::TSTransform;
 use egui::epaint::Vertex;
 use egui::{
-    Align2, Color32, ColorImage, FontId, LayerId, Mesh, Painter, Pos2, Rect, Shape, Stroke,
-    TextureHandle, TextureId, TextureOptions, Vec2, pos2, vec2,
+    Align2, Color32, ColorImage, CornerRadius, FontId, LayerId, Mesh, Painter, Pos2, Rect, Shape,
+    Stroke, StrokeKind, TextureHandle, TextureId, TextureOptions, Ui, Vec2, pos2, vec2,
 };
+
+use crate::config::AnimationMode;
+
+/// Поворот вектора на угол в радианах.
+trait Vec2Rotate {
+    fn rotated(self, angle: f32) -> Self;
+}
+
+impl Vec2Rotate for Vec2 {
+    fn rotated(self, angle: f32) -> Self {
+        let (sin, cos) = angle.sin_cos();
+        vec2(self.x * cos - self.y * sin, self.x * sin + self.y * cos)
+    }
+}
 
 /// Фирменный кроваво-красный цвет анимаций: `#E50914`.
 pub const BLOOD: Color32 = Color32::from_rgb(229, 9, 20);
@@ -380,6 +394,481 @@ pub fn paint_ambient_workspace(painter: &Painter, rect: Rect, time: f32) {
         match node.icon {
             AmbientIcon::Folder => paint_ambient_folder(painter, center, icon_color),
             AmbientIcon::File => paint_ambient_file(painter, center, icon_color),
+        }
+    }
+}
+
+/// Раздел приложения для тематического фонового водяного знака.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TabKind {
+    Video,
+    Photo,
+    Music,
+    Documents,
+    System,
+    BrokenFiles,
+    Space,
+    Tails,
+    SortTargets,
+    SortSmart,
+}
+
+/// Количество силуэтов в фоновом водяном знаке (12–16 по требованиям стиля).
+const WATERMARK_COUNT: u32 = 14;
+
+fn watermark_alpha(time: f32, index: u32, animated: bool) -> f32 {
+    if !animated {
+        return 0.03;
+    }
+    let phase = time * (0.16 + (index % 5) as f32 * 0.025) + index as f32 * 0.61;
+    (0.04 + 0.015 * phase.sin()).clamp(0.025, 0.055)
+}
+
+fn watermark_quad(center: Pos2, half: Vec2, rotation: f32) -> Vec<Pos2> {
+    let corner = |x: f32, y: f32| center + vec2(x, y).rotated(rotation);
+    vec![
+        corner(-half.x, -half.y),
+        corner(half.x, -half.y),
+        corner(half.x, half.y),
+        corner(-half.x, half.y),
+    ]
+}
+
+fn paint_watermark_film(painter: &Painter, center: Pos2, size: f32, rotation: f32, color: Color32) {
+    let half = vec2(size * 0.78, size * 0.46);
+    let corner = |x: f32, y: f32| center + vec2(x, y).rotated(rotation);
+    painter.add(Shape::closed_line(
+        watermark_quad(center, half, rotation),
+        Stroke::new(2.0_f32, color),
+    ));
+    for index in 0..6 {
+        let x = -half.x + half.x * 0.28 + index as f32 * half.x * 0.29;
+        for y in [-half.y * 0.78, half.y * 0.78] {
+            let hole = watermark_quad(corner(x, y), vec2(size * 0.045, size * 0.032), rotation);
+            painter.add(Shape::closed_line(
+                hole,
+                Stroke::new(1.1_f32, fade(color, 0.8)),
+            ));
+        }
+    }
+    let triangle = vec![
+        corner(-size * 0.14, -size * 0.24),
+        corner(size * 0.24, 0.0),
+        corner(-size * 0.14, size * 0.24),
+    ];
+    painter.add(Shape::convex_polygon(
+        triangle.clone(),
+        fade(color, 0.55),
+        Stroke::NONE,
+    ));
+    painter.add(Shape::closed_line(triangle, Stroke::new(1.8_f32, color)));
+}
+
+fn paint_watermark_aperture(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    rotation: f32,
+    color: Color32,
+) {
+    let frame = watermark_quad(center, vec2(size * 0.86, size * 0.68), rotation * 0.35);
+    painter.add(Shape::closed_line(frame, Stroke::new(1.8_f32, color)));
+    let radius = size * 0.56;
+    painter.circle_stroke(center, radius, Stroke::new(2.0_f32, color));
+    painter.circle_stroke(
+        center,
+        radius * 0.42,
+        Stroke::new(1.4_f32, fade(color, 0.8)),
+    );
+    for index in 0..6 {
+        let start = rotation + index as f32 * TAU / 6.0;
+        let end = start + TAU / 6.0;
+        let outer = center + vec2(start.cos(), start.sin()) * radius;
+        let shoulder = center + vec2(end.cos(), end.sin()) * (radius * 0.86);
+        let inner = center + vec2(end.cos(), end.sin()) * (radius * 0.42);
+        painter.line_segment([outer, shoulder], Stroke::new(1.6_f32, color));
+        painter.line_segment([shoulder, inner], Stroke::new(1.3_f32, fade(color, 0.75)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_watermark_equalizer(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    time: f32,
+    index: u32,
+    color: Color32,
+) {
+    let bars = 7;
+    let bar_width = size * 0.11;
+    let gap = size * 0.055;
+    let total_width = bars as f32 * bar_width + (bars - 1) as f32 * gap;
+    let bottom = center.y + size * 0.38;
+    for bar in 0..bars {
+        let phase = time * 0.9 + (bar as f32 + index as f32) * 0.7;
+        let height = size * (0.34 + 0.38 * (0.5 + 0.5 * phase.sin()));
+        let x = center.x - total_width * 0.5 + bar as f32 * (bar_width + gap) + bar_width * 0.5;
+        let rect = Rect::from_min_max(
+            pos2(x - bar_width * 0.5, bottom - height),
+            pos2(x + bar_width * 0.5, bottom),
+        );
+        painter.rect_filled(rect, CornerRadius::same(2), fade(color, 0.60));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(2),
+            Stroke::new(1.4_f32, color),
+            StrokeKind::Inside,
+        );
+    }
+    let mut wave = Vec::with_capacity(24);
+    for point in 0..24 {
+        let t = point as f32 / 23.0;
+        let x = center.x + (t - 0.5) * size * 2.0;
+        let y = center.y
+            + size * 0.62
+            + (t * TAU * 2.0 + time * 0.7 + index as f32).sin() * size * 0.10;
+        wave.push(pos2(x, y));
+    }
+    painter.add(Shape::line(wave, Stroke::new(1.6_f32, fade(color, 0.85))));
+}
+
+fn paint_watermark_document(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    rotation: f32,
+    color: Color32,
+) {
+    let width = size * 0.72;
+    let height = size * 0.94;
+    let fold = size * 0.20;
+    let back = watermark_quad(
+        center + vec2(size * 0.22, size * 0.13).rotated(rotation),
+        vec2(width * 0.5, height * 0.5),
+        rotation + 0.14,
+    );
+    painter.add(Shape::closed_line(
+        back,
+        Stroke::new(1.6_f32, fade(color, 0.55)),
+    ));
+    let corner = |x: f32, y: f32| center + vec2(x, y).rotated(rotation);
+    let left = -width * 0.5;
+    let top = -height * 0.5;
+    let right = width * 0.5;
+    let bottom = height * 0.5;
+    let outline = vec![
+        corner(left, top),
+        corner(right - fold, top),
+        corner(right, top + fold),
+        corner(right, bottom),
+        corner(left, bottom),
+        corner(left, top),
+    ];
+    painter.add(Shape::line(outline, Stroke::new(2.0_f32, color)));
+    painter.line_segment(
+        [corner(right - fold, top), corner(right - fold, top + fold)],
+        Stroke::new(1.5_f32, color),
+    );
+    painter.line_segment(
+        [corner(right - fold, top + fold), corner(right, top + fold)],
+        Stroke::new(1.5_f32, color),
+    );
+    for line in 0..5 {
+        let y = top + fold + height * 0.15 * (line as f32 + 1.0);
+        let length = if line == 4 {
+            width * 0.34
+        } else {
+            width * 0.66
+        };
+        painter.line_segment(
+            [
+                corner(left + width * 0.17, y),
+                corner(left + width * 0.17 + length, y),
+            ],
+            Stroke::new(1.5_f32, fade(color, 0.85)),
+        );
+    }
+}
+
+fn paint_watermark_gear(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    rotation: f32,
+    color: Color32,
+) {
+    let teeth = 9usize;
+    let mut points = Vec::with_capacity(teeth * 2);
+    for index in 0..teeth * 2 {
+        let angle = rotation + index as f32 * TAU / (teeth * 2) as f32;
+        let r = if index % 2 == 0 {
+            radius
+        } else {
+            radius * 0.80
+        };
+        points.push(center + vec2(angle.cos(), angle.sin()) * r);
+    }
+    painter.add(Shape::closed_line(points, Stroke::new(1.8_f32, color)));
+    painter.circle_stroke(
+        center,
+        radius * 0.34,
+        Stroke::new(1.6_f32, fade(color, 0.9)),
+    );
+    for index in 0..4 {
+        let angle = rotation + index as f32 * TAU / 4.0;
+        let direction = vec2(angle.cos(), angle.sin());
+        painter.line_segment(
+            [
+                center + direction * radius * 0.40,
+                center + direction * radius * 0.64,
+            ],
+            Stroke::new(1.2_f32, fade(color, 0.7)),
+        );
+    }
+}
+
+fn paint_watermark_gears(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    rotation: f32,
+    color: Color32,
+    time: f32,
+) {
+    paint_watermark_gear(
+        painter,
+        center + vec2(-size * 0.24, 0.0),
+        size * 0.52,
+        rotation,
+        color,
+    );
+    paint_watermark_gear(
+        painter,
+        center + vec2(size * 0.42, -size * 0.30),
+        size * 0.30,
+        -rotation * 1.35 + 0.4,
+        fade(color, 0.8),
+    );
+    for index in 0..4 {
+        let angle = index as f32 * TAU / 4.0 + rotation * 0.5;
+        let pulse = 0.55 + 0.45 * (time * 1.3 + index as f32).sin().abs();
+        let spark = center + vec2(angle.cos(), angle.sin()) * size * 0.72;
+        let arm = size * 0.11 * pulse;
+        let direction = vec2(angle.cos(), angle.sin());
+        let side = vec2(-angle.sin(), angle.cos());
+        painter.line_segment(
+            [spark - direction * arm, spark + direction * arm],
+            Stroke::new(1.3_f32, fade(color, 0.9)),
+        );
+        painter.line_segment(
+            [spark - side * arm, spark + side * arm],
+            Stroke::new(1.3_f32, fade(color, 0.9)),
+        );
+    }
+}
+
+fn paint_watermark_branch(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    rotation: f32,
+    color: Color32,
+) {
+    let corner = |x: f32, y: f32| center + vec2(x, y).rotated(rotation);
+    let root = watermark_quad(
+        corner(-size * 0.82, 0.0),
+        vec2(size * 0.20, size * 0.15),
+        rotation,
+    );
+    painter.add(Shape::closed_line(root, Stroke::new(1.8_f32, color)));
+    let trunk_x = -size * 0.34;
+    painter.line_segment(
+        [corner(-size * 0.62, 0.0), corner(trunk_x, 0.0)],
+        Stroke::new(1.8_f32, color),
+    );
+    painter.line_segment(
+        [corner(trunk_x, -size * 0.46), corner(trunk_x, size * 0.46)],
+        Stroke::new(1.8_f32, color),
+    );
+    for index in 0..3 {
+        let y = (index as f32 - 1.0) * size * 0.44;
+        let joint = corner(trunk_x, y);
+        let end = corner(size * 0.24, y);
+        painter.line_segment([joint, end], Stroke::new(1.6_f32, color));
+        painter.line_segment(
+            [
+                end,
+                end + vec2(-size * 0.11, -size * 0.085).rotated(rotation),
+            ],
+            Stroke::new(1.6_f32, color),
+        );
+        painter.line_segment(
+            [
+                end,
+                end + vec2(-size * 0.11, size * 0.085).rotated(rotation),
+            ],
+            Stroke::new(1.6_f32, color),
+        );
+        let leaf = watermark_quad(
+            corner(size * 0.52, y),
+            vec2(size * 0.17, size * 0.12),
+            rotation,
+        );
+        painter.add(Shape::closed_line(
+            leaf,
+            Stroke::new(1.5_f32, fade(color, 0.8)),
+        ));
+    }
+}
+
+fn paint_corrupted_silhouette(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+    folder: bool,
+) {
+    let body = if folder {
+        Rect::from_center_size(center, vec2(size, size * 0.72))
+    } else {
+        Rect::from_center_size(center, vec2(size * 0.78, size))
+    };
+    painter.rect_stroke(
+        body,
+        CornerRadius::same(3),
+        Stroke::new(1.6_f32, color),
+        StrokeKind::Middle,
+    );
+    if folder {
+        let tab = Rect::from_min_size(
+            pos2(body.left() + 3.0, body.top() - 5.0),
+            vec2(size * 0.38, 6.0),
+        );
+        painter.rect_stroke(
+            tab,
+            CornerRadius::same(2),
+            Stroke::new(1.6_f32, color),
+            StrokeKind::Middle,
+        );
+    } else {
+        let fold = size * 0.20;
+        painter.line_segment(
+            [
+                pos2(body.right() - fold, body.top()),
+                pos2(body.right(), body.top() + fold),
+            ],
+            Stroke::new(1.6_f32, color),
+        );
+        painter.line_segment(
+            [
+                pos2(body.right() - fold, body.top()),
+                pos2(body.right() - fold, body.top() + fold),
+            ],
+            Stroke::new(1.0_f32, color),
+        );
+        painter.line_segment(
+            [
+                pos2(body.right() - fold, body.top() + fold),
+                pos2(body.right(), body.top() + fold),
+            ],
+            Stroke::new(1.0_f32, color),
+        );
+    }
+    let mut x = body.left() + 2.0;
+    let mut up = true;
+    while x < body.right() - 2.0 {
+        let next_x = (x + 6.0).min(body.right() - 2.0);
+        let y = body.bottom() + if up { 4.0 } else { -2.0 };
+        painter.line_segment(
+            [pos2(x, body.bottom()), pos2(next_x, y)],
+            Stroke::new(1.2_f32, color),
+        );
+        x = next_x;
+        up = !up;
+    }
+    let crack = [
+        pos2(body.center().x - size * 0.14, body.top() + size * 0.18),
+        pos2(body.center().x + size * 0.06, body.center().y - size * 0.04),
+        pos2(body.center().x - size * 0.05, body.center().y + size * 0.10),
+        pos2(body.center().x + size * 0.15, body.bottom() - size * 0.12),
+    ];
+    for pair in crack.windows(2) {
+        painter.line_segment([pair[0], pair[1]], Stroke::new(1.1_f32, color));
+    }
+    painter.text(
+        pos2(body.center().x + size * 0.24, body.center().y + size * 0.18),
+        Align2::CENTER_CENTER,
+        "!",
+        FontId::proportional(size * 0.34),
+        color,
+    );
+}
+
+/// Тематический водяной знак рабочей области: 14 крупных медленно дрейфующих
+/// силуэтов с прозрачностью 0.025–0.055. В режиме `AnimationMode::Off`
+/// силуэты статичны и рисуются с прозрачностью 0.03. Вызывается до контента
+/// панели, поэтому карточки и списки перекрывают фон.
+pub fn draw_tab_watermark_bg(ui: &Ui, tab_kind: TabKind, anim_mode: AnimationMode) {
+    let rect = ui.max_rect().intersect(ui.clip_rect());
+    if rect.width() < 120.0 || rect.height() < 100.0 {
+        return;
+    }
+    let animated = anim_mode != AnimationMode::Off;
+    let time = if animated {
+        ui.input(|input| input.time) as f32
+    } else {
+        0.0
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    for index in 0..WATERMARK_COUNT {
+        let fx_pos = ((index * 37 + 11) % 97) as f32 / 97.0;
+        let fy_pos = ((index * 53 + 7) % 89) as f32 / 89.0;
+        let drift = if animated {
+            let phase = time * 0.11 + index as f32 * 0.9;
+            vec2((phase * 0.8).sin() * 16.0, (phase * 0.6).cos() * 10.0)
+        } else {
+            Vec2::ZERO
+        };
+        let center = pos2(
+            rect.left() + rect.width() * (0.05 + fx_pos * 0.90),
+            rect.top() + rect.height() * (0.07 + fy_pos * 0.86),
+        ) + drift;
+        let size = 54.0 + ((index * 19) % 5) as f32 * 14.0;
+        let alpha = watermark_alpha(time, index, animated);
+        let byte = (alpha * 255.0).round() as u8;
+        let color = if index % 3 == 0 {
+            Color32::from_rgba_unmultiplied(176, 26, 34, byte)
+        } else {
+            Color32::from_rgba_unmultiplied(92, 92, 108, byte)
+        };
+        let rotation = if animated {
+            time * 0.12 + index as f32 * 0.37
+        } else {
+            index as f32 * 0.37
+        };
+        match tab_kind {
+            TabKind::Video => {
+                paint_watermark_film(&painter, center, size, rotation * 0.4, color);
+            }
+            TabKind::Photo => {
+                paint_watermark_aperture(&painter, center, size, rotation, color);
+            }
+            TabKind::Music => {
+                paint_watermark_equalizer(&painter, center, size, time, index, color);
+            }
+            TabKind::Documents => {
+                paint_watermark_document(&painter, center, size, rotation * 0.3, color);
+            }
+            TabKind::System | TabKind::Space | TabKind::Tails => {
+                paint_watermark_gears(&painter, center, size, rotation, color, time);
+            }
+            TabKind::BrokenFiles => {
+                paint_corrupted_silhouette(&painter, center, size, color, index % 3 == 0);
+            }
+            TabKind::SortTargets | TabKind::SortSmart => {
+                paint_watermark_branch(&painter, center, size, rotation * 0.25, color);
+            }
         }
     }
 }
@@ -2131,6 +2620,157 @@ pub fn paint_system_matrix(
         "КЛИК — ПРОПУСТИТЬ АНИМАЦИЮ",
         egui::FontId::proportional(8.8),
         Color32::from_rgb(118, 70, 76),
+    );
+}
+
+#[derive(Clone, Copy)]
+struct RadarMotionState {
+    angle: f32,
+    velocity: f32,
+    energy: f32,
+    last_time: f64,
+}
+
+/// Плавно разгоняет и останавливает вращение радара инспектора.
+/// Возвращает угол поворота звезды и сглаженную интенсивность свечения.
+pub fn radar_motion(ctx: &egui::Context, is_scanning: bool) -> (f32, f32) {
+    let now = ctx.input(|input| input.time);
+    let id = egui::Id::new("vd_radar_motion_state");
+    let mut state = ctx
+        .data(|data| data.get_temp::<RadarMotionState>(id))
+        .unwrap_or(RadarMotionState {
+            angle: 0.0,
+            velocity: 0.0,
+            energy: 0.0,
+            last_time: now,
+        });
+    let dt = (now - state.last_time).clamp(0.0, 0.05) as f32;
+    state.last_time = now;
+    let target_speed = if is_scanning { 2.4 } else { 0.0 };
+    let target_energy = if is_scanning { 1.0 } else { 0.0 };
+    state.velocity += (target_speed - state.velocity) * (1.0 - (-dt * 9.0).exp());
+    state.energy += (target_energy - state.energy) * (1.0 - (-dt * 5.5).exp());
+    if !is_scanning && state.velocity.abs() < 0.004 {
+        state.velocity = 0.0;
+    }
+    if !is_scanning && state.energy < 0.004 {
+        state.energy = 0.0;
+    }
+    state.angle = (state.angle + state.velocity * dt).rem_euclid(TAU);
+    ctx.data_mut(|data| data.insert_temp(id, state));
+    if is_scanning || state.velocity.abs() > 0.004 || state.energy > 0.004 {
+        ctx.request_repaint();
+    }
+    (state.angle, state.energy)
+}
+
+/// Векторные глифы кнопок безрамочного окна.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowGlyph {
+    Tray,
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// Рисует тонкий красный контурный глиф окна шириной 1.3 px.
+pub fn paint_window_glyph(painter: &Painter, rect: Rect, glyph: WindowGlyph, color: Color32) {
+    let stroke = Stroke::new(1.4_f32, color);
+    // Полупиксельная привязка сохраняет тонкие линии чёткими при 100% масштабе.
+    let center = pos2(rect.center().x.round() + 0.5, rect.center().y.round() + 0.5);
+    match glyph {
+        WindowGlyph::Tray => {
+            let tip = center + vec2(0.0, 0.5);
+            painter.line_segment([center + vec2(0.0, -7.0), tip], stroke);
+            painter.add(Shape::line(
+                vec![center + vec2(-4.0, -3.5), tip, center + vec2(4.0, -3.5)],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    center + vec2(-7.0, 3.0),
+                    center + vec2(-7.0, 7.0),
+                    center + vec2(7.0, 7.0),
+                    center + vec2(7.0, 3.0),
+                ],
+                stroke,
+            ));
+        }
+        WindowGlyph::Minimize => {
+            painter.line_segment([center + vec2(-6.0, 0.0), center + vec2(6.0, 0.0)], stroke);
+        }
+        WindowGlyph::Maximize => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, vec2(12.0, 12.0)),
+                CornerRadius::ZERO,
+                stroke,
+                StrokeKind::Inside,
+            );
+        }
+        WindowGlyph::Restore => {
+            for offset in [vec2(-2.0, -2.0), vec2(2.0, 2.0)] {
+                painter.rect_stroke(
+                    Rect::from_center_size(center + offset, vec2(10.0, 10.0)),
+                    CornerRadius::ZERO,
+                    stroke,
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        WindowGlyph::Close => {
+            for (start, end) in [
+                (vec2(-5.5, -5.5), vec2(5.5, 5.5)),
+                (vec2(5.5, -5.5), vec2(-5.5, 5.5)),
+            ] {
+                painter.line_segment([center + start, center + end], stroke);
+            }
+        }
+    }
+}
+
+/// Векторная иконка папки: тонкие красные линии (контур с язычком и
+/// внутренние строки документа). Никаких растровых картинок и эмодзи —
+/// масштабируется под любой размер плитки.
+pub fn paint_folder_icon(painter: &Painter, rect: Rect, color: Color32, stroke: f32) {
+    if rect.width() < 6.0 || rect.height() < 5.0 {
+        return;
+    }
+    let stroke = stroke.max(0.7);
+    let left = rect.left() + rect.width() * 0.07;
+    let right = rect.right() - rect.width() * 0.07;
+    let top = rect.top() + rect.height() * 0.10;
+    let bottom = rect.bottom() - rect.height() * 0.08;
+    let tab_right = left + rect.width() * 0.40;
+    let body_top = top + rect.height() * 0.20;
+    // Силуэт папки: язычок сверху слева переходит в корпус.
+    let outline = vec![
+        pos2(left, bottom),
+        pos2(left, top),
+        pos2(tab_right, top),
+        pos2(tab_right, body_top),
+        pos2(right, body_top),
+        pos2(right, bottom),
+        pos2(left, bottom),
+    ];
+    painter.add(Shape::line(outline, Stroke::new(stroke, color)));
+    // Внутренние строки «документа» — чуть приглушённее контура.
+    let inner = fade(color, 0.55);
+    let line_stroke = Stroke::new((stroke * 0.8).max(0.6), inner);
+    let doc_left = left + rect.width() * 0.46;
+    let doc_right = right - rect.width() * 0.16;
+    let first_y = body_top + rect.height() * 0.26;
+    painter.line_segment(
+        [pos2(doc_left, first_y), pos2(doc_right, first_y)],
+        line_stroke,
+    );
+    let second_y = first_y + rect.height() * 0.20;
+    painter.line_segment(
+        [
+            pos2(doc_left, second_y),
+            pos2(doc_right - rect.width() * 0.16, second_y),
+        ],
+        line_stroke,
     );
 }
 
