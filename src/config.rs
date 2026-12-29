@@ -135,6 +135,10 @@ fn default_sound_tab_slash() -> bool {
     false
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_sound_volume() -> f32 {
     crate::sound::DEFAULT_SOUND_VOLUME
 }
@@ -222,6 +226,9 @@ pub struct AppConfig {
     pub portable: bool,
     /// Декоративные анимации интерфейса.
     pub animations: AnimationMode,
+    /// Короткое затухающее дрожание рабочей области при смене вкладки.
+    #[serde(default = "default_true")]
+    pub screen_shake_enabled: bool,
     /// Настройки вкладки «СОРТИРОВКА → ПО ПАПКАМ»: целевые папки, синонимы и источники.
     pub organizer: OrganizerConfig,
     /// Независимые настройки вкладки «СОРТИРОВКА → РАЗБОР СВАЛКИ».
@@ -254,6 +261,7 @@ impl Default for AppConfig {
             documents: TabConfig::documents_defaults(),
             portable: false,
             animations: AnimationMode::Full,
+            screen_shake_enabled: true,
             organizer: OrganizerConfig::default(),
             smart_organizer: SmartOrganizerConfig::default(),
             tools: ToolsConfig::default(),
@@ -272,10 +280,17 @@ fn default_exclusions() -> Vec<PathBuf> {
     }
     [
         r"C:\Windows",
+        r"C:\$WINDOWS.~BT",
+        r"C:\$Windows.~WS",
+        r"C:\Windows.old",
         r"C:\Program Files",
         r"C:\Program Files (x86)",
         r"C:\ProgramData",
-        r"C:\$Recycle.Bin",
+        r"C:\System Volume Information",
+        r"C:\$RECYCLE.BIN",
+        r"C:\Recovery",
+        r"C:\Boot",
+        r"C:\PerfLogs",
     ]
     .into_iter()
     .map(PathBuf::from)
@@ -850,6 +865,21 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(restored.animations, AnimationMode::BackgroundOnly);
         assert!(restored.portable);
+        assert!(restored.screen_shake_enabled);
+    }
+
+    #[test]
+    fn screen_shake_toggle_roundtrips_and_old_configs_default_on() {
+        let config = AppConfig {
+            screen_shake_enabled: false,
+            ..AppConfig::default()
+        };
+        let restored: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert!(!restored.screen_shake_enabled);
+
+        let legacy: AppConfig = serde_json::from_str(r#"{"animations":"full"}"#).unwrap();
+        assert!(legacy.screen_shake_enabled);
     }
 
     #[test]

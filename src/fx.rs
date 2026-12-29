@@ -2,8 +2,9 @@
 //! с процедурными мягкими RGBA-текстурами, органическими брызгами и тайминги.
 
 use std::f32::consts::{PI, TAU};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use egui::emath::TSTransform;
 use egui::epaint::Vertex;
@@ -29,12 +30,21 @@ impl Vec2Rotate for Vec2 {
 /// Фирменный кроваво-красный цвет анимаций: `#E50914`.
 pub const BLOOD: Color32 = Color32::from_rgb(229, 9, 20);
 
+/// Длительность прежнего «Тройного шквала» (оставлен для эффектов карточек).
+pub const TAB_CUT_SECONDS: f32 = 0.38;
+/// Длительность чистого Cyber-Scanner перехода при смене вкладки.
+pub const SCANNER_SWEEP_SECONDS: f32 = 0.18;
+/// Длительность мягкого проявления контента новой вкладки.
+pub const TAB_CONTENT_FADE_SECONDS: f32 = 0.12;
+
 /// Длительность перехода «рассечение экрана» при старте сканирования
 /// (за это время проявляется панель прогресса).
 pub const SCAN_INTRO_SECONDS: f32 = 0.32;
 /// Полная длительность эффекта разреза при сканировании: удар клинка,
 /// разлёт капель и их плавное затухание.
 pub const SCAN_CUT_SECONDS: f32 = 1.10;
+/// Длительность оверлея «ВЫБРАНА ПАПКА ДЛЯ СКАНИРОВАНИЯ» (секунды).
+pub const FOLDER_PICK_SECONDS: f32 = 0.85;
 /// Фаза 1 — пролёт клинка по дуге (секунды от начала эффекта).
 pub const BLADE_STRIKE_SECONDS: f32 = 0.16;
 /// Сколько живёт тлеющий след разреза после пролёта клинка, секунд.
@@ -805,6 +815,41 @@ fn paint_corrupted_silhouette(
     );
 }
 
+/// Идентификатор накопленного монотонного времени фоновых анимаций.
+const WATERMARK_CLOCK_ID: &str = "vd_watermark_monotonic_clock_v1";
+/// Максимальный шаг времени за один кадр. После долгой блокировки UI
+/// модальным диалогом фаза не прыгает, а продолжает движение с того же места.
+const WATERMARK_MAX_FRAME_STEP: f32 = 0.05;
+
+#[derive(Clone, Copy)]
+struct WatermarkClock {
+    last: Instant,
+    elapsed: f32,
+}
+
+/// Непрерывные монотонные часы фоновых анимаций. Хранятся в контексте egui,
+/// поэтому не сбрасываются при выборе папки и не наследуют скачок `input.time`
+/// после закрытия системного диалога.
+fn watermark_clock(ctx: &egui::Context) -> f32 {
+    let now = Instant::now();
+    let id = egui::Id::new(WATERMARK_CLOCK_ID);
+    let mut clock = ctx.data_mut(|data| {
+        data.get_temp::<WatermarkClock>(id)
+            .unwrap_or(WatermarkClock {
+                last: now,
+                elapsed: 0.0,
+            })
+    });
+    let step = now
+        .saturating_duration_since(clock.last)
+        .as_secs_f32()
+        .min(WATERMARK_MAX_FRAME_STEP);
+    clock.elapsed += step;
+    clock.last = now;
+    ctx.data_mut(|data| data.insert_temp(id, clock));
+    clock.elapsed
+}
+
 /// Тематический водяной знак рабочей области: 14 крупных медленно дрейфующих
 /// силуэтов с прозрачностью 0.025–0.055. В режиме `AnimationMode::Off`
 /// силуэты статичны и рисуются с прозрачностью 0.03. Вызывается до контента
@@ -815,11 +860,10 @@ pub fn draw_tab_watermark_bg(ui: &Ui, tab_kind: TabKind, anim_mode: AnimationMod
         return;
     }
     let animated = anim_mode != AnimationMode::Off;
-    let time = if animated {
-        ui.input(|input| input.time) as f32
-    } else {
-        0.0
-    };
+    // Часы обновляются всегда, чтобы выключение и включение анимаций не
+    // сбрасывало фазу фоновых силуэтов.
+    let clock = watermark_clock(ui.ctx());
+    let time = if animated { clock } else { 0.0 };
     let painter = ui.painter().with_clip_rect(rect);
     for index in 0..WATERMARK_COUNT {
         let fx_pos = ((index * 37 + 11) % 97) as f32 / 97.0;
@@ -895,6 +939,13 @@ pub fn ease_out_expo(value: f32) -> f32 {
     } else {
         1.0 - (2.0_f32).powf(-10.0 * t)
     }
+}
+
+/// `ease-out-quint`: стремительный старт и мягкое торможение для перехода
+/// вкладок за `TAB_CUT_SECONDS`.
+pub fn ease_out_quint(value: f32) -> f32 {
+    let t = value.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(5)
 }
 
 fn ease_in_out_cubic(value: f32) -> f32 {
@@ -1183,6 +1234,27 @@ pub fn next_cut_seed() -> u32 {
     let counter = CUT_SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
     scramble(
         (nanos as u32) ^ ((nanos >> 32) as u32).rotate_left(13) ^ counter.wrapping_mul(0x9E37_79B9),
+    )
+}
+
+/// Seed перехода вкладок: смешивает счётчик переходов, ID старой и новой
+/// вкладки и наносекунды текущего времени. Каждый клик получает новый
+/// неповторяющийся рисунок разреза.
+pub fn next_tab_cut_seed(transition_counter: u64, from_tab: u32, to_tab: u32) -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let counter = CUT_SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let transition = transition_counter as u32;
+    scramble(
+        (nanos as u32).rotate_left(7)
+            ^ ((nanos >> 32) as u32).rotate_left(19)
+            ^ transition.wrapping_mul(0x9E37_79B9)
+            ^ transition.rotate_right(17).wrapping_mul(0x85EB_CA6B)
+            ^ from_tab.wrapping_mul(0xC2B2_AE35)
+            ^ to_tab.wrapping_mul(0x27D4_EB2F)
+            ^ counter.wrapping_mul(0x1656_67B1),
     )
 }
 
@@ -1859,6 +1931,121 @@ pub fn impact_shake(elapsed: f32) -> Vec2 {
     (dir / norm) * amplitude
 }
 
+/// Длительность лёгкого импульса рабочей области при смене вкладки.
+pub const TAB_SHAKE_SECONDS: f32 = 0.10;
+
+/// Мягкая отдача CentralPanel при запуске сканера: не более 2 px, с плавным
+/// затуханием ровно к 0.10 с. Направление детерминировано seed перехода.
+pub fn tab_impact_shake(elapsed: f32, seed: u32) -> Vec2 {
+    if !(0.0..TAB_SHAKE_SECONDS).contains(&elapsed) {
+        return Vec2::ZERO;
+    }
+    let p = (elapsed / TAB_SHAKE_SECONDS).clamp(0.0, 1.0);
+    let mut rng = CutRng::new(seed ^ 0x7A8B_9C0D);
+    let angle = rng.range(0.0, TAU);
+    let dir = vec2(angle.cos(), angle.sin());
+    let decay = (1.0 - p).powi(2);
+    let wobble = 0.78 + 0.22 * (p * TAU * 1.5).cos();
+    dir * (2.0 * decay * wobble)
+}
+
+/// Вертикальная координата лазерной линии в момент `elapsed`.
+/// `None` за пределами 0.18-секундного окна: после него эффект не существует.
+pub fn scanner_sweep_y(rect: Rect, elapsed: f32) -> Option<f32> {
+    if !(0.0..SCANNER_SWEEP_SECONDS).contains(&elapsed) {
+        return None;
+    }
+    let progress = ease_out_cubic(elapsed / SCANNER_SWEEP_SECONDS);
+    Some(rect.top() + rect.height() * progress)
+}
+
+/// Непрозрачность затемняющей вуали, которая проявляет контент новой вкладки
+/// за 0.12 с. После этого значения вуаль не рисуется вовсе.
+pub fn tab_content_fade_alpha(elapsed: f32) -> f32 {
+    if !(0.0..TAB_CONTENT_FADE_SECONDS).contains(&elapsed) {
+        return 0.0;
+    }
+    (1.0 - ease_out_cubic(elapsed / TAB_CONTENT_FADE_SECONDS)) * 0.36
+}
+
+/// Чистый Cyber-Scanner: тонкая алая линия проходит CentralPanel сверху вниз,
+/// оставляя за собой короткий градиентный след и боковые засечки. Широких
+/// треугольников, брызг и лент здесь нет. Вне окна 0.18 с не рисует ничего.
+pub fn paint_cyber_scanner(painter: &Painter, rect: Rect, elapsed: f32) {
+    let Some(y) = scanner_sweep_y(rect, elapsed) else {
+        return;
+    };
+    let clip = rect.intersect(painter.clip_rect());
+    if clip.width() <= 2.0 || clip.height() <= 2.0 {
+        return;
+    }
+    let painter = painter.with_clip_rect(clip);
+    let fade = tab_content_fade_alpha(elapsed);
+    if fade > 0.0 {
+        painter.rect_filled(
+            clip,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(11, 11, 13, (fade * 255.0).round() as u8),
+        );
+    }
+    // Шесть полос по 3 px образуют 18-пиксельный шлейф с alpha 7…45.
+    for layer in 0..6 {
+        let bottom = y - layer as f32 * 3.0;
+        let top = bottom - 3.0;
+        if bottom <= clip.top() {
+            continue;
+        }
+        let band = Rect::from_min_max(
+            pos2(clip.left(), top.max(clip.top())),
+            pos2(clip.right(), bottom.min(clip.bottom())),
+        );
+        if band.height() > 0.0 {
+            let alpha = ((layer as f32 + 1.0) / 6.0 * 45.0).round() as u8;
+            painter.rect_filled(
+                band,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(245, 34, 52, alpha),
+            );
+        }
+    }
+    let beam = Rect::from_min_max(pos2(clip.left(), y - 0.75), pos2(clip.right(), y + 0.75));
+    painter.rect_filled(
+        beam,
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(245, 34, 52, 255),
+    );
+    let tick_stroke = Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(245, 34, 52, 255));
+    for x in [clip.left() + 0.75, clip.right() - 0.75] {
+        painter.line_segment([pos2(x, y - 2.0), pos2(x, y + 2.0)], tick_stroke);
+    }
+}
+
+/// Сдвигает только уже нарисованные шейпы CentralPanel: верхняя шапка и
+/// боковые панели остаются неподвижными. После исчезновения импульса
+/// трансформация не применяется вовсе, поэтому idle-нагрузки нет.
+pub fn apply_tab_content_shake(ctx: &egui::Context, central: Rect, elapsed: f32, seed: u32) {
+    let offset = tab_impact_shake(elapsed, seed);
+    if offset.length_sq() < 0.0004 {
+        return;
+    }
+    ctx.graphics_mut(|layers| {
+        let Some(list) = layers.get_mut(LayerId::background()) else {
+            return;
+        };
+        let targets: Vec<usize> = list
+            .all_entries()
+            .enumerate()
+            .filter(|(_, clipped)| central.contains(clipped.clip_rect.center()))
+            .map(|(index, _)| index)
+            .collect();
+        for index in targets {
+            list.mutate_shape(egui::layers::ShapeIdx(index), |clipped| {
+                clipped.shape.translate(offset);
+            });
+        }
+    });
+}
+
 /// Сдвигает уже нарисованные фигуры фонового слоя на кадр удара. Трансформация
 /// действует только на этот кадр и не меняет вёрстку или логику интерфейса.
 fn apply_content_shake(painter: &Painter, rect: Rect, elapsed: f32) {
@@ -2342,6 +2529,18 @@ pub fn paint_scan_cut(painter: &Painter, rect: Rect, elapsed: f32, seed: u32) {
     apply_content_shake(painter, rect, local);
 }
 
+/// Прежний чистый лазерный разрез вкладок, сохранённый для мгновенного
+/// отката переключателем `REALISTIC_BLOOD_SLASH`. Вся прежняя анимация
+/// сжимается ровно в `TAB_CUT_SECONDS`, поэтому тайминги вкладок не меняются.
+#[allow(dead_code)]
+pub fn draw_tab_cut_classic(painter: &Painter, rect: Rect, elapsed: f32, seed: u32) {
+    if !(0.0..TAB_CUT_SECONDS).contains(&elapsed) {
+        return;
+    }
+    let classic_elapsed = elapsed / TAB_CUT_SECONDS * SCAN_CUT_SECONDS;
+    paint_scan_cut(painter, rect, classic_elapsed, seed);
+}
+
 /// Короткий зацикленный разрез для маленьких иконок: только дуга-росчерк
 /// и параллельные микро-росчерки, без шрама и пула брызг. Геометрия
 /// детерминирована прямоугольником, поэтому иконка не мерцает между кадрами.
@@ -2727,6 +2926,286 @@ pub fn paint_window_glyph(painter: &Painter, rect: Rect, glyph: WindowGlyph, col
             }
         }
     }
+}
+
+/// Оверлей подтверждения выбора папки: тонкое тёмное стекло с угловыми
+/// ретикулами, папка-хайрлайн 56 × 42 px, имя выбранной папки и
+/// микро-подпись «ПАПКА ВЫБРАНА». Живёт 0.85 с по монотонному `Instant`,
+/// запущенному уже после возврата системного диалога.
+#[derive(Clone, Debug)]
+pub struct FolderPickAnimation {
+    pub started: Instant,
+    pub folder: PathBuf,
+}
+
+impl FolderPickAnimation {
+    pub fn new(folder: PathBuf, started: Instant) -> Self {
+        Self { started, folder }
+    }
+
+    /// Монотонное время с момента возврата `pick_folder`.
+    pub fn elapsed(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.elapsed() < FOLDER_PICK_SECONDS
+    }
+
+    /// Огибающая прозрачности: мягкий ease-in 0.00–0.16 с, короткий пик
+    /// 0.16–0.32 с и длинное шелковистое затухание 0.32–0.85 с.
+    fn envelope(elapsed: f32) -> f32 {
+        smoothstep(0.0, 0.16, elapsed) * (1.0 - smoothstep(0.32, FOLDER_PICK_SECONDS, elapsed))
+    }
+
+    /// Дополнительный всплеск на вершине пика: подсвечивает кромку папки и
+    /// ретикулы, не утяжеляя заливку.
+    fn peak(elapsed: f32) -> f32 {
+        smoothstep(0.09, 0.17, elapsed) * (1.0 - smoothstep(0.21, 0.34, elapsed))
+    }
+
+    /// Имя папки; для корней диска (без `file_name`) — полный путь.
+    fn folder_name(&self) -> String {
+        self.folder
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| self.folder.display().to_string())
+    }
+
+    /// Размер подложки-пилюли в пределах рабочей области.
+    pub fn panel_size(workspace: Rect) -> Vec2 {
+        vec2((workspace.width() - 48.0).clamp(300.0, 420.0), 180.0)
+    }
+
+    pub fn paint(&self, painter: &Painter, panel: Rect) {
+        let elapsed = self.elapsed();
+        let alpha = Self::envelope(elapsed);
+        if alpha <= 0.002 {
+            return;
+        }
+        let center = panel.center();
+        let flash = Self::peak(elapsed);
+        let glow_color = Color32::from_rgb(150, 18, 28);
+        let folder_red = Color32::from_rgb(215, 38, 52);
+
+        // Сдержанное свечение: несколько едва заметных расширений подложки.
+        for layer in 0..3 {
+            let expand = 3.0 + layer as f32 * 5.0;
+            let glow = alpha * (0.050 - layer as f32 * 0.013) * (0.65 + 0.35 * flash);
+            painter.rect_filled(
+                panel.expand(expand),
+                CornerRadius::same(7 + layer * 3),
+                fade(glow_color, glow),
+            );
+        }
+        // Тонкое тёмное стекло без плотной заливки и тяжёлой рамки.
+        let glass_alpha = (alpha * 150.0).round() as u8;
+        painter.rect_filled(
+            panel,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(10, 11, 15, glass_alpha),
+        );
+        // Угловые ретикулы: только четыре уголка, штрих ровно 1.0 px.
+        paint_pick_reticle(
+            painter,
+            panel,
+            fade(folder_red, alpha * (0.60 + 0.30 * flash)),
+        );
+
+        // Мягкий ореол за иконкой и деликатный контур папки 56 × 42 px.
+        let icon_center = pos2(center.x, panel.top() + 60.0);
+        for layer in 0..2 {
+            let radius = 32.0 + layer as f32 * 12.0;
+            let glow = alpha * (0.055 - layer as f32 * 0.022) * (0.65 + 0.35 * flash);
+            painter.circle_filled(icon_center, radius, fade(glow_color, glow));
+        }
+        paint_pick_folder_outline(
+            painter,
+            icon_center,
+            fade(folder_red, alpha * (0.82 + 0.18 * flash)),
+        );
+
+        // Чистое имя выбранной папки непосредственно под иконкой.
+        let name_font = FontId::proportional(22.0);
+        let name = truncate_to_width(
+            painter,
+            &self.folder_name(),
+            name_font.clone(),
+            panel.width() - 64.0,
+        );
+        painter.text(
+            pos2(center.x, panel.top() + 108.0),
+            Align2::CENTER_CENTER,
+            &name,
+            name_font,
+            fade(Color32::from_rgb(234, 234, 240), alpha),
+        );
+
+        // Микро-подпись с увеличенным межбуквенным интервалом.
+        paint_tracked_centered_text(
+            painter,
+            center.x,
+            panel.top() + 134.0,
+            "ПАПКА ВЫБРАНА",
+            FontId::proportional(9.5),
+            fade(
+                Color32::from_rgb(170, 92, 103),
+                alpha * (0.82 + 0.18 * flash),
+            ),
+            1.6,
+        );
+    }
+}
+
+/// Четыре угловых ретикула-скобки толщиной 1.0 px по периметру подложки.
+fn paint_pick_reticle(painter: &Painter, panel: Rect, color: Color32) {
+    let rect = panel.shrink(1.0);
+    let arm = 13.0;
+    let stroke = Stroke::new(1.0_f32, color);
+    for (corner, sx, sy) in [
+        (rect.left_top(), 1.0_f32, 1.0_f32),
+        (rect.right_top(), -1.0, 1.0),
+        (rect.left_bottom(), 1.0, -1.0),
+        (rect.right_bottom(), -1.0, -1.0),
+    ] {
+        painter.line_segment([corner, corner + vec2(arm * sx, 0.0)], stroke);
+        painter.line_segment([corner, corner + vec2(0.0, arm * sy)], stroke);
+    }
+}
+
+/// Текст с трекингом, отцентрированный по горизонтали относительно `center_x`.
+fn paint_tracked_centered_text(
+    painter: &Painter,
+    center_x: f32,
+    center_y: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    tracking: f32,
+) {
+    let galleys: Vec<_> = text
+        .chars()
+        .map(|ch| painter.layout_no_wrap(ch.to_string(), font.clone(), color))
+        .collect();
+    let glyphs = galleys.len();
+    if glyphs == 0 {
+        return;
+    }
+    let total: f32 = galleys.iter().map(|galley| galley.size().x).sum::<f32>()
+        + tracking * glyphs.saturating_sub(1) as f32;
+    let mut x = center_x - total * 0.5;
+    for galley in galleys {
+        let width = galley.size().x;
+        let height = galley.size().y;
+        painter.galley(pos2(x, center_y - height * 0.5), galley, color);
+        x += width + tracking;
+    }
+}
+
+/// Хайрлайн-папка 56 × 42 px: двойной контур язычка и тонкие линии листа.
+fn paint_pick_folder_outline(painter: &Painter, center: Pos2, color: Color32) {
+    let width = 56.0;
+    let height = 42.0;
+    let left = center.x - width * 0.5;
+    let right = center.x + width * 0.5;
+    let top = center.y - height * 0.5;
+    let bottom = top + height;
+    let tab_right = left + 22.0;
+    let body_top = top + 9.0;
+    let outline = vec![
+        pos2(left, bottom),
+        pos2(left, top + 4.0),
+        pos2(left + 4.0, top),
+        pos2(tab_right - 2.0, top),
+        pos2(tab_right + 2.0, top + 4.0),
+        pos2(tab_right + 2.0, body_top),
+        pos2(right - 4.0, body_top),
+        pos2(right, body_top + 4.0),
+        pos2(right, bottom),
+        pos2(left, bottom),
+    ];
+    painter.add(Shape::line(outline, Stroke::new(1.0_f32, color)));
+
+    // Двойная линия язычка: параллельный внутренний контур.
+    painter.add(Shape::line(
+        vec![
+            pos2(left + 4.5, top + 2.6),
+            pos2(tab_right - 1.8, top + 2.6),
+            pos2(tab_right + 0.2, top + 4.8),
+            pos2(tab_right + 0.2, body_top - 1.2),
+        ],
+        Stroke::new(0.9_f32, fade(color, 0.72)),
+    ));
+    // Тонкая передняя кромка корпуса.
+    painter.line_segment(
+        [
+            pos2(left + 4.0, body_top + 2.8),
+            pos2(right - 4.0, body_top + 2.8),
+        ],
+        Stroke::new(0.8_f32, fade(color, 0.55)),
+    );
+
+    // Едва заметные строки внутреннего листа.
+    let sheet = Stroke::new(0.9_f32, fade(color, 0.50));
+    let sheet_left = center.x - 9.0;
+    let first_line = body_top + 11.0;
+    painter.line_segment(
+        [
+            pos2(sheet_left, first_line),
+            pos2(center.x + 12.0, first_line),
+        ],
+        sheet,
+    );
+    painter.line_segment(
+        [
+            pos2(sheet_left, first_line + 6.0),
+            pos2(sheet_left + 15.0, first_line + 6.0),
+        ],
+        sheet,
+    );
+    painter.line_segment(
+        [
+            pos2(sheet_left, first_line + 12.0),
+            pos2(sheet_left + 20.0, first_line + 12.0),
+        ],
+        sheet,
+    );
+    painter.line_segment(
+        [
+            pos2(sheet_left, first_line),
+            pos2(sheet_left, first_line + 12.0),
+        ],
+        Stroke::new(0.8_f32, fade(color, 0.38)),
+    );
+}
+
+/// Обрезает строку по фактической ширине шрифта, добавляя многоточие.
+fn truncate_to_width(painter: &Painter, text: &str, font: FontId, max_width: f32) -> String {
+    if painter
+        .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
+        .size()
+        .x
+        <= max_width
+    {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut end = chars.len();
+    while end > 1 {
+        end -= 1;
+        let mut candidate: String = chars[..end].iter().collect();
+        candidate.push('…');
+        if painter
+            .layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= max_width
+        {
+            return candidate;
+        }
+    }
+    "…".to_owned()
 }
 
 /// Векторная иконка папки: тонкие красные линии (контур с язычком и
@@ -4556,6 +5035,56 @@ mod tests {
         let late = impact_shake(0.19).length();
         assert!(early > 2.5, "early shake {early}");
         assert!(late > 0.0 && late < 1.6, "late shake {late}");
+    }
+
+    #[test]
+    fn tab_shake_is_short_bounded_and_dies_at_both_ends() {
+        assert!((TAB_SHAKE_SECONDS - 0.10).abs() < 0.001);
+        for seed in [1_u32, 0x51A7_C0DE, 0xDEAD_BEEF] {
+            assert_eq!(tab_impact_shake(-0.01, seed), Vec2::ZERO);
+            assert_eq!(tab_impact_shake(TAB_SHAKE_SECONDS, seed), Vec2::ZERO);
+            assert_eq!(tab_impact_shake(TAB_SHAKE_SECONDS + 0.01, seed), Vec2::ZERO);
+            let mut peak = 0.0_f32;
+            for step in 0..=76 {
+                let elapsed = TAB_SHAKE_SECONDS * step as f32 / 76.0;
+                let offset = tab_impact_shake(elapsed, seed);
+                assert!(
+                    offset.length() <= 2.001,
+                    "tab shake too strong at {elapsed}"
+                );
+                peak = peak.max(offset.length());
+            }
+            assert!(peak > 1.5, "tab shake never became visible: {peak}");
+            // Импульс стартует на первом кадре и гаснет к 0.10 с.
+            assert!(tab_impact_shake(0.0, seed).length() > 1.9);
+            assert!(tab_impact_shake(0.09, seed).length() < 0.1);
+        }
+    }
+
+    #[test]
+    fn cyber_scanner_is_018_seconds_and_content_fades_in_012() {
+        assert!((SCANNER_SWEEP_SECONDS - 0.18).abs() < 0.0001);
+        assert!((TAB_CONTENT_FADE_SECONDS - 0.12).abs() < 0.0001);
+        let rect = Rect::from_min_size(pos2(0.0, 20.0), vec2(640.0, 360.0));
+        assert_eq!(scanner_sweep_y(rect, -0.01), None);
+        assert_eq!(scanner_sweep_y(rect, SCANNER_SWEEP_SECONDS), None);
+        let mut previous = f32::NEG_INFINITY;
+        for step in 0..18 {
+            let elapsed = SCANNER_SWEEP_SECONDS * step as f32 / 18.0;
+            let y = scanner_sweep_y(rect, elapsed).expect("scanner must be active inside window");
+            assert!(y + 0.0001 >= previous);
+            previous = y;
+        }
+        assert!((scanner_sweep_y(rect, 0.0).unwrap() - rect.top()).abs() < 0.001);
+        assert!(scanner_sweep_y(rect, 0.05).unwrap() > rect.center().y);
+        assert!(
+            scanner_sweep_y(rect, SCANNER_SWEEP_SECONDS * 0.5).unwrap()
+                > rect.top() + rect.height() * 0.87
+        );
+        assert!(tab_content_fade_alpha(0.0) > 0.3);
+        assert!(tab_content_fade_alpha(0.06) < tab_content_fade_alpha(0.01));
+        assert_eq!(tab_content_fade_alpha(TAB_CONTENT_FADE_SECONDS), 0.0);
+        assert_eq!(tab_content_fade_alpha(SCANNER_SWEEP_SECONDS), 0.0);
     }
 
     #[test]

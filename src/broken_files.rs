@@ -11,6 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -34,6 +35,13 @@ const APP_DATA_MARKERS: &[&str] = &[
     "ProgramData",
     "AppData",
     "node_modules",
+    "Windows",
+    "Program Files",
+    "Program Files (x86)",
+    "Games",
+    ".git",
+    "cache",
+    "temp",
 ];
 
 const ZERO_PROBE_BYTES: usize = 4 * 1024;
@@ -163,6 +171,111 @@ impl BrokenScanProgress {
     }
 }
 
+/// Живая телеметрия сканирования, общая для фонового потока и GUI.
+///
+/// Фаза 1 — быстрый подсчёт кандидатов (`is_counting == true`), фаза 2 —
+/// проверка целостности. Счётчики атомарные, путь и время старта защищены
+/// короткими блокировками.
+#[derive(Debug, Default)]
+pub struct BrokenScanTelemetry {
+    is_counting: AtomicBool,
+    total_files: AtomicUsize,
+    counted_files: AtomicUsize,
+    processed_files: AtomicUsize,
+    found_files: AtomicUsize,
+    current_path: Mutex<String>,
+    scan_started_at: Mutex<Option<Instant>>,
+    entries: Mutex<Vec<BrokenFileEntry>>,
+}
+
+/// Снимок живой телеметрии для отрисовки в GUI.
+#[derive(Debug, Clone, Default)]
+pub struct BrokenScanTelemetrySnapshot {
+    pub is_counting: bool,
+    pub total_files: usize,
+    pub counted_files: usize,
+    pub processed_files: usize,
+    pub found_files: usize,
+    pub current_path: String,
+    pub scan_started_at: Option<Instant>,
+    /// Уже найденные битые файлы в порядке обнаружения (для живого списка).
+    pub entries: Vec<BrokenFileEntry>,
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl BrokenScanTelemetry {
+    /// Сбрасывает телеметрию и включает фазу быстрого подсчёта кандидатов.
+    pub fn start_counting(&self) {
+        self.total_files.store(0, Ordering::Relaxed);
+        self.counted_files.store(0, Ordering::Relaxed);
+        self.processed_files.store(0, Ordering::Relaxed);
+        self.found_files.store(0, Ordering::Relaxed);
+        lock_unpoisoned(&self.current_path).clear();
+        *lock_unpoisoned(&self.scan_started_at) = None;
+        lock_unpoisoned(&self.entries).clear();
+        self.is_counting.store(true, Ordering::SeqCst);
+    }
+
+    /// Включает фазу проверки целостности и фиксирует момент её старта.
+    fn begin_verification(&self, total_files: usize) {
+        self.total_files.store(total_files, Ordering::Relaxed);
+        self.processed_files.store(0, Ordering::Relaxed);
+        self.found_files.store(0, Ordering::Relaxed);
+        lock_unpoisoned(&self.current_path).clear();
+        *lock_unpoisoned(&self.scan_started_at) = Some(Instant::now());
+        lock_unpoisoned(&self.entries).clear();
+        self.is_counting.store(false, Ordering::SeqCst);
+    }
+
+    fn record_candidate(&self) {
+        self.counted_files.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn set_current_path(&self, path: &Path) {
+        let mut current = lock_unpoisoned(&self.current_path);
+        current.clear();
+        current.push_str(&path.to_string_lossy());
+    }
+
+    fn record_processed(&self) -> usize {
+        self.processed_files.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn record_found(&self, entry: &BrokenFileEntry) {
+        self.found_files.fetch_add(1, Ordering::Relaxed);
+        lock_unpoisoned(&self.entries).push(entry.clone());
+    }
+
+    /// Количество файлов, уже проверенных в фазе 2.
+    pub fn processed_files(&self) -> usize {
+        self.processed_files.load(Ordering::Relaxed)
+    }
+
+    /// Количество уже обнаруженных битых файлов.
+    pub fn found_files(&self) -> usize {
+        self.found_files.load(Ordering::Relaxed)
+    }
+
+    /// Итоговый снимок для GUI: счётчики, путь, время старта и живые находки.
+    pub fn snapshot(&self) -> BrokenScanTelemetrySnapshot {
+        BrokenScanTelemetrySnapshot {
+            is_counting: self.is_counting.load(Ordering::SeqCst),
+            total_files: self.total_files.load(Ordering::Relaxed),
+            counted_files: self.counted_files.load(Ordering::Relaxed),
+            processed_files: self.processed_files.load(Ordering::Relaxed),
+            found_files: self.found_files.load(Ordering::Relaxed),
+            current_path: lock_unpoisoned(&self.current_path).clone(),
+            scan_started_at: *lock_unpoisoned(&self.scan_started_at),
+            entries: lock_unpoisoned(&self.entries).clone(),
+        }
+    }
+}
+
 /// Типичные каталоги программ, игр и ресурсов ПО: такие файлы исключаются
 /// из выбора по умолчанию, чтобы случайно не унести текстуры и ассеты.
 pub fn is_app_data_path(path: &Path) -> bool {
@@ -187,6 +300,32 @@ pub struct BrokenFileEntry {
     /// Файл лежит в типичной папке ПО/игры; по умолчанию не выбран.
     #[serde(default)]
     pub is_app_data: bool,
+    /// Файл относится к системе, установленному ПО, игре или служебному
+    /// кэшу. Вместе с файлами нулевого размера не отмечается по умолчанию.
+    #[serde(default)]
+    pub is_system_or_app: bool,
+}
+
+impl BrokenFileEntry {
+    /// Технический файл: ресурс ПО/игры, системный/служебный путь либо
+    /// пустой файл-заглушка. Такие файлы требуют ручной проверки.
+    pub fn is_technical(&self) -> bool {
+        self.is_system_or_app || self.is_app_data || self.size == 0
+    }
+
+    /// Нулевое содержимое: пустой файл или файл, забитый нулями.
+    pub fn is_zero_content(&self) -> bool {
+        self.size == 0
+            || matches!(
+                self.category,
+                BrokenCategory::Empty | BrokenCategory::NullFilled
+            )
+    }
+
+    /// Личный файл пользователя (не системный/ПО и не пустой).
+    pub fn is_user_file(&self) -> bool {
+        !self.is_system_or_app && !self.is_app_data && self.size > 0
+    }
 }
 
 /// Набор проверяемых типов файлов и имя папки карантина.
@@ -324,7 +463,11 @@ fn collect_candidates(
     cancel: &AtomicBool,
     outcome: &mut BrokenScanOutcome,
     candidates: &mut Vec<(PathBuf, u64)>,
+    telemetry: &BrokenScanTelemetry,
 ) {
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
     let Ok(metadata) = fs::symlink_metadata(root) else {
         outcome.errors += 1;
         return;
@@ -339,6 +482,7 @@ fn collect_candidates(
             .map(str::to_ascii_lowercase);
         if options.candidate(extension.as_deref()) {
             candidates.push((root.to_path_buf(), metadata.len()));
+            telemetry.record_candidate();
         }
         return;
     }
@@ -387,6 +531,7 @@ fn collect_candidates(
                 cancel,
                 outcome,
                 candidates,
+                telemetry,
             );
         } else if file_type.is_file() {
             let extension = path
@@ -397,7 +542,10 @@ fn collect_candidates(
                 continue;
             }
             match entry.metadata() {
-                Ok(metadata) if metadata.is_file() => candidates.push((path, metadata.len())),
+                Ok(metadata) if metadata.is_file() => {
+                    candidates.push((path, metadata.len()));
+                    telemetry.record_candidate();
+                }
                 Ok(_) => {}
                 Err(_) => outcome.errors += 1,
             }
@@ -409,17 +557,46 @@ fn collect_candidates(
 ///
 /// `progress(checked, total)` вызывается из рабочих потоков rayon после
 /// проверки каждого файла-кандидата (callback должен быть потокобезопасным).
+/// Функция сохранена для совместимости; GUI использует
+/// [`scan_broken_files_with_telemetry`].
+#[allow(dead_code)]
 pub fn scan_broken_files(
     roots: &[PathBuf],
     options: &BrokenScanOptions,
     cancel: &AtomicBool,
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> BrokenScanOutcome {
+    let telemetry = BrokenScanTelemetry::default();
+    scan_broken_files_impl(roots, options, cancel, &telemetry, Some(progress))
+}
+
+/// То же сканирование, но с живой телеметрией для GUI: быстрый подсчёт
+/// кандидатов, текущий путь, скорость/ETA и поток найденных файлов.
+pub fn scan_broken_files_with_telemetry(
+    roots: &[PathBuf],
+    options: &BrokenScanOptions,
+    cancel: &AtomicBool,
+    telemetry: &BrokenScanTelemetry,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> BrokenScanOutcome {
+    scan_broken_files_impl(roots, options, cancel, telemetry, Some(progress))
+}
+
+fn scan_broken_files_impl(
+    roots: &[PathBuf],
+    options: &BrokenScanOptions,
+    cancel: &AtomicBool,
+    telemetry: &BrokenScanTelemetry,
+    progress: Option<&(dyn Fn(usize, usize) + Sync)>,
+) -> BrokenScanOutcome {
     let started = Instant::now();
     let mut outcome = BrokenScanOutcome::default();
+    telemetry.start_counting();
     let quarantine_folder = validate_quarantine_folder(&options.quarantine_folder)
         .unwrap_or_else(|_| DEFAULT_QUARANTINE_FOLDER.to_string());
     let mut candidates: Vec<(PathBuf, u64)> = Vec::new();
+    // Фаза 1: быстрый обход без декодирования содержимого. Уже здесь
+    // `counted_files` обновляется на каждом кандидате для мгновенной реакции UI.
     for root in roots {
         if cancel.load(Ordering::Relaxed) {
             outcome.cancelled = true;
@@ -432,44 +609,59 @@ pub fn scan_broken_files(
             cancel,
             &mut outcome,
             &mut candidates,
+            telemetry,
         );
     }
     if cancel.load(Ordering::Relaxed) {
         outcome.cancelled = true;
     }
-    if !outcome.cancelled {
-        let total = candidates.len();
-        let checked = AtomicUsize::new(0);
-        let mut entries: Vec<BrokenFileEntry> = candidates
-            .par_iter()
-            .filter_map(|(path, size)| {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let finding = inspect_file_with_size(path, *size, options);
-                let done = checked.fetch_add(1, Ordering::Relaxed) + 1;
-                progress(done, total);
-                finding.map(|(category, reason)| {
-                    let is_app_data = is_app_data_path(path);
-                    BrokenFileEntry {
-                        path: path.clone(),
-                        size: *size,
-                        category,
-                        reason: reason.to_string(),
-                        selected: !is_app_data,
-                        is_app_data,
-                    }
-                })
-            })
-            .collect();
-        if cancel.load(Ordering::Relaxed) {
-            outcome.cancelled = true;
-        }
-        entries.sort_by(|left, right| left.path.cmp(&right.path));
-        outcome.total_candidates = total;
-        outcome.scanned_files = checked.load(Ordering::Relaxed);
-        outcome.entries = entries;
+    if outcome.cancelled {
+        // Частичный список кандидатов не является полным `total_files`.
+        outcome.elapsed_ms = started.elapsed().as_millis();
+        return outcome;
     }
+    let total = candidates.len();
+    // Фаза 2: проверка целостности. Момент старта фиксируется ровно здесь,
+    // чтобы скорость и ETA не включали время предварительного подсчёта.
+    telemetry.begin_verification(total);
+    let mut entries: Vec<BrokenFileEntry> = candidates
+        .par_iter()
+        .filter_map(|(path, size)| {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            telemetry.set_current_path(path);
+            let finding = inspect_file_with_size(path, *size, options);
+            let done = telemetry.record_processed();
+            if let Some(progress) = progress {
+                progress(done, total);
+            }
+            finding.map(|(category, reason)| {
+                let is_app_data = is_app_data_path(path);
+                let is_system_or_app = is_app_data;
+                let entry = BrokenFileEntry {
+                    path: path.clone(),
+                    size: *size,
+                    category,
+                    reason: reason.to_string(),
+                    // Безопасный выбор по умолчанию: только личные файлы
+                    // пользователя. Системные/ПО и пустые 0 Б — не отмечены.
+                    selected: !is_system_or_app && *size > 0,
+                    is_app_data,
+                    is_system_or_app,
+                };
+                telemetry.record_found(&entry);
+                entry
+            })
+        })
+        .collect();
+    if cancel.load(Ordering::Relaxed) {
+        outcome.cancelled = true;
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    outcome.total_candidates = total;
+    outcome.scanned_files = telemetry.processed_files();
+    outcome.entries = entries;
     outcome.elapsed_ms = started.elapsed().as_millis();
     outcome
 }
@@ -985,6 +1177,14 @@ pub fn move_selected_with_mode_at(
             continue;
         }
         if mode == BrokenActionMode::MoveToRecycleBin {
+            // Снимаем атрибут READONLY до обращения к Корзине, иначе
+            // Windows может отклонить перемещение защищённого файла.
+            if let Err(error) = crate::removal::clear_readonly_for_removal(&entry.path) {
+                outcome
+                    .errors
+                    .push(format!("{}: {error}", entry.path.display()));
+                continue;
+            }
             match crate::removal::recycle_empty_directory(&entry.path) {
                 Ok(()) => {
                     outcome.removed_paths.push(entry.path.clone());
@@ -1208,6 +1408,7 @@ mod tests {
             reason: "тест".to_string(),
             selected: true,
             is_app_data,
+            is_system_or_app: is_app_data,
         }
     }
 

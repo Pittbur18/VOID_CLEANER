@@ -731,6 +731,19 @@ fn start_media_scan(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &eg
     if state.scanning || state.deleting {
         return;
     }
+    // Ручная папка важнее дисков: снимаем диски, чтобы normalize_folders
+    // не «поглотил» выбранную папку родительским диском.
+    if state
+        .config
+        .folders
+        .iter()
+        .any(|folder| !config::is_drive_root(folder))
+    {
+        state
+            .config
+            .folders
+            .retain(|folder| !config::is_drive_root(folder));
+    }
     normalize_media_config(&mut state.config, state.kind);
     if state.config.folders.is_empty() {
         set_media_status(
@@ -787,7 +800,7 @@ fn start_media_scan(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &eg
     let kind = state.kind;
     // В фоновый обход передаём источники именно этой вкладки (ФОТО, МУЗЫКА
     // или ДОКУМЕНТЫ): плитки дисков и добавленные папки из «Источников».
-    let roots = state.config.folders.clone();
+    let roots = effective_scan_roots(&state.config.folders);
     let exclusions = state.config.exclusions.clone();
     let extensions = state.config.extensions.clone();
     let min_bytes = min_size_bytes(state.config.min_size_kb / 1024.0);
@@ -1303,10 +1316,12 @@ fn show_media_settings(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: 
                     });
 
                     let exclusions_count = state.config.exclusions.len();
-                    config_card_icon(
+                    config_accordion_icon(
                         ui,
                         Some(CardIcon::Exclusions),
                         &format!("ИСКЛЮЧЕНИЯ ({exclusions_count})"),
+                        &format!("md_exclusions_{}", kind.cache_key()),
+                        true,
                         |ui| {
                             let exclusions = state.config.exclusions.clone();
                             let mut remove_exclusion: Option<usize> = None;
@@ -1579,6 +1594,15 @@ fn media_mode_label(kind: MediaKind, mode: SearchMode) -> &'static str {
     }
 }
 
+fn media_charts_title(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Video => "ВИДЕО",
+        MediaKind::Photo => "ФОТО",
+        MediaKind::Music => "МУЗЫКА",
+        MediaKind::Documents => "ДОКУМЕНТЫ",
+    }
+}
+
 fn media_algorithm_label(kind: MediaKind, mode: SearchMode) -> &'static str {
     match (kind, mode) {
         (_, SearchMode::Exact) => "BLAKE3",
@@ -1647,6 +1671,11 @@ fn show_media_center(
                     let now = ui.input(|input| input.time) as f32;
                     fx::paint_ambient_workspace(ui.painter(), ui.max_rect(), now);
                 }
+                let chart_now = ui.input(|input| input.time);
+                if state.charts.factor(chart_now, full_animations) > 0.002 {
+                    render_charts_empty_state(ui, media_charts_title(state.kind));
+                    ui.add_space(8.0);
+                }
                 show_media_empty_state(ui, state.kind, false, None);
             });
         return;
@@ -1679,6 +1708,11 @@ fn show_media_center(
             }
             if model.groups.is_empty() {
                 workspace_header(ui, "ДУБЛИКАТЫ НЕ НАЙДЕНЫ", "", None, false);
+                let chart_now = ui.input(|input| input.time);
+                if state.charts.factor(chart_now, full_animations) > 0.002 {
+                    render_charts_empty_state(ui, media_charts_title(kind));
+                    ui.add_space(8.0);
+                }
                 show_media_empty_state(ui, kind, true, model.notice.as_deref());
                 analysis_error_banner(
                     ui,

@@ -12,6 +12,18 @@ impl VideoDupesApp {
         if self.scanning || self.deleting || self.hardlinking {
             return;
         }
+        // Ручная папка важнее дисков: снимаем диски, чтобы normalize_folders
+        // не «поглотил» выбранную папку родительским диском.
+        if self
+            .config
+            .folders
+            .iter()
+            .any(|folder| !config::is_drive_root(folder))
+        {
+            self.config
+                .folders
+                .retain(|folder| !config::is_drive_root(folder));
+        }
         normalize_config(&mut self.config);
         if self.config.folders.is_empty() {
             self.set_status(
@@ -59,7 +71,7 @@ impl VideoDupesApp {
 
         // В фоновый обход попадают именно источники текущей вкладки ВИДЕО:
         // выбранные плитки дисков и добавленные папки из блока «Источники».
-        let roots = self.config.folders.clone();
+        let roots = effective_scan_roots(&self.config.folders);
         let exclusions = self.config.exclusions.clone();
         let extensions = self.config.extensions.clone();
         let min_bytes = min_size_bytes(self.config.min_size_mb);
@@ -354,10 +366,12 @@ impl VideoDupesApp {
                         });
 
                         let exclusions_count = self.config.exclusions.len();
-                        config_card_icon(
+                        config_accordion_icon(
                             ui,
                             Some(CardIcon::Exclusions),
                             &format!("ИСКЛЮЧЕНИЯ ({exclusions_count})"),
+                            "vd_video_exclusions",
+                            true,
                             |ui| {
                                 let exclusions = self.config.exclusions.clone();
                                 let mut remove_exclusion: Option<usize> = None;
@@ -846,6 +860,12 @@ impl VideoDupesApp {
                         let now = ui.input(|input| input.time) as f32;
                         fx::paint_ambient_workspace(ui.painter(), ui.max_rect(), now);
                     }
+                    let chart_now = ui.input(|input| input.time);
+                    let chart_animate = self.config.animations == AnimationMode::Full;
+                    if self.video_charts.factor(chart_now, chart_animate) > 0.002 {
+                        render_charts_empty_state(ui, "ВИДЕО");
+                        ui.add_space(8.0);
+                    }
                     self.show_empty_state(ui, false, None);
                 });
             self.center_rect = Some(response.response.rect);
@@ -888,6 +908,12 @@ impl VideoDupesApp {
                         None,
                         false,
                     );
+                    let chart_now = ui.input(|input| input.time);
+                    let chart_animate = self.config.animations == AnimationMode::Full;
+                    if self.video_charts.factor(chart_now, chart_animate) > 0.002 {
+                        render_charts_empty_state(ui, "ВИДЕО");
+                        ui.add_space(8.0);
+                    }
                     self.show_empty_state(ui, true, model.notice.as_deref());
                     analysis_error_banner(
                         ui,
@@ -2007,7 +2033,7 @@ pub(super) fn show_video_empty_inspector(app: &VideoDupesApp, ctx: &egui::Contex
     };
     let (help_title, help_body) = algorithm_help(MediaKind::Video, app.config.mode);
     let spec = SharedInspectorSpec {
-        badge: "○ ФАЙЛ НЕ ВЫБРАН",
+        badge: "ФАЙЛ НЕ ВЫБРАН",
         selected: false,
         monitor_mode,
         cache_present,

@@ -7,7 +7,9 @@
 //! Настройки хранятся отдельным полем `AppConfig::smart_organizer`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -220,10 +222,6 @@ fn files_identical_cancellable(
     Ok(Some(left_hash == right_hash))
 }
 
-fn is_cross_device(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::CrossesDevices || error.raw_os_error() == Some(17)
-}
-
 /// Снимает с файла/каталога атрибут «только для чтения» перед переносом или
 /// удалением. Остальные атрибуты Windows (скрытый, системный и т. п.)
 /// сохраняются; на других платформах делать нечего.
@@ -253,25 +251,30 @@ fn move_file_no_overwrite(source: &Path, destination: &Path) -> io::Result<()> {
     clear_readonly_for_removal(source)?;
     match fs::rename(source, destination) {
         Ok(()) => Ok(()),
-        Err(error) if is_cross_device(&error) => {
-            let mut input = File::open(source)?;
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(destination)?;
-            if let Err(error) = io::copy(&mut input, &mut output) {
-                drop(output);
-                let _ = fs::remove_file(destination);
-                return Err(error);
+        Err(rename_error) => {
+            // Конфликт имён обрабатывается вызывающим кодом подбором суффикса:
+            // существующую цель не перезаписываем.
+            if destination.exists() {
+                return Err(rename_error);
             }
-            drop(output);
-            if let Err(error) = fs::remove_file(source) {
-                let _ = fs::remove_file(destination);
-                return Err(error);
+            // Любая другая ошибка rename (другой том, временная блокировка,
+            // Access Denied) — безопасный fallback: copy + снятие read-only +
+            // удаление исходника. При сбое убираем недокопированную цель.
+            let copied = (|| -> io::Result<()> {
+                clear_readonly_for_removal(source)?;
+                fs::copy(source, destination)?;
+                clear_readonly_for_removal(destination)?;
+                fs::remove_file(source)?;
+                Ok(())
+            })();
+            match copied {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = fs::remove_file(destination);
+                    Err(error)
+                }
             }
-            Ok(())
         }
-        Err(error) => Err(error),
     }
 }
 

@@ -584,7 +584,7 @@ fn start_scan(app: &mut VideoDupesApp, ctx: &egui::Context) {
     app.organizer.preview_queue.clear();
     app.organizer.scan_layouts.clear();
     app.organizer.status = None;
-    let sources = app.organizer.sources.clone();
+    let sources = effective_scan_roots(&app.organizer.sources);
     let targets = app.organizer.targets.clone();
     let layout = app.organizer.layout();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -769,7 +769,14 @@ fn show_sort_charts(ui: &mut Ui, app: &mut VideoDupesApp) {
     }
     let total_bytes: u64 = bytes.iter().sum();
     let visible = app.organizer.charts.factor(now, animate) > 0.002;
-    let height = if target_total == 0 { 70.0 } else { 222.0 };
+    if targets.is_empty() || app.organizer.candidates.is_empty() {
+        if visible {
+            render_charts_empty_state(ui, "ПО ЦЕЛЕВЫМ ПАПКАМ");
+            ui.add_space(9.0);
+        }
+        return;
+    }
+    let height = 222.0;
     let mut clicked: Option<usize> = None;
     let _ = charts::panel(
         ui,
@@ -778,13 +785,6 @@ fn show_sort_charts(ui: &mut Ui, app: &mut VideoDupesApp) {
         animate,
         height,
         |ui, grow| {
-            if targets.is_empty() {
-                charts::empty_message(
-                    ui,
-                    "Добавьте целевые папки — диаграмма покажет распределение файлов.",
-                );
-                return;
-            }
             charts::card(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -854,109 +854,79 @@ pub(super) fn show_organizer_workspace(app: &mut VideoDupesApp, ctx: &egui::Cont
     let mut cancel_clicked = false;
     let mut remove_target: Option<usize> = None;
 
-    egui::CentralPanel::default()
+    // Геометрия левой и правой панелей один в один повторяет «БИТЫЕ ФАЙЛЫ»:
+    // exact_width 288/344, одинаковые внешние поля и верхний Y-отступ.
+    egui::SidePanel::left("vd_org_settings_panel")
+        .exact_width(LEFT_SIDEBAR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
         .frame(
             Frame::new()
                 .fill(BG)
-                .inner_margin(Margin {
-                    left: 16,
-                    right: 16,
-                    top: 0,
-                    bottom: 14,
-                }),
+                .inner_margin(Margin::symmetric(14, 12)),
         )
         .show(ctx, |ui| {
-            // Порядок панелей как в «ПОИСК ДУБЛИКАТОВ ФАЙЛОВ → ВИДЕО»:
-            // левая панель, правый инспектор, затем центр с остатком ширины.
-            egui::SidePanel::left("vd_org_settings_panel")
-                .exact_width(LEFT_SIDEBAR_WIDTH)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(Frame::new().fill(BG).inner_margin(Margin {
-                    left: 0,
-                    right: 0,
-                    top: 14,
-                    bottom: 0,
-                }))
-                .show_inside(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    show_left_panel(
-                        ui,
-                        app,
-                        &mut start_scan_clicked,
-                        &mut cancel_clicked,
+            ui.set_width(ui.available_width());
+            show_left_panel(ui, app, &mut start_scan_clicked, &mut cancel_clicked);
+        });
+    egui::SidePanel::right("vd_org_inspector_panel")
+        .exact_width(RIGHT_INSPECTOR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(BG)
+                .inner_margin(Margin::symmetric(10, 10)),
+        )
+        .show(ctx, |ui| {
+            let width = ui.available_width();
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            show_inspector(ui, app, width);
+        });
+    egui::CentralPanel::default()
+        .frame(Frame::new().fill(BG).inner_margin(Margin {
+            left: 18,
+            right: 18,
+            top: 0,
+            bottom: 16,
+        }))
+        .show(ctx, |ui| {
+            ui.set_max_width(ui.available_width());
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            render_center_subtab_bar(app, ui, ctx);
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(vec2(3.0, 34.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(1), ACCENT_BRIGHT);
+                ui.add_space(7.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                    ui.label(RichText::new("СОРТИРОВКА").size(18.0).color(WHITE).strong());
+                    ui.label(
+                        RichText::new(
+                            "СБОР ФАЙЛОВ ПО ИМЕНИ ИЛИ МЕТАДАННЫМ  //  РУЧНОЕ ОДОБРЕНИЕ  //  БЕЗ ПЕРЕЗАПИСИ",
+                        )
+                        .size(11.5)
+                        .color(MUTED),
                     );
                 });
-            egui::SidePanel::right("vd_org_inspector_panel")
-                .exact_width(RIGHT_INSPECTOR_WIDTH)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(
-                    Frame::new()
-                        .fill(BG)
-                        .inner_margin(Margin {
-                            left: 10,
-                            right: 10,
-                            top: 24,
-                            bottom: 10,
-                        }),
-                )
-                .show_inside(ui, |ui| {
-                    let width = ui.available_width();
-                    ui.set_width(width);
-                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    show_inspector(ui, app, width);
-                });
-            egui::CentralPanel::default()
-                .frame(
-                    Frame::new()
-                        .fill(BG)
-                        .inner_margin(Margin {
-                            left: 2,
-                            right: 2,
-                            top: 0,
-                            bottom: 0,
-                        }),
-                )
-                .show_inside(ui, |ui| {
-                    ui.set_max_width(ui.available_width());
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    render_center_subtab_bar(app, ui, ctx);
-                    ui.horizontal(|ui| {
-                        let (bar, _) = ui.allocate_exact_size(vec2(3.0, 34.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(bar, CornerRadius::same(1), ACCENT_BRIGHT);
-                        ui.add_space(7.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                            ui.label(
-                                RichText::new("СОРТИРОВКА").size(18.0).color(WHITE).strong(),
-                            );
-                            ui.label(
-                                RichText::new(
-                                    "СБОР ФАЙЛОВ ПО ИМЕНИ ИЛИ МЕТАДАННЫМ  //  РУЧНОЕ ОДОБРЕНИЕ  //  БЕЗ ПЕРЕЗАПИСИ",
-                                )
-                                .size(11.5)
-                                .color(MUTED),
-                            );
-                        });
-                    });
-                    ui.add_space(8.0);
-                    draw_hrule(ui);
-                    ui.add_space(8.0);
-                    show_sort_charts(ui, app);
-                    let width = ui.available_width().max(160.0);
-                    show_center_panel(
-                        ui,
-                        app,
-                        width,
-                        &mut add_target,
-                        &mut remove_target,
-                        &mut cancel_clicked,
-                        &mut start_move_clicked,
-                        &mut start_undo_clicked,
-                    );
-                });
+            });
+            ui.add_space(8.0);
+            draw_hrule(ui);
+            ui.add_space(8.0);
+            show_sort_charts(ui, app);
+            let width = ui.available_width().max(160.0);
+            show_center_panel(
+                ui,
+                app,
+                width,
+                &mut add_target,
+                &mut remove_target,
+                &mut cancel_clicked,
+                &mut start_move_clicked,
+                &mut start_undo_clicked,
+            );
         });
 
     let editing_targets_allowed = !app.organizer.is_busy();
@@ -1083,8 +1053,8 @@ fn show_left_panel(
 
     settings_shell(
         ui,
-        "СОРТИРОВКА",
-        "ИСТОЧНИКИ · РЕЖИМ · ПОИСК",
+        "КОНФИГУРАЦИЯ",
+        "СОРТИРОВКА // ИСТОЧНИКИ · РЕЖИМ · ПОИСК",
         "vd_org_left",
         |ui| {
             // 1) ВЕРХ: источники — та же сетка дисков 2×2, что и в «Дубликатах».
@@ -1121,8 +1091,11 @@ fn show_left_panel(
                         );
                         let width = ui.available_width().max(120.0);
                         for option in OrganizerMode::ALL {
-                            if org_pill_button(ui, option.label(), mode == option, true, width)
-                                .clicked()
+                            let option_label = match option {
+                                OrganizerMode::Keywords => "ПО ИМЕНИ / СИНОНИМАМ",
+                                other => other.label(),
+                            };
+                            if org_pill_button(ui, option_label, mode == option, true, width).clicked()
                             {
                                 mode = option;
                             }

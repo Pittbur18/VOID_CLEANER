@@ -1624,12 +1624,16 @@ fn show_system_charts(ui: &mut Ui, app: &mut VideoDupesApp, now: f64) {
     let selected = app.system.selected;
     let busy = app.system.is_busy();
     let visible = app.system.charts.factor(now, animate) > 0.002;
-    let height = if scan.is_some() { 226.0 } else { 70.0 };
+    if scan.is_none() {
+        if visible {
+            render_charts_empty_state(ui, "СИСТЕМА");
+            ui.add_space(9.0);
+        }
+        return;
+    }
+    let height = 226.0;
     let result = charts::panel(ui, &app.system.charts, now, animate, height, |ui, grow| {
-        let Some(scan) = scan.as_ref() else {
-            charts::empty_message(ui, "Данных пока нет — выполните анализ системы.");
-            return None;
-        };
+        let scan = scan.as_ref()?;
         let mut clicked_category = None;
         charts::card(ui, |ui| {
             ui.set_width(ui.available_width());

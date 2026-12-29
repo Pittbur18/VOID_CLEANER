@@ -53,6 +53,8 @@ pub(super) struct SmartOrganizerTabState {
     pub errors: u64,
     pub inspected: Option<usize>,
     pub status: Option<(String, bool)>,
+    /// Состояние компактной панели «ДИАГРАММЫ» (единое для всех разделов).
+    pub charts: charts::ChartsState,
 }
 
 impl SmartOrganizerTabState {
@@ -108,6 +110,7 @@ impl SmartOrganizerTabState {
             errors: 0,
             inspected: None,
             status: None,
+            charts: charts::ChartsState::default(),
         };
         refresh_browser_entries(&mut state);
         state
@@ -633,12 +636,20 @@ pub(super) fn handle_smart_move_finished(
     state.moving = false;
     state.undo_available = true;
     let errors = outcome.errors.len();
+    // Показываем первую реальную причину сбоя (имя файла + текст io::Error),
+    // чтобы «ошибок — N» не оставалось без диагностики.
+    let reason = outcome
+        .errors
+        .first()
+        .map(|error| format!(" (причина: {error})"))
+        .unwrap_or_default();
     let summary = format!(
-        "Сортировка завершена: перенесено {}; дублей в цели — {}; переименовано — {}; ошибок — {}.",
+        "Сортировка завершена: перенесено {}; дублей в цели — {}; переименовано — {}; ошибок — {}{}.",
         outcome.moved,
         outcome.duplicates.len(),
         outcome.renamed,
-        errors
+        errors,
+        reason
     );
     state.plan = None;
     state.vacuum_ack = false;
@@ -785,92 +796,6 @@ fn pill_button(
     )
 }
 
-/// 2×2 сетка дисков. Клик только открывает диск в браузере папок и никогда
-/// не ставит весь диск в очередь сканирования.
-fn smart_drive_grid(
-    ui: &mut Ui,
-    drives: &[PathBuf],
-    active: Option<&PathBuf>,
-    enabled: bool,
-) -> Option<PathBuf> {
-    let mut clicked = None;
-    let gap = 8.0;
-    let width = ui.available_width().max(120.0);
-    let cell_w = ((width - gap) * 0.5).max(90.0);
-    for row in drives.chunks(2) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(gap, 6.0);
-            for drive in row {
-                let active_card = active.is_some_and(|current| same_path(current, drive));
-                let fill = if active_card {
-                    Color32::from_rgb(42, 16, 21)
-                } else {
-                    CARD
-                };
-                let stroke = if active_card {
-                    Stroke::new(1.4_f32, ACCENT_BRIGHT)
-                } else {
-                    Stroke::new(1.0_f32, CARD_BORDER)
-                };
-                let icon_color = if active_card {
-                    ACCENT_BRIGHT
-                } else {
-                    Color32::from_rgb(200, 40, 48)
-                };
-                let response = ui
-                    .allocate_ui_with_layout(
-                        vec2(cell_w, 48.0),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            ui.set_width(cell_w);
-                            Frame::new()
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(CornerRadius::same(3))
-                                .inner_margin(Margin::symmetric(9, 6))
-                                .show(ui, |ui| {
-                                    ui.set_width((cell_w - 18.0).max(70.0));
-                                    ui.set_min_height(34.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing = vec2(7.0, 0.0);
-                                        let (icon, _) = ui
-                                            .allocate_exact_size(vec2(25.0, 20.0), Sense::hover());
-                                        fx::paint_folder_icon(ui.painter(), icon, icon_color, 1.3);
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
-                                            ui.label(
-                                                RichText::new(drive.display().to_string())
-                                                    .size(12.5)
-                                                    .color(WHITE)
-                                                    .strong(),
-                                            );
-                                            if active_card {
-                                                ui.label(
-                                                    RichText::new("* АКТИВЕН")
-                                                        .size(9.5)
-                                                        .color(ACCENT_BRIGHT)
-                                                        .strong(),
-                                                );
-                                            }
-                                        });
-                                    });
-                                });
-                        },
-                    )
-                    .response
-                    .interact(Sense::click());
-                if enabled && response.clicked() {
-                    clicked = Some(drive.clone());
-                }
-                if enabled && response.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-            }
-        });
-    }
-    clicked
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FolderAction {
     None,
@@ -996,72 +921,69 @@ fn smart_left_panel(
             .is_some_and(|folder| folder.is_dir() && smart_organizer::vacuum_guard(folder).is_ok());
     let active_drive = app.smart_organizer.browser_drive.clone();
     let drives = smart_organizer::available_drives();
-    let drive_choices: Vec<PathBuf> = active_drive
-        .clone()
-        .into_iter()
-        .chain(
-            drives
-                .iter()
-                .filter(|drive| {
-                    active_drive
-                        .as_ref()
-                        .is_none_or(|active| !same_path(active, drive))
-                })
-                .cloned(),
-        )
-        .collect();
 
     settings_shell(
         ui,
-        "УМНАЯ РАСКЛАДКА",
-        "ИСТОЧНИКИ · РЕЖИМ · СОРТИРОВКА",
+        "КОНФИГУРАЦИЯ",
+        "СОРТИРОВКА // УМНАЯ РАСКЛАДКА · ИСТОЧНИКИ · РЕЖИМ",
         "vd_smart_left",
         |ui| {
-            // 1) ВЕРХ: источники — плитки дисков и выбор конкретной папки.
+            // 1) ВЕРХ: источники — общая сетка дисков 2×2 и выбор конкретной папки.
             config_card_icon(ui, Some(CardIcon::Sources), "ИСТОЧНИКИ", |ui| {
-                if let Some(drive) = smart_drive_grid(ui, &drives, active_drive.as_ref(), !busy) {
-                    app.last_clicked_drive = Some(drive.clone());
-                    app.smart_organizer.browse_to(drive);
+                // Общий виджет приложения показывает полную карточку диска
+                // (%, свободно/всего ГБ, сегментную шкалу). Для «Умной раскладки»
+                // он служит только навигатором: выбор диска/папки открывает её
+                // в центре и не добавляет корень диска в источники сканирования.
+                let mut picker_sources: Vec<PathBuf> = Vec::new();
+                if let Some(drive) = active_drive.clone() {
+                    picker_sources.push(drive);
                 }
-                ui.add_space(5.0);
-                let pick = ui.add_enabled(
+                if let Some(folder) = selected_folder.clone() {
+                    if !picker_sources.iter().any(|path| same_path(path, &folder)) {
+                        picker_sources.push(folder);
+                    }
+                }
+                let before = picker_sources.clone();
+                let sources_changed = source_picker_block(
+                    ui,
+                    "vd_smart_drive_chips",
+                    &drives,
+                    &mut picker_sources,
+                    "Выберите исходную папку или диск",
                     !busy,
-                    egui::Button::new(
-                        RichText::new("+ ВЫБРАТЬ ПАПКУ")
-                            .size(12.0)
-                            .color(if busy { MUTED } else { WHITE })
-                            .strong(),
-                    )
-                    .fill(Color32::from_rgb(26, 15, 20))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if busy { CARD_BORDER } else { ACCENT_BRIGHT },
-                    ))
-                    .corner_radius(CornerRadius::same(3))
-                    .min_size(vec2(ui.available_width(), 32.0)),
+                    &mut app.last_clicked_drive,
                 );
-                if pick.clicked() {
-                    if let Some(folder) = pick_folder_for_drive(
-                        "Выберите папку для сортировки",
-                        &drive_choices,
-                        app.last_clicked_drive
-                            .as_deref()
-                            .or(active_drive.as_deref()),
-                        &[],
-                    ) {
-                        if crate::config::is_drive_root(&folder) || folder.parent().is_none() {
-                            app.smart_organizer.status = Some((
-                                "Корень диска нельзя сортировать целиком — выберите папку внутри диска."
-                                    .to_string(),
-                                true,
-                            ));
+                if sources_changed {
+                    let added = picker_sources
+                        .iter()
+                        .find(|path| !before.iter().any(|old| same_path(old, path)))
+                        .cloned();
+                    let removed = before
+                        .iter()
+                        .find(|path| !picker_sources.iter().any(|new| same_path(new, path)))
+                        .cloned();
+                    if let Some(path) = added {
+                        if crate::config::is_drive_root(&path) || path.parent().is_none() {
+                            app.smart_organizer.browse_to(path);
                         } else {
-                            app.smart_organizer.select_folder(folder.clone());
-                            let parent = folder
+                            app.smart_organizer.select_folder(path.clone());
+                            let parent = path
                                 .parent()
                                 .map(std::path::Path::to_path_buf)
-                                .unwrap_or(folder);
+                                .unwrap_or(path);
                             app.smart_organizer.browse_to(parent);
+                            app.config_dirty = true;
+                        }
+                    } else if let Some(path) = removed {
+                        if crate::config::is_drive_root(&path) || path.parent().is_none() {
+                            app.smart_organizer.browse_to(path);
+                        } else if selected_folder
+                            .as_ref()
+                            .is_some_and(|folder| same_path(folder, &path))
+                        {
+                            app.smart_organizer.selected_folder = None;
+                            app.smart_organizer.sources.clear();
+                            app.smart_organizer.reset_results_after_layout_change();
                             app.config_dirty = true;
                         }
                     }
@@ -1243,111 +1165,88 @@ pub(super) fn show_smart_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
     let mut start_undo_clicked = false;
     let mut cancel_clicked = false;
 
-    egui::CentralPanel::default()
+    // Геометрия левой и правой панелей один в один повторяет «БИТЫЕ ФАЙЛЫ».
+    egui::SidePanel::left("vd_smart_settings_panel")
+        .exact_width(LEFT_SIDEBAR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
         .frame(
             Frame::new()
                 .fill(BG)
-                .inner_margin(Margin {
-                    left: 16,
-                    right: 16,
-                    top: 0,
-                    bottom: 14,
-                }),
+                .inner_margin(Margin::symmetric(14, 12)),
         )
         .show(ctx, |ui| {
-            // Порядок панелей как в «ПОИСК ДУБЛИКАТОВ ФАЙЛОВ → ВИДЕО»:
-            // сначала левая панель, затем правый инспектор, и только потом
-            // центральная область. Центр всегда получает оставшуюся ширину
-            // и не может вытолкнуть инспектор за правый край окна.
-            egui::SidePanel::left("vd_smart_settings_panel")
-                .exact_width(LEFT_SIDEBAR_WIDTH)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(Frame::new().fill(BG).inner_margin(Margin {
-                    left: 0,
-                    right: 0,
-                    top: 14,
-                    bottom: 0,
-                }))
-                .show_inside(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    smart_left_panel(
-                        ui,
-                        app,
-                        &mut start_scan_clicked,
-                        &mut cancel_clicked,
+            ui.set_width(ui.available_width());
+            smart_left_panel(ui, app, &mut start_scan_clicked, &mut cancel_clicked);
+        });
+    egui::SidePanel::right("vd_smart_inspector_panel")
+        .exact_width(RIGHT_INSPECTOR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(BG)
+                .inner_margin(Margin::symmetric(10, 10)),
+        )
+        .show(ctx, |ui| {
+            let width = ui.available_width();
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            show_smart_inspector(ui, app, width);
+        });
+    egui::CentralPanel::default()
+        .frame(Frame::new().fill(BG).inner_margin(Margin {
+            left: 18,
+            right: 18,
+            top: 0,
+            bottom: 16,
+        }))
+        .show(ctx, |ui| {
+            ui.set_max_width(ui.available_width());
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            render_center_subtab_bar(app, ui, ctx);
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(vec2(3.0, 34.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(1), ACCENT_BRIGHT);
+                ui.add_space(7.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                    ui.label(
+                        RichText::new("СОРТИРОВКА // УМНАЯ РАСКЛАДКА")
+                            .size(18.0)
+                            .color(WHITE)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "УМНЫЙ СОРТИРОВЩИК ПАПОК  //  ПЛАН СОРТИРОВКИ  //  ПРЕДОХРАНИТЕЛИ  //  РАСШИРЕННЫЙ UNDO",
+                        )
+                        .size(11.5)
+                        .color(MUTED),
                     );
                 });
-            egui::SidePanel::right("vd_smart_inspector_panel")
-                .exact_width(RIGHT_INSPECTOR_WIDTH)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(
-                    Frame::new()
-                        .fill(BG)
-                        .inner_margin(Margin {
-                            left: 10,
-                            right: 10,
-                            top: 24,
-                            bottom: 10,
-                        }),
-                )
-                .show_inside(ui, |ui| {
-                    let width = ui.available_width();
-                    ui.set_width(width);
-                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    show_smart_inspector(ui, app, width);
-                });
-            egui::CentralPanel::default()
-                .frame(
-                    Frame::new()
-                        .fill(BG)
-                        .inner_margin(Margin {
-                            left: 2,
-                            right: 2,
-                            top: 0,
-                            bottom: 0,
-                        }),
-                )
-                .show_inside(ui, |ui| {
-                    ui.set_max_width(ui.available_width());
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    render_center_subtab_bar(app, ui, ctx);
-                    ui.horizontal(|ui| {
-                        let (bar, _) = ui.allocate_exact_size(vec2(3.0, 34.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(bar, CornerRadius::same(1), ACCENT_BRIGHT);
-                        ui.add_space(7.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                            ui.label(
-                                RichText::new("СОРТИРОВКА // УМНАЯ РАСКЛАДКА")
-                                    .size(18.0)
-                                    .color(WHITE)
-                                    .strong(),
-                            );
-                            ui.label(
-                                RichText::new(
-                                    "УМНЫЙ СОРТИРОВЩИК ПАПОК  //  ПЛАН СОРТИРОВКИ  //  ПРЕДОХРАНИТЕЛИ  //  РАСШИРЕННЫЙ UNDO",
-                                )
-                                .size(11.5)
-                                .color(MUTED),
-                            );
-                        });
-                    });
-                    ui.add_space(8.0);
-                    draw_hrule(ui);
-                    ui.add_space(10.0);
-                    let width = ui.available_width().max(160.0);
-                    show_smart_preview(
-                        ui,
-                        app,
-                        ctx,
-                        width,
-                        &mut start_undo_clicked,
-                        &mut start_move_clicked,
-                    );
-                });
+            });
+            ui.add_space(8.0);
+            draw_hrule(ui);
+            ui.add_space(10.0);
+            // «Диаграммы»: до появления данных показываем единую компактную
+            // карточку-заглушку вместо пустой сетки осей.
+            let chart_now = ui.input(|input| input.time);
+            let chart_animate = app.config.animations == AnimationMode::Full;
+            if app.smart_organizer.charts.factor(chart_now, chart_animate) > 0.002 {
+                render_charts_empty_state(ui, "УМНАЯ РАСКЛАДКА");
+                ui.add_space(10.0);
+            }
+            let width = ui.available_width().max(160.0);
+            show_smart_preview(
+                ui,
+                app,
+                ctx,
+                width,
+                &mut start_undo_clicked,
+                &mut start_move_clicked,
+            );
         });
 
     if start_scan_clicked {

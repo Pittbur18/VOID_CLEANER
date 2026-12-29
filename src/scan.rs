@@ -381,6 +381,56 @@ fn is_windows_service_directory(name: &OsStr) -> bool {
     })
 }
 
+/// Является ли `path` корнем диска или файловой системы (`C:\`, `/`).
+fn is_drive_or_filesystem_root(path: Option<&Path>) -> bool {
+    path.is_some_and(|path| path.parent().is_none() && path.file_name().is_none())
+}
+
+/// Встроенная защита системных каталогов Windows. Работает даже со старым
+/// `config.json`, в котором ещё нет новых пользовательских исключений.
+///
+/// Защищены каталоги верхнего уровня диска (`Windows`, `$WINDOWS.~BT`,
+/// `$Windows.~WS`, `Windows.old`, `Program Files`, `Program Files (x86)`,
+/// `ProgramData`, `System Volume Information`, `$RECYCLE.BIN`, `Recovery`,
+/// `Boot`, `PerfLogs`) и вложенные `Windows\WinSxS`, `Windows\System32`,
+/// `Windows\SysWOW64`. Корень обхода, явно выбранный пользователем, обходчик
+/// не отбрасывает этой проверкой.
+pub fn is_protected_windows_system_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    const ROOT_LEVEL: [&str; 12] = [
+        "Windows",
+        "$WINDOWS.~BT",
+        "$Windows.~WS",
+        "Windows.old",
+        "Program Files",
+        "Program Files (x86)",
+        "ProgramData",
+        "System Volume Information",
+        "$RECYCLE.BIN",
+        "Recovery",
+        "Boot",
+        "PerfLogs",
+    ];
+    if ROOT_LEVEL
+        .iter()
+        .any(|protected| name.eq_ignore_ascii_case(protected))
+        && is_drive_or_filesystem_root(path.parent())
+    {
+        return true;
+    }
+    const WINDOWS_INTERNALS: [&str; 3] = ["WinSxS", "System32", "SysWOW64"];
+    WINDOWS_INTERNALS
+        .iter()
+        .any(|protected| name.eq_ignore_ascii_case(protected))
+        && path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|parent| parent.to_str())
+            .is_some_and(|parent| parent.eq_ignore_ascii_case("Windows"))
+}
+
 /// Имена, которые не обходятся даже при `include_hidden == true`.
 fn is_protected_name(name: &OsStr) -> bool {
     is_windows_service_directory(name)
@@ -566,7 +616,17 @@ pub fn scan_directory_with_exclusions_for_and_hidden(
         .into_iter()
         .filter_entry(|entry| {
             let name = entry.file_name();
-            if is_protected_name(name) {
+            // Корень обхода выбран пользователем явно: ни встроенная защита
+            // ОС, ни служебные имена не должны отбрасывать саму корневую
+            // запись (иначе явный выбор `C:\Windows` давал бы пустой обход).
+            let is_root = entry.depth() == 0;
+            if !is_root && is_protected_windows_system_dir(entry.path()) {
+                if entry.file_type().is_dir() {
+                    skipped_system_dirs.set(skipped_system_dirs.get().saturating_add(1));
+                }
+                return false;
+            }
+            if !is_root && is_protected_name(name) {
                 if entry.file_type().is_dir() && is_windows_service_directory(name) {
                     skipped_system_dirs.set(skipped_system_dirs.get().saturating_add(1));
                 }
@@ -578,7 +638,6 @@ pub fn scan_directory_with_exclusions_for_and_hidden(
             // запись: иначе WalkDir вернёт пустой список за доли секунды,
             // даже если внутри диска есть файлы. Скрытые вложенные элементы
             // по-прежнему фильтруются при `include_hidden == false`.
-            let is_root = entry.depth() == 0;
             if !is_root
                 && !include_hidden
                 && (is_dot_hidden(name) || has_hidden_attribute(entry.path()))
@@ -1009,6 +1068,48 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.files.len(), 1);
         assert_eq!(outcome.files[0].path, visible);
+    }
+
+    #[test]
+    fn built_in_windows_guard_covers_system_dirs_and_internals() {
+        for folder in [
+            "Windows",
+            "$WINDOWS.~BT",
+            "$Windows.~WS",
+            "Windows.old",
+            "Program Files",
+            "Program Files (x86)",
+            "ProgramData",
+            "System Volume Information",
+            "$RECYCLE.BIN",
+            "Recovery",
+            "Boot",
+            "PerfLogs",
+        ] {
+            assert!(
+                is_protected_windows_system_dir(&Path::new(r"C:\").join(folder)),
+                "C:\\{folder} должен быть защищён"
+            );
+            assert!(
+                is_protected_windows_system_dir(&Path::new(r"D:\").join(folder)),
+                "D:\\{folder} должен быть защищён"
+            );
+        }
+        for internal in ["WinSxS", "System32", "SysWOW64"] {
+            assert!(is_protected_windows_system_dir(
+                &Path::new(r"C:\Windows").join(internal)
+            ));
+        }
+        assert!(!is_protected_windows_system_dir(Path::new(
+            r"C:\Windows\Resources"
+        )));
+        assert!(!is_protected_windows_system_dir(Path::new(r"C:\Users")));
+        assert!(!is_protected_windows_system_dir(Path::new(
+            r"D:\Backup\Windows"
+        )));
+        assert!(!is_protected_windows_system_dir(Path::new(
+            r"D:\Backup\WinSxS"
+        )));
     }
 
     #[test]

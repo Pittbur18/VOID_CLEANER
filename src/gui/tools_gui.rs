@@ -623,12 +623,21 @@ fn show_space_charts(
     let scan = scan.cloned();
     let age_filter = state.age_filter;
     let visible = state.charts.factor(now, animate) > 0.002;
+    let has_data = scan
+        .as_ref()
+        .is_some_and(|scan| !scan.files.is_empty() || !scan.folders.is_empty());
+    if !has_data {
+        if visible {
+            render_charts_empty_state(ui, "АНАЛИЗ МЕСТА");
+            ui.add_space(8.0);
+        }
+        return;
+    }
     let mut age_choice: Option<usize> = None;
     let mut view_choice: Option<SpaceView> = None;
-    let height = if scan.is_some() { 224.0 } else { 70.0 };
+    let height = 224.0;
     let _ = charts::panel(ui, &state.charts, now, animate, height, |ui, grow| {
         let Some(scan) = scan.as_ref() else {
-            charts::empty_message(ui, "Данных пока нет — выполните анализ места.");
             return;
         };
         let age_now = std::time::SystemTime::now();
@@ -838,7 +847,7 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
             };
             settings_shell(
                 ui,
-                "КОНФИГУРАЦИЯ АНАЛИЗА",
+                "КОНФИГУРАЦИЯ",
                 "АНАЛИЗ МЕСТА  //  ОБЛАСТЬ · ФИЛЬТРЫ",
                 "vd_space_left_scroll",
                 |ui| {
@@ -882,6 +891,10 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                                     ui.end_row();
                                 }
                             });
+                        if soft_add_button(ui, "ВЫБРАТЬ ПАПКУ", false).clicked() && !busy {
+                            pick_folder = true;
+                        }
+                        // Чип выбранной вручную папки — сразу под кнопкой.
                         if let Some(root) = app
                             .tools
                             .space_root
@@ -896,9 +909,6 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                             ) {
                                 new_root = drives.first().cloned();
                             }
-                        }
-                        if soft_add_button(ui, "ВЫБРАТЬ ПАПКУ", false).clicked() && !busy {
-                            pick_folder = true;
                         }
                     });
 
@@ -1011,6 +1021,7 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                 .or(app.tools.space_root.as_deref()),
             app.tools.space_root.as_slice(),
         ) {
+            announce_folder_picked(ctx, &folder);
             new_root = Some(folder);
         }
     }
@@ -1903,12 +1914,17 @@ fn show_tails_charts(
 ) -> Option<usize> {
     let scan = state.result.clone();
     let visible = state.charts.factor(now, animate) > 0.002;
-    let height = if scan.is_some() { 205.0 } else { 70.0 };
+    let has_data = scan.as_ref().is_some_and(|scan| !scan.items.is_empty());
+    if !has_data {
+        if visible {
+            render_charts_empty_state(ui, "УБОРКА ХВОСТОВ");
+            ui.add_space(9.0);
+        }
+        return None;
+    }
+    let height = 205.0;
     let clicked = charts::panel(ui, &state.charts, now, animate, height, |ui, grow| {
-        let Some(scan) = scan.as_ref() else {
-            charts::empty_message(ui, "Данных пока нет — выполните поиск хвостов.");
-            return None;
-        };
+        let scan = scan.as_ref()?;
         let mut clicked = None;
         charts::card(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2001,8 +2017,8 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
             };
             settings_shell(
                 ui,
-                "КОНФИГУРАЦИЯ УБОРКИ",
-                "ИСТОЧНИКИ // КАТЕГОРИИ",
+                "КОНФИГУРАЦИЯ",
+                "УБОРКА ХВОСТОВ // ИСТОЧНИКИ · КАТЕГОРИИ",
                 "vd_tails_left_scroll",
                 |ui| {
                     config_card_icon(ui, Some(CardIcon::Sources), "ИСТОЧНИКИ", |ui| {
@@ -2038,6 +2054,11 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                                     ui.end_row();
                                 }
                             });
+                        if soft_add_button(ui, "ВЫБРАТЬ ПАПКУ", false).clicked() && !busy
+                        {
+                            pick_folder = true;
+                        }
+                        // Чип выбранной вручную папки — сразу под кнопкой.
                         if let Some(root) = tools
                             .tails_root
                             .clone()
@@ -2047,10 +2068,6 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                             {
                                 new_root = drives.first().cloned();
                             }
-                        }
-                        if soft_add_button(ui, "ВЫБРАТЬ ПАПКУ", false).clicked() && !busy
-                        {
-                            pick_folder = true;
                         }
                     });
 
@@ -2140,6 +2157,7 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                 .or(app.tools.tails_root.as_deref()),
             app.tools.tails_root.as_slice(),
         ) {
+            announce_folder_picked(ctx, &folder);
             new_root = Some(folder);
         }
     }
