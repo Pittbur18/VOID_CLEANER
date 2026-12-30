@@ -12,6 +12,9 @@ use crate::smart_organizer::{
     SmartPlan, UndoOutcome,
 };
 
+type PlannedDuplicateMtimes = std::collections::HashMap<PathBuf, std::time::SystemTime>;
+type SmartScanResult = (u64, SmartPlan, PlannedDuplicateMtimes);
+
 pub(super) struct SmartOrganizerTabState {
     /// Единственная выбранная пользователем конкретная папка для сортировки.
     pub selected_folder: Option<PathBuf>,
@@ -38,7 +41,10 @@ pub(super) struct SmartOrganizerTabState {
     pub scan_cancel: Option<Arc<AtomicBool>>,
     /// Приёмник результата именно этого запуска Dry-Run. Отдельный канал
     /// позволяет заметить `Disconnected`, если фоновый поток паниковал.
-    pub scan_rx: Option<std::sync::mpsc::Receiver<(u64, SmartPlan)>>,
+    pub scan_rx: Option<std::sync::mpsc::Receiver<SmartScanResult>>,
+    /// Время изменения каждого дубля-источника, зафиксированное в момент
+    /// готовности плана. Используется для повторной проверки перед корзиной.
+    pub planned_duplicate_mtimes: PlannedDuplicateMtimes,
     /// Живой счётчик просмотренных файлов для строки статуса.
     pub scan_progress: Option<Arc<AtomicU64>>,
     /// Текущий каталог обхода для прогресс-карточки.
@@ -98,6 +104,7 @@ impl SmartOrganizerTabState {
             scanning: false,
             scan_cancel: None,
             scan_rx: None,
+            planned_duplicate_mtimes: std::collections::HashMap::new(),
             scan_progress: None,
             scan_dir: None,
             moving: false,
@@ -212,6 +219,21 @@ impl SmartOrganizerTabState {
             false,
         ));
     }
+
+    /// Принимает папку, брошенную в окно: делает её единственным источником
+    /// и сразу открывает в интерактивном браузере. Возвращает `true`, если
+    /// папка принята как источник (корни дисков и защищённые каталоги — нет).
+    pub(super) fn adopt_dropped_folder(&mut self, folder: PathBuf) -> bool {
+        let accepted = folder.is_dir()
+            && folder.parent().is_some()
+            && !crate::config::is_drive_root(&folder)
+            && smart_organizer::vacuum_guard(&folder).is_ok();
+        if folder.is_dir() {
+            self.browse_to(folder.clone());
+        }
+        self.select_folder(folder);
+        accepted
+    }
 }
 
 /// Папка по умолчанию для браузера (только просмотр, ничего не сканирует).
@@ -316,6 +338,7 @@ fn start_smart_scan_with_current_options(app: &mut VideoDupesApp, ctx: &egui::Co
     let id = state.scan_id;
     state.scanning = true;
     state.plan = None;
+    state.planned_duplicate_mtimes.clear();
     state.vacuum_ack = false;
     state.scanned = 0;
     state.errors = 0;
@@ -339,7 +362,7 @@ fn start_smart_scan_with_current_options(app: &mut VideoDupesApp, ctx: &egui::Co
             .unwrap_or_default(),
     ));
     state.scan_dir = Some(current_dir.clone());
-    let (tx, rx) = std::sync::mpsc::channel::<(u64, SmartPlan)>();
+    let (tx, rx) = std::sync::mpsc::channel::<SmartScanResult>();
     state.scan_rx = Some(rx);
     let ctx2 = ctx.clone();
     ctx.request_repaint();
@@ -357,7 +380,20 @@ fn start_smart_scan_with_current_options(app: &mut VideoDupesApp, ctx: &egui::Co
                 )
             }));
             if let Ok(plan) = result {
-                let _ = tx.send((id, plan));
+                let planned_duplicate_mtimes = plan
+                    .items
+                    .iter()
+                    .filter(|item| item.duplicate_of.is_some())
+                    .filter_map(|item| {
+                        let metadata = std::fs::symlink_metadata(&item.source).ok()?;
+                        if !metadata.file_type().is_file() {
+                            return None;
+                        }
+                        let modified = metadata.modified().ok()?;
+                        Some((item.source.clone(), modified))
+                    })
+                    .collect();
+                let _ = tx.send((id, plan, planned_duplicate_mtimes));
             }
             // При панике `tx` закрывается, не отправив результат: UI увидит
             // `TryRecvError::Disconnected` и сбросит ожидание.
@@ -388,8 +424,8 @@ pub(super) fn poll_smart_scan(app: &mut VideoDupesApp, ctx: &egui::Context) {
         Err(std::sync::mpsc::TryRecvError::Empty) => (None, false),
         Err(std::sync::mpsc::TryRecvError::Disconnected) => (None, true),
     };
-    if let Some((id, plan)) = received {
-        handle_smart_scan_finished(app, id, plan, ctx);
+    if let Some((id, plan, planned_duplicate_mtimes)) = received {
+        handle_smart_scan_finished(app, id, plan, planned_duplicate_mtimes, ctx);
     } else if disconnected {
         handle_smart_scan_disconnected(app, ctx);
     } else {
@@ -419,6 +455,7 @@ fn handle_smart_scan_disconnected(app: &mut VideoDupesApp, ctx: &egui::Context) 
     state.scan_dir = None;
     state.scan_rx = None;
     state.plan = None;
+    state.planned_duplicate_mtimes.clear();
     state.status = Some((
         "Фоновая задача построения плана сортировки неожиданно завершилась. План не построен — проверьте доступ к папкам и запустите построение ещё раз.".to_string(),
         true,
@@ -477,6 +514,177 @@ fn start_smart_move(app: &mut VideoDupesApp, ctx: &egui::Context) {
     });
 }
 
+fn blake3_file_hash(path: &Path) -> std::io::Result<blake3::Hash> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize())
+}
+
+/// Повторно проверяет обе копии прямо перед отправкой источника в корзину.
+/// При любом сомнении возвращает причину пропуска: оригиналы и изменённые
+/// файлы не должны попадать в корзину.
+fn verify_duplicate_before_trash(
+    item: &smart_organizer::SmartItem,
+    planned_modified: Option<std::time::SystemTime>,
+) -> Result<FileInfo, String> {
+    let Some(keeper) = item.duplicate_of.as_deref() else {
+        return Err(format!(
+            "{}: пропущен — не указана сохраняемая копия",
+            item.source.display()
+        ));
+    };
+    if keeper == item.source {
+        return Err(format!(
+            "{}: пропущен — сохраняемая копия совпадает с источником",
+            item.source.display()
+        ));
+    }
+
+    let source_meta = match std::fs::symlink_metadata(&item.source) {
+        Ok(meta) if meta.file_type().is_file() => meta,
+        Ok(_) => {
+            return Err(format!(
+                "{}: пропущен — источник больше не является обычным файлом",
+                item.source.display()
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "{}: пропущен — источник не найден или недоступен: {error}",
+                item.source.display()
+            ));
+        }
+    };
+    let keeper_meta = match std::fs::symlink_metadata(keeper) {
+        Ok(meta) if meta.file_type().is_file() => meta,
+        Ok(_) => {
+            return Err(format!(
+                "{}: пропущен — сохраняемая копия {} больше не является обычным файлом",
+                item.source.display(),
+                keeper.display()
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "{}: пропущен — сохраняемая копия {} не найдена или недоступна: {error}",
+                item.source.display(),
+                keeper.display()
+            ));
+        }
+    };
+
+    let planned_modified = match planned_modified {
+        Some(modified) => modified,
+        None => {
+            return Err(format!(
+                "{}: пропущен — в плане нет времени изменения источника",
+                item.source.display()
+            ));
+        }
+    };
+    let modified_matches = |meta: &std::fs::Metadata| {
+        meta.modified()
+            .is_ok_and(|modified| modified == planned_modified)
+    };
+    let check_planned_source = |meta: &std::fs::Metadata| -> Result<(), String> {
+        if meta.len() != item.size {
+            return Err(format!(
+                "{}: пропущен — размер источника изменился (по плану {}, сейчас {})",
+                item.source.display(),
+                item.size,
+                meta.len()
+            ));
+        }
+        if !modified_matches(meta) {
+            return Err(format!(
+                "{}: пропущен — время изменения источника не совпадает с планом",
+                item.source.display()
+            ));
+        }
+        Ok(())
+    };
+    check_planned_source(&source_meta)?;
+    if source_meta.len() != keeper_meta.len() {
+        return Err(format!(
+            "{}: пропущен — размер сохраняемой копии {} не совпадает с источником",
+            item.source.display(),
+            keeper.display()
+        ));
+    }
+
+    let source_hash = blake3_file_hash(&item.source).map_err(|error| {
+        format!(
+            "{}: пропущен — не удалось вычислить BLAKE3 источника: {error}",
+            item.source.display()
+        )
+    })?;
+    let keeper_hash = blake3_file_hash(keeper).map_err(|error| {
+        format!(
+            "{}: пропущен — не удалось вычислить BLAKE3 копии {}: {error}",
+            item.source.display(),
+            keeper.display()
+        )
+    })?;
+    if source_hash != keeper_hash {
+        return Err(format!(
+            "{}: пропущен — содержимое больше не совпадает байт-в-байт с копией {}",
+            item.source.display(),
+            keeper.display()
+        ));
+    }
+
+    // Контрольная повторная проверка после чтения обоих файлов: если файл
+    // изменился во время хеширования, он также остаётся на месте.
+    let final_source = std::fs::symlink_metadata(&item.source).map_err(|error| {
+        format!(
+            "{}: пропущен — источник исчез после проверки: {error}",
+            item.source.display()
+        )
+    })?;
+    if !final_source.file_type().is_file() {
+        return Err(format!(
+            "{}: пропущен — источник после проверки больше не является обычным файлом",
+            item.source.display()
+        ));
+    }
+    check_planned_source(&final_source)?;
+    let final_keeper = std::fs::symlink_metadata(keeper).map_err(|error| {
+        format!(
+            "{}: пропущен — сохраняемая копия {} исчезла после проверки: {error}",
+            item.source.display(),
+            keeper.display()
+        )
+    })?;
+    if !final_keeper.file_type().is_file() || final_keeper.len() != item.size {
+        return Err(format!(
+            "{}: пропущен — сохраняемая копия {} изменилась после проверки",
+            item.source.display(),
+            keeper.display()
+        ));
+    }
+    let modified = final_source.modified().map_err(|error| {
+        format!(
+            "{}: пропущен — не удалось получить время изменения источника: {error}",
+            item.source.display()
+        )
+    })?;
+    Ok(FileInfo {
+        path: item.source.clone(),
+        size: final_source.len(),
+        modified,
+    })
+}
+
 fn start_smart_duplicates_trash(app: &mut VideoDupesApp, ctx: &egui::Context) {
     let state = &mut app.smart_organizer;
     if state.is_busy() {
@@ -511,29 +719,19 @@ fn start_smart_duplicates_trash(app: &mut VideoDupesApp, ctx: &egui::Context) {
     ));
     let tx = app.tx.clone();
     let ctx2 = ctx.clone();
+    let planned_mtimes = state.planned_duplicate_mtimes.clone();
     ctx.request_repaint();
     std::thread::spawn(move || {
         let mut trashed = 0_usize;
         let mut errors = Vec::new();
         for item in duplicates {
-            let metadata = match std::fs::metadata(&item.source) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    errors.push(format!("{}: {error}", item.source.display()));
+            let planned_modified = planned_mtimes.get(&item.source).copied();
+            let info = match verify_duplicate_before_trash(&item, planned_modified) {
+                Ok(info) => info,
+                Err(reason) => {
+                    errors.push(reason);
                     continue;
                 }
-            };
-            let Ok(modified) = metadata.modified() else {
-                errors.push(format!(
-                    "{}: не удалось получить время изменения",
-                    item.source.display()
-                ));
-                continue;
-            };
-            let info = FileInfo {
-                path: item.source.clone(),
-                size: metadata.len(),
-                modified,
             };
             match remove_scanned_file_detailed(&info, RemovalMode::Trash, false) {
                 Ok(_) => trashed += 1,
@@ -583,6 +781,7 @@ pub(super) fn handle_smart_scan_finished(
     app: &mut VideoDupesApp,
     id: u64,
     plan: SmartPlan,
+    planned_duplicate_mtimes: PlannedDuplicateMtimes,
     ctx: &egui::Context,
 ) {
     let state = &mut app.smart_organizer;
@@ -616,6 +815,7 @@ pub(super) fn handle_smart_scan_finished(
     state.vacuum_ack = false;
     state.depth = plan.depth;
     state.plan = Some(plan);
+    state.planned_duplicate_mtimes = planned_duplicate_mtimes;
     state.status = Some((summary, false));
     app.play_sound(SoundEvent::ScanComplete);
     app.queue_scan_toast(
@@ -652,6 +852,7 @@ pub(super) fn handle_smart_move_finished(
         reason
     );
     state.plan = None;
+    state.planned_duplicate_mtimes.clear();
     state.vacuum_ack = false;
     state.status = Some((summary.clone(), errors > 0));
     let moved_any = outcome.moved > 0 || !outcome.duplicates.is_empty() || outcome.renamed > 0;
@@ -687,6 +888,7 @@ pub(super) fn handle_smart_duplicates_finished(
         state.status = Some((text.clone(), false));
     }
     state.plan = None;
+    state.planned_duplicate_mtimes.clear();
     let is_error = !errors.is_empty();
     app.set_status(text, is_error);
     app.play_sound(if is_error || trashed == 0 {
@@ -2532,7 +2734,7 @@ mod tests {
     fn smart_dry_run_disconnected_channel_resets_spinner() {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, SmartPlan)>();
+        let (tx, rx) = std::sync::mpsc::channel::<SmartScanResult>();
         drop(tx);
         app.smart_organizer.scan_id = 7;
         app.smart_organizer.scanning = true;

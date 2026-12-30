@@ -1,7 +1,7 @@
 //! Вкладки «ФОТО» и «МУЗЫКА»: независимое состояние, настройки, инспектор,
 //! сравнение 1:1, модальное ревью и безопасное удаление.
 
-use super::video_gui::show_scan_diagnostics_card;
+use super::video_gui::{fast_scan_mode_selector, show_scan_diagnostics_card};
 use super::*;
 use crate::cli::min_size_bytes;
 use crate::duplicates::{HashStats, reclaimable_bytes_for_selection};
@@ -372,11 +372,33 @@ impl VideoDupesApp {
         )
     }
 
+    /// Берёт состояние вкладки для отрисовки так, чтобы кнопка «ДИАГРАММЫ»,
+    /// рисуемая внутри `CentralPanel` через `app`, работала с тем же
+    /// `ChartsState`, а не с временной заглушкой. Заглушка получает реальный
+    /// график, а сразу после отрисовки полосы подвкладок состояние
+    /// возвращается в `state` через `std::mem::swap`.
+    fn take_media_tab_for_render(&mut self, kind: MediaKind) -> MediaTabState {
+        let slot = self
+            .media_state_mut(kind)
+            .expect("вкладка ФОТО/МУЗЫКА существует");
+        let mut placeholder = MediaTabState::placeholder(kind);
+        placeholder.charts = std::mem::take(&mut slot.charts);
+        std::mem::replace(slot, placeholder)
+    }
+
     fn put_media_tab(&mut self, state: MediaTabState) {
         let kind = state.kind;
         if let Some(slot) = self.media_state_mut(kind) {
             *slot = state;
         }
+    }
+
+    /// Запускает сканирование вкладки ФОТО/МУЗЫКА/ДОКУМЕНТЫ, временно
+    /// изымая её состояние из приложения (как это делает отрисовка вкладки).
+    fn start_media_scan_for_kind(&mut self, kind: MediaKind, ctx: &egui::Context) {
+        let mut state = self.take_media_tab(kind);
+        start_media_scan(self, &mut state, ctx);
+        self.put_media_tab(state);
     }
 
     /// Запускает задания превью активных фото- и музыкальных вкладок в общем
@@ -605,6 +627,7 @@ fn run_media_scan_worker(
     extensions: Vec<String>,
     min_bytes: u64,
     include_hidden: bool,
+    fast_scan_mode: bool,
     mode: SearchMode,
     threshold: u32,
     tolerance: f64,
@@ -664,13 +687,21 @@ fn run_media_scan_worker(
         ))
     };
 
-    if mode == SearchMode::Exact {
+    if fast_scan_mode || mode == SearchMode::Exact {
         let mut hash_stats = HashStats::default();
-        let groups = crate::duplicates::find_duplicate_groups_with_progress(
-            all_files,
-            &mut hash_stats,
-            progress,
-        );
+        let groups = if fast_scan_mode {
+            crate::duplicates::find_duplicate_groups_fast_with_progress(
+                all_files,
+                &mut hash_stats,
+                progress,
+            )
+        } else {
+            crate::duplicates::find_duplicate_groups_with_progress(
+                all_files,
+                &mut hash_stats,
+                progress,
+            )
+        };
         if progress.is_cancelled() {
             return Err("Операция отменена".into());
         }
@@ -805,6 +836,7 @@ fn start_media_scan(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &eg
     let extensions = state.config.extensions.clone();
     let min_bytes = min_size_bytes(state.config.min_size_kb / 1024.0);
     let include_hidden = state.config.include_hidden;
+    let fast_scan_mode = app.config.fast_scan_mode;
     let mode = state.config.mode;
     let threshold = state.config.similarity_threshold;
     let tolerance = state.config.duration_tolerance_sec;
@@ -819,6 +851,7 @@ fn start_media_scan(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &eg
             extensions,
             min_bytes,
             include_hidden,
+            fast_scan_mode,
             mode,
             threshold,
             tolerance,
@@ -1233,7 +1266,7 @@ pub(super) fn tab_button_label(
 /// извлекается из приложения, чтобы UI-замыкания могли свободно менять
 /// выделение и модель, а затем возвращается на место без потери кэша.
 pub(super) fn show_media_workspace(app: &mut VideoDupesApp, ctx: &egui::Context, kind: MediaKind) {
-    let mut state = app.take_media_tab(kind);
+    let mut state = app.take_media_tab_for_render(kind);
     let full_animations = app.config.animations == AnimationMode::Full;
     let scan_glints = app.config.animations != AnimationMode::Off;
     if !full_animations {
@@ -1299,6 +1332,10 @@ fn show_media_settings(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: 
                 &subtitle,
                 &format!("md_settings_scroll_{}", kind.cache_key()),
                 |ui| {
+                    if fast_scan_mode_selector(ui, &mut app.config.fast_scan_mode) {
+                        app.config_dirty = true;
+                        app.save_config_silently();
+                    }
                     config_card_icon(ui, Some(CardIcon::Sources), "ИСТОЧНИКИ", |ui| {
                         let drives = app.drives.clone();
                         let salt = format!("md_drive_chips_{}", kind.cache_key());
@@ -1575,7 +1612,9 @@ fn show_media_settings(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: 
             );
         });
     if scan_clicked {
-        start_media_scan(app, state, ctx);
+        app.request_scan(ctx, move |app, ctx| {
+            app.start_media_scan_for_kind(kind, ctx);
+        });
     }
     if cancel_clicked {
         if let Some(progress) = &state.scan_progress {
@@ -1600,6 +1639,15 @@ fn media_charts_title(kind: MediaKind) -> &'static str {
         MediaKind::Photo => "ФОТО",
         MediaKind::Music => "МУЗЫКА",
         MediaKind::Documents => "ДОКУМЕНТЫ",
+    }
+}
+
+/// Переносит состояние диаграмм, изменённое кнопкой в верхней полосе
+/// (`app.<вкладка>.charts` — временная заглушка), в реально отрисовываемое
+/// состояние вкладки. Без этого клик по «ДИАГРАММЫ» терялся при `put_media_tab`.
+fn sync_media_charts(app: &mut VideoDupesApp, state: &mut MediaTabState) {
+    if let Some(slot) = app.media_state_mut(state.kind) {
+        std::mem::swap(&mut state.charts, &mut slot.charts);
     }
 }
 
@@ -1630,6 +1678,7 @@ fn show_media_center(
             }))
             .show(ctx, |ui| {
                 render_center_subtab_bar(app, ui, ctx);
+                sync_media_charts(app, state);
                 workspace_header(ui, "УДАЛЕНИЕ // ВЫПОЛНЯЕТСЯ", "", None, false);
                 show_media_removal_ui(state, ui);
             });
@@ -1645,6 +1694,7 @@ fn show_media_center(
             }))
             .show(ctx, |ui| {
                 render_center_subtab_bar(app, ui, ctx);
+                sync_media_charts(app, state);
                 workspace_header(ui, "СКАНИРОВАНИЕ // ИДЁТ ОБРАБОТКА", "", None, false);
                 show_media_scanning_ui(state, ui, full_animations, scan_glints);
             });
@@ -1660,6 +1710,7 @@ fn show_media_center(
             }))
             .show(ctx, |ui| {
                 render_center_subtab_bar(app, ui, ctx);
+                sync_media_charts(app, state);
                 workspace_header(
                     ui,
                     "ОЖИДАНИЕ ЗАПУСКА // ВЫБЕРИТЕ ИСТОЧНИКИ СЛЕВА",
@@ -1672,11 +1723,21 @@ fn show_media_center(
                     fx::paint_ambient_workspace(ui.painter(), ui.max_rect(), now);
                 }
                 let chart_now = ui.input(|input| input.time);
-                if state.charts.factor(chart_now, full_animations) > 0.002 {
-                    render_charts_empty_state(ui, media_charts_title(state.kind));
-                    ui.add_space(8.0);
+                let charts_visible = state.charts.factor(chart_now, full_animations) > 0.002;
+                reserve_idle_charts_slot(ui, charts_visible, media_charts_title(state.kind));
+                let custom_folders = custom_source_folders(&state.config.folders);
+                if custom_folders.is_empty() {
+                    show_media_empty_state(
+                        ui,
+                        state.kind,
+                        false,
+                        None,
+                        app.steps_guide_anim_start,
+                        app.config.animations == AnimationMode::Full,
+                    );
+                } else {
+                    render_selected_folders_showcase(ui, &custom_folders, &mut app.folder_showcase);
                 }
-                show_media_empty_state(ui, state.kind, false, None);
             });
         return;
     }
@@ -1701,6 +1762,7 @@ fn show_media_center(
         }))
         .show(ctx, |ui| {
             render_center_subtab_bar(app, ui, ctx);
+            sync_media_charts(app, state);
             if let Some(animation) = freed_animation {
                 let now = ui.input(|input| input.time);
                 draw_freed_banner(ui, &animation, now);
@@ -1709,11 +1771,16 @@ fn show_media_center(
             if model.groups.is_empty() {
                 workspace_header(ui, "ДУБЛИКАТЫ НЕ НАЙДЕНЫ", "", None, false);
                 let chart_now = ui.input(|input| input.time);
-                if state.charts.factor(chart_now, full_animations) > 0.002 {
-                    render_charts_empty_state(ui, media_charts_title(kind));
-                    ui.add_space(8.0);
-                }
-                show_media_empty_state(ui, kind, true, model.notice.as_deref());
+                let charts_visible = state.charts.factor(chart_now, full_animations) > 0.002;
+                reserve_idle_charts_slot(ui, charts_visible, media_charts_title(kind));
+                show_media_empty_state(
+                    ui,
+                    kind,
+                    true,
+                    model.notice.as_deref(),
+                    app.steps_guide_anim_start,
+                    app.config.animations == AnimationMode::Full,
+                );
                 analysis_error_banner(
                     ui,
                     model.failed_analysis,
@@ -2147,6 +2214,8 @@ fn show_media_empty_state(
     kind: MediaKind,
     no_results: bool,
     diagnostic: Option<&str>,
+    steps_guide_anim_start: Option<std::time::Instant>,
+    animations_enabled: bool,
 ) {
     if no_results {
         ui.vertical_centered(|ui| {
@@ -2205,18 +2274,7 @@ fn show_media_empty_state(
         }
         MediaKind::Video => "Выберите источники, настройте фильтры и запустите проверку.",
     };
-    let available_width = ui.available_width();
-    let narrow = available_width < 500.0;
-    let card_width = available_width.min(590.0);
-    let content_height = if narrow { 340.0 } else { 242.0 };
-    let top = ((ui.available_height() - content_height) * 0.44).clamp(22.0, 210.0);
-    let steps = [
-        "Выберите диски/папки слева",
-        "Настройте фильтры",
-        "Запустите сканирование",
-    ];
     ui.vertical_centered(|ui| {
-        ui.add_space(top);
         ui.label(
             RichText::new("СКАНИРОВАНИЕ НЕ ЗАПУЩЕНО")
                 .size(25.0)
@@ -2226,62 +2284,7 @@ fn show_media_empty_state(
         ui.add_space(10.0);
         ui.label(RichText::new(subtitle).size(14.0).color(MUTED));
         ui.add_space(22.0);
-        Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(18, 18, 22, 238))
-            .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-            .corner_radius(CornerRadius::same(2))
-            .inner_margin(Margin::symmetric(16, 12))
-            .show(ui, |ui| {
-                ui.set_width((card_width - 32.0).max(160.0));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("ПОРЯДОК ДЕЙСТВИЙ")
-                            .size(12.0)
-                            .color(ACCENT_BRIGHT)
-                            .strong(),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("3 ШАГА").size(11.5).color(MUTED));
-                    });
-                });
-                ui.add_space(5.0);
-                draw_hrule(ui);
-                ui.add_space(9.0);
-                if narrow {
-                    for (index, step) in steps.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            step_badge(ui, index + 1);
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(*step).size(13.5).color(TEXT));
-                        });
-                        if index + 1 < steps.len() {
-                            ui.horizontal(|ui| {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new("↓").size(12.8).color(MUTED));
-                            });
-                        }
-                    }
-                } else {
-                    let inner_width = (card_width - 32.0).max(300.0);
-                    let step_width = ((inner_width - 48.0) / 3.0).max(80.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
-                        for (index, step) in steps.iter().enumerate() {
-                            ui.vertical(|ui| {
-                                ui.set_width(step_width);
-                                step_badge(ui, index + 1);
-                                ui.add_space(7.0);
-                                ui.label(RichText::new(*step).size(13.5).color(TEXT));
-                            });
-                            if index + 1 < steps.len() {
-                                ui.add_space(2.0);
-                                ui.label(RichText::new("→").size(15.0).color(ACCENT_BRIGHT));
-                                ui.add_space(2.0);
-                            }
-                        }
-                    });
-                }
-            });
+        render_steps_guide_card(ui, steps_guide_anim_start, animations_enabled);
         ui.add_space(14.0);
         ui.label(
             RichText::new("Настройки этой вкладки независимы и сохраняются в config.json.")
@@ -4215,6 +4218,7 @@ mod tests {
             Vec::new(),
             0,
             false,
+            false,
             SearchMode::Similar,
             8,
             2.0,
@@ -4245,6 +4249,7 @@ mod tests {
             Vec::new(),
             0,
             false,
+            false,
             SearchMode::Exact,
             8,
             2.0,
@@ -4266,6 +4271,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             0,
+            false,
             false,
             SearchMode::Exact,
             8,
@@ -4292,6 +4298,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             0,
+            false,
             false,
             SearchMode::Similar,
             8,
@@ -4333,6 +4340,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             0,
+            false,
             false,
             SearchMode::Exact,
             8,

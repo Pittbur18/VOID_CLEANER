@@ -2,14 +2,16 @@
 //! автоопределение системного тома и профиля пользователя, фильтрация
 //! кандидатов на удаление и устойчивое к блокировкам удаление файлов.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::removal::{
@@ -32,6 +34,11 @@ pub const ORPHAN_MIN_AGE: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 /// Предохранитель для предпросмотра: слишком большие деревья не обходим
 /// целиком и не помечаем как осиротевшие.
 const ORPHAN_SCAN_MAX_ENTRIES: u64 = 150_000;
+/// Каталог карантина в корне системного диска. Папки приложений никогда не
+/// удаляются безвозвратно: они переносятся сюда и могут быть возвращены.
+pub const APPDATA_QUARANTINE_DIR: &str = "_VOID_APPDATA_QUARANTINE";
+/// Минимальный возраст неактивной папки по умолчанию для «ПРИЗРАКОВ APPDATA».
+pub const APPDATA_DEFAULT_MIN_AGE_DAYS: u64 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SystemCategory {
@@ -184,7 +191,7 @@ impl SystemCategory {
                 "Безопасно: SquirrelTemp и только временные журналы/трассировки в Package Cache. Зарегистрированные MSI-пакеты, CAB-полезная нагрузка и установленные программы не удаляются."
             }
             Self::GpuInstallers => {
-                "Безопасно: только распакованные установочные наборы NVIDIA и AMD в C:\\NVIDIA и C:\\AMD. Установленные драйверы, системные папки и данные пользователя не затрагиваются."
+                "Безопасно: только установочные файлы и известные каталоги распаковки драйверов NVIDIA и AMD в C:\\NVIDIA и C:\\AMD. Посторонние файлы и данные пользователя не затрагиваются."
             }
             Self::LauncherCache => {
                 "Безопасно: только веб- и загрузочные кэши Steam (appcache\\httpcache, depotcache) и Epic Games (Saved\\webcache*). Игры, steamapps, сохранения и настройки не затрагиваются."
@@ -198,12 +205,12 @@ impl SystemCategory {
         }
     }
 
-    /// Галочка по умолчанию: кэш обновлений, тяжёлые кэши разработки и кэш
-    /// мессенджеров выключены, остальные категории включены.
+    /// Галочка по умолчанию: кэш обновлений, тяжёлые кэши разработки, кэш
+    /// мессенджеров и установщики GPU выключены, остальные категории включены.
     pub fn default_selected(self) -> bool {
         !matches!(
             self,
-            Self::WindowsUpdate | Self::DevCaches | Self::MessengerCache
+            Self::WindowsUpdate | Self::DevCaches | Self::MessengerCache | Self::GpuInstallers
         )
     }
 
@@ -331,11 +338,10 @@ impl SystemLocations {
                 local.join("D3DSCache"),
             ]),
             thumbnail_dirs: vec![local.join("Microsoft").join("Windows").join("Explorer")],
-            wer_dirs: dedupe(vec![
-                local.join("CrashDumps"),
-                wer.join("ReportArchive"),
-                wer.join("ReportQueue"),
-            ]),
+            // Архивы и очередь WER принадлежат отдельной категории
+            // `WerReports`; в `ErrorDumps` оставляем только дампы сбоев,
+            // чтобы один и тот же файл не считался дважды.
+            wer_dirs: dedupe(vec![local.join("CrashDumps")]),
             update_dirs: vec![windows.join("SoftwareDistribution").join("Download")],
             wer_report_dirs: dedupe(vec![
                 local_wer.join("ReportArchive"),
@@ -593,11 +599,132 @@ pub struct DevBuildCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrphanFolder {
     pub path: PathBuf,
+    /// Корень, внутри которого найдена папка: `%LOCALAPPDATA%` или `%APPDATA%`.
+    pub scope: AppDataScope,
     pub bytes: u64,
     pub files: u64,
     pub last_activity: Option<SystemTime>,
     pub age_days: u64,
     pub reason: String,
+}
+
+/// Корень данных приложения: локальный или роуминг-профиль.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AppDataScope {
+    Local,
+    Roaming,
+}
+
+impl AppDataScope {
+    /// Подпись и имя подкаталога внутри карантина.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Roaming => "Roaming",
+        }
+    }
+}
+
+/// Настройки сканирования «ПРИЗРАКОВ APPDATA».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppDataScanOptions {
+    pub include_local: bool,
+    pub include_roaming: bool,
+    pub min_age_days: u64,
+}
+
+impl Default for AppDataScanOptions {
+    fn default() -> Self {
+        Self {
+            include_local: true,
+            include_roaming: true,
+            min_age_days: APPDATA_DEFAULT_MIN_AGE_DAYS,
+        }
+    }
+}
+
+/// Результат безопасного сканирования верхнеуровневых папок AppData.
+#[derive(Debug, Clone, Default)]
+pub struct AppDataScan {
+    pub folders: Vec<OrphanFolder>,
+    pub scanned_dirs: usize,
+    pub skipped_protected: usize,
+    pub skipped_installed: usize,
+    pub errors: usize,
+    pub cancelled: bool,
+}
+
+impl AppDataScan {
+    pub fn total_bytes(&self) -> u64 {
+        self.folders
+            .iter()
+            .map(|folder| folder.bytes)
+            .fold(0_u64, u64::saturating_add)
+    }
+}
+
+/// Запрос на перенос одной папки в карантин с ожидаемым снимком состояния.
+#[derive(Debug, Clone)]
+pub struct AppDataQuarantineRequest {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub files: u64,
+    pub last_activity: Option<SystemTime>,
+}
+
+impl From<&OrphanFolder> for AppDataQuarantineRequest {
+    fn from(folder: &OrphanFolder) -> Self {
+        Self {
+            path: folder.path.clone(),
+            bytes: folder.bytes,
+            files: folder.files,
+            last_activity: folder.last_activity,
+        }
+    }
+}
+
+/// Запись манифеста отката для одной перенесённой папки.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppDataQuarantineEntry {
+    pub original_path: String,
+    pub quarantine_path: String,
+    pub scope: AppDataScope,
+    pub folder_name: String,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+/// Содержимое `_VOID_APPDATA_QUARANTINE\last_quarantine.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppDataQuarantineManifest {
+    pub version: u32,
+    pub created_utc: String,
+    pub batch: String,
+    pub entries: Vec<AppDataQuarantineEntry>,
+}
+
+/// Итог переноса выбранных папок в карантин.
+#[derive(Debug, Clone, Default)]
+pub struct AppDataQuarantineReport {
+    pub moved: usize,
+    pub bytes: u64,
+    pub files: u64,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+    pub moved_paths: Vec<PathBuf>,
+    pub batch: Option<String>,
+    pub manifest_path: Option<PathBuf>,
+    pub cancelled: bool,
+}
+
+/// Итог 1-click отката последнего карантина.
+#[derive(Debug, Clone, Default)]
+pub struct AppDataUndoReport {
+    pub restored: usize,
+    pub restored_bytes: u64,
+    pub skipped: usize,
+    pub remaining: usize,
+    pub errors: Vec<String>,
 }
 
 /// Порог и возраст для консервативного предпросмотра осиротевших папок.
@@ -779,6 +906,11 @@ pub fn is_within(root: &Path, candidate: &Path) -> bool {
     candidate_key.starts_with(&root_key)
         && (root_key.ends_with('\\')
             || candidate_key.as_bytes().get(root_key.len()) == Some(&b'\\'))
+}
+
+/// `candidate` совпадает с `root` или находится строго внутри него.
+fn is_same_or_within(root: &Path, candidate: &Path) -> bool {
+    normalized_key(root) == normalized_key(candidate) || is_within(root, candidate)
 }
 
 /// Пользовательское исключение: путь совпадает с исключённым файлом/папкой
@@ -1201,6 +1333,58 @@ pub fn installer_cache_name_allowed(root: &Path, file_name: &std::ffi::OsStr) ->
         })
 }
 
+/// Известные каталоги, в которые NVIDIA/AMD распаковывают установщики
+/// драйверов. Файлы вне этих каталогов допустимы только как явные
+/// установочные артефакты.
+const GPU_INSTALLER_DIRS: &[&str] = &[
+    "displaydriver",
+    "nvi2",
+    "physx",
+    "gfexperience",
+    "packages",
+    "bin64",
+    "config",
+];
+
+/// Установочные артефакты GPU-драйверов: `setup.exe` и типовые расширения.
+pub fn gpu_installer_artifact_name(file_name: &std::ffi::OsStr) -> bool {
+    let name = file_name.to_string_lossy();
+    if name.eq_ignore_ascii_case("setup.exe") {
+        return true;
+    }
+    Path::new(file_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "msi" | "cab" | "inf" | "cat" | "sys"
+            )
+        })
+}
+
+/// Строгий белый список для `C:\NVIDIA` и `C:\AMD`: произвольные файлы
+/// пользователя (например, `NVIDIA\notes.txt`) не должны попадать в очистку.
+pub fn gpu_installer_relative_allowed(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut components = Vec::new();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        components.push(name.to_string_lossy().to_ascii_lowercase());
+    }
+    let Some((file_name, directories)) = components.split_last() else {
+        return false;
+    };
+    gpu_installer_artifact_name(std::ffi::OsStr::new(file_name))
+        || directories
+            .iter()
+            .any(|directory| GPU_INSTALLER_DIRS.contains(&directory.as_str()))
+}
+
 fn is_reparse_meta(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
@@ -1339,6 +1523,10 @@ fn collect_eligible_with_options(
             continue;
         }
         if category == SystemCategory::InstallerCaches && !installer_cache_name_allowed(root, name)
+        {
+            continue;
+        }
+        if category == SystemCategory::GpuInstallers && !gpu_installer_relative_allowed(root, path)
         {
             continue;
         }
@@ -1584,6 +1772,13 @@ pub fn scan_system_with_options(
         categories: std::array::from_fn(|_| CategoryScan::default()),
         ..SystemScan::default()
     };
+    // WER-архивы исторически попадали и в `ErrorDumps`, и в `WerReports`.
+    // Для этих двух категорий ведём общий набор путей: `.wer` из
+    // ReportArchive/ReportQueue считается строго один раз и достаётся
+    // более конкретной категории `WerReports`. Остальные категории
+    // сохраняют прежний подсчёт.
+    let mut wer_visited_paths: HashSet<String> = HashSet::new();
+    let wer_report_roots = dedupe(locations.wer_report_dirs.clone());
     for category in SystemCategory::ALL {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -1614,6 +1809,20 @@ pub fn scan_system_with_options(
                 );
                 result.errors = result.errors.saturating_add(errors);
                 for (path, bytes) in files {
+                    if category == SystemCategory::ErrorDumps
+                        && wer_report_roots
+                            .iter()
+                            .any(|report_root| is_same_or_within(report_root, &path))
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        category,
+                        SystemCategory::ErrorDumps | SystemCategory::WerReports
+                    ) && !wer_visited_paths.insert(normalized_key(&path))
+                    {
+                        continue;
+                    }
                     result.files = result.files.saturating_add(1);
                     result.bytes = result.bytes.saturating_add(bytes);
                     push_top(&mut result.top_files, FileEntry { path, bytes });
@@ -1988,6 +2197,17 @@ const KNOWN_APP_DATA_DIRS: &[&str] = &[
     "package cache",
     "placeholdertilelogfolder",
     "windowsapps",
+    "gog.com",
+    "battle.net",
+    "gog galaxy",
+    "battlenet",
+    "epicgameslauncher",
+    "epic games",
+    "_void_appdata_quarantine",
+    "video_dupes",
+    "video dupes",
+    "void_cleaner",
+    "media_dupes",
 ];
 
 fn is_orphan_dir_name_candidate(name: &str) -> bool {
@@ -2031,34 +2251,157 @@ fn has_install_markers(dir: &Path, cancel: &AtomicBool) -> bool {
     false
 }
 
-/// Только предпросмотр: прямые дочерние папки `%LOCALAPPDATA%`/`%APPDATA%`,
-/// достаточно крупные, давно не изменявшиеся и без признаков установленного
-/// приложения. Результат никогда не передаётся в очистку.
-fn collect_orphan_preview(
+/// Нормализованное имя программы/вендора: только буквы и цифры в нижнем регистре.
+fn normalized_soft_name(name: &str) -> String {
+    name.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
+/// Папка AppData совпадает с установленной программой, её вендором или
+/// подстрокой зарегистрированного имени. Любое сомнение — защищаем папку.
+fn installed_name_conflicts(folder_name: &str, installed: &[String]) -> bool {
+    let folder = normalized_soft_name(folder_name);
+    if folder.len() < 3 {
+        return true;
+    }
+    installed.iter().any(|token| {
+        token.len() >= 3
+            && (token == &folder
+                || token.contains(folder.as_str())
+                || (folder.len() >= 4 && folder.contains(token.as_str())))
+    })
+}
+
+/// Имена установленных программ из `Program Files*` и ключей Uninstall
+/// реестра Windows. Ошибка чтения реестра не мешает сканированию.
+#[cfg(windows)]
+fn installed_program_names() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const UNINSTALL_KEYS: [&str; 3] = [
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    ];
+
+    let mut raw: Vec<String> = Vec::new();
+    for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        let Some(root) = env_path(variable) else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            raw.push(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+    for key in UNINSTALL_KEYS {
+        let Ok(output) = Command::new("reg.exe")
+            .args(["query", key, "/s", "/v", "DisplayName"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("HKEY_") {
+                if let Some(last) = trimmed.rsplit('\\').next() {
+                    raw.push(last.to_string());
+                }
+            } else if let Some((_, value)) = trimmed.split_once("REG_SZ") {
+                let value = value.trim();
+                if !value.is_empty() {
+                    raw.push(value.to_string());
+                }
+            }
+        }
+    }
+    let mut names: Vec<String> = raw
+        .iter()
+        .map(|name| normalized_soft_name(name))
+        .filter(|name| name.len() >= 3)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[cfg(not(windows))]
+fn installed_program_names() -> Vec<String> {
+    Vec::new()
+}
+
+#[derive(Debug, Clone, Default)]
+struct OrphanCandidates {
+    folders: Vec<OrphanFolder>,
+    scanned_dirs: usize,
+    skipped_protected: usize,
+    skipped_installed: usize,
+    errors: usize,
+    cancelled: bool,
+}
+
+/// Общий детектор прямых дочерних папок `%LOCALAPPDATA%`/`%APPDATA%`:
+/// статический белый список, сверка с установленными программами, маркеры
+/// установки, точный размер и возраст последней активности.
+#[allow(clippy::too_many_arguments)]
+fn collect_orphan_candidates(
     locations: &SystemLocations,
+    scopes: &[AppDataScope],
     now: SystemTime,
     cancel: &AtomicBool,
     policy: OrphanPolicy,
-) -> Vec<OrphanFolder> {
-    let mut found = Vec::new();
-    for root in locations.orphan_preview_roots() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        if !root.is_absolute() || is_protected_root(&root) {
+    max_entries: Option<u64>,
+    installed: &[String],
+    preview: bool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> OrphanCandidates {
+    let mut result = OrphanCandidates::default();
+    let mut roots: Vec<(PathBuf, AppDataScope)> = Vec::new();
+    for scope in scopes {
+        let root = match scope {
+            AppDataScope::Local => &locations.local_app_data,
+            AppDataScope::Roaming => &locations.roaming_app_data,
+        };
+        if roots
+            .iter()
+            .any(|(existing, _)| normalized_key(existing) == normalized_key(root))
+        {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&root) else {
+        roots.push((root.clone(), *scope));
+    }
+
+    let mut queued: Vec<(PathBuf, AppDataScope, Option<SystemTime>)> = Vec::new();
+    for (root, scope) in &roots {
+        if cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            break;
+        }
+        if !root.is_absolute() || is_protected_root(root) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(root) else {
+            result.errors = result.errors.saturating_add(1);
             continue;
         };
         if !meta.is_dir() || is_reparse_meta(&meta) {
             continue;
         }
-        let Ok(entries) = fs::read_dir(&root) else {
+        let Ok(entries) = fs::read_dir(root) else {
+            result.errors = result.errors.saturating_add(1);
             continue;
         };
         for entry in entries.flatten() {
             if cancel.load(Ordering::Relaxed) {
+                result.cancelled = true;
                 break;
             }
             let path = entry.path();
@@ -2072,30 +2415,583 @@ fn collect_orphan_preview(
                 continue;
             };
             if !is_orphan_dir_name_candidate(name) {
+                result.skipped_protected = result.skipped_protected.saturating_add(1);
                 continue;
             }
-            if has_install_markers(&path, cancel) {
+            if !installed.is_empty() && installed_name_conflicts(name, installed) {
+                result.skipped_installed = result.skipped_installed.saturating_add(1);
                 continue;
             }
-            let Some(summary) = summarize_dir(&path, cancel, Some(ORPHAN_SCAN_MAX_ENTRIES)) else {
-                continue;
-            };
-            let Some(verdict) = orphan_verdict(summary.bytes, summary.last_activity, now, policy)
-            else {
-                continue;
-            };
-            found.push(OrphanFolder {
-                path,
-                bytes: summary.bytes,
-                files: summary.files,
-                last_activity: summary.last_activity,
-                age_days: verdict.age_days,
-                reason: verdict.reason,
-            });
+            queued.push((path, *scope, meta.modified().ok()));
         }
     }
-    found.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
-    found
+
+    result.scanned_dirs = queued.len();
+    let total = queued.len();
+    progress(0, total);
+    for (index, (path, scope, folder_mtime)) in queued.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            break;
+        }
+        if has_install_markers(&path, cancel) {
+            result.skipped_installed = result.skipped_installed.saturating_add(1);
+            progress(index + 1, total);
+            continue;
+        }
+        let Some(summary) = summarize_dir(&path, cancel, max_entries) else {
+            if cancel.load(Ordering::Relaxed) {
+                result.cancelled = true;
+                break;
+            }
+            result.errors = result.errors.saturating_add(1);
+            progress(index + 1, total);
+            continue;
+        };
+        let last_activity = summary.last_activity.or(folder_mtime);
+        let Some(verdict) = orphan_verdict(summary.bytes, last_activity, now, policy) else {
+            progress(index + 1, total);
+            continue;
+        };
+        let reason = if preview {
+            verdict.reason
+        } else {
+            format!(
+                "Нет признаков установленного приложения; файлы не менялись {} дн. Кандидат в карантин (без удаления).",
+                verdict.age_days
+            )
+        };
+        result.folders.push(OrphanFolder {
+            path,
+            scope,
+            bytes: summary.bytes,
+            files: summary.files,
+            last_activity,
+            age_days: verdict.age_days,
+            reason,
+        });
+        progress(index + 1, total);
+    }
+    result
+        .folders
+        .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    result
+}
+
+/// Только предпросмотр: прямые дочерние папки `%LOCALAPPDATA%`/`%APPDATA%`,
+/// достаточно крупные, давно не изменявшиеся и без признаков установленного
+/// приложения. Результат никогда не передаётся в очистку.
+fn collect_orphan_preview(
+    locations: &SystemLocations,
+    now: SystemTime,
+    cancel: &AtomicBool,
+    policy: OrphanPolicy,
+) -> Vec<OrphanFolder> {
+    collect_orphan_candidates(
+        locations,
+        &[AppDataScope::Local, AppDataScope::Roaming],
+        now,
+        cancel,
+        policy,
+        Some(ORPHAN_SCAN_MAX_ENTRIES),
+        &[],
+        true,
+        &mut |_, _| {},
+    )
+    .folders
+}
+
+/// Полное безопасное сканирование «ПРИЗРАКОВ APPDATA». Ничего не удаляет:
+/// результат используется только для явного переноса в карантин.
+pub fn scan_appdata_orphans(
+    locations: &SystemLocations,
+    options: &AppDataScanOptions,
+    cancel: Arc<AtomicBool>,
+    progress: &mut dyn FnMut(usize, usize),
+) -> AppDataScan {
+    let mut scopes = Vec::new();
+    if options.include_local {
+        scopes.push(AppDataScope::Local);
+    }
+    if options.include_roaming {
+        scopes.push(AppDataScope::Roaming);
+    }
+    let policy = OrphanPolicy {
+        min_bytes: 0,
+        min_age: Duration::from_secs(options.min_age_days.max(1).saturating_mul(24 * 60 * 60)),
+    };
+    let installed = installed_program_names();
+    let candidates = collect_orphan_candidates(
+        locations,
+        &scopes,
+        SystemTime::now(),
+        &cancel,
+        policy,
+        None,
+        &installed,
+        false,
+        progress,
+    );
+    AppDataScan {
+        folders: candidates.folders,
+        scanned_dirs: candidates.scanned_dirs,
+        skipped_protected: candidates.skipped_protected,
+        skipped_installed: candidates.skipped_installed,
+        errors: candidates.errors,
+        cancelled: candidates.cancelled,
+    }
+}
+
+/// Корень карантина: `<SystemDrive>\_VOID_APPDATA_QUARANTINE`.
+pub fn appdata_quarantine_root(locations: &SystemLocations) -> PathBuf {
+    locations.system_drive.join(APPDATA_QUARANTINE_DIR)
+}
+
+fn appdata_manifest_path(locations: &SystemLocations) -> PathBuf {
+    appdata_quarantine_root(locations).join("last_quarantine.json")
+}
+
+/// `path` — прямой дочерний каталог `%LOCALAPPDATA%` или `%APPDATA%`.
+fn appdata_scope_for(locations: &SystemLocations, path: &Path) -> Option<AppDataScope> {
+    let parent = path.parent()?;
+    let key = normalized_key(parent);
+    if key == normalized_key(&locations.local_app_data) {
+        Some(AppDataScope::Local)
+    } else if key == normalized_key(&locations.roaming_app_data) {
+        Some(AppDataScope::Roaming)
+    } else {
+        None
+    }
+}
+
+fn appdata_root_for(locations: &SystemLocations, scope: AppDataScope) -> &Path {
+    match scope {
+        AppDataScope::Local => &locations.local_app_data,
+        AppDataScope::Roaming => &locations.roaming_app_data,
+    }
+}
+
+/// Дата и время в UTC в формате имени пакета и ISO-подобной метки манифеста.
+fn utc_stamp(now: SystemTime) -> (String, String) {
+    let seconds = now
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let days = (seconds / 86_400) as i64;
+    let rem = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    (
+        format!("{year:04}{month:02}{day:02}_{hour:02}{minute:02}{second:02}"),
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"),
+    )
+}
+
+/// Преобразование числа дней от 1970-01-01 в гражданскую дату (UTC).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (year + i64::from(month <= 2), month as u32, day as u32)
+}
+
+fn create_unique_batch_dir(root: &Path, base: &str) -> io::Result<(PathBuf, String)> {
+    fs::create_dir_all(root)?;
+    let mut suffix = 1_u32;
+    loop {
+        let name = if suffix == 1 {
+            base.to_string()
+        } else {
+            format!("{base}_{suffix}")
+        };
+        let dir = root.join(&name);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok((dir, name)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                suffix = suffix.saturating_add(1);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn write_appdata_manifest(path: &Path, manifest: &AppDataQuarantineManifest) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(manifest).map_err(io::Error::other)?;
+    let temp = path.with_extension("json.tmp");
+    fs::write(&temp, json)?;
+    if fs::rename(&temp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(path);
+    fs::rename(&temp, path)
+}
+
+/// Рекурсивное копирование без перехода по ссылкам (только для переноса
+/// между томами, когда `rename` возвращает ошибку смены тома).
+fn copy_dir_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = destination.join(entry.file_name());
+        if file_type.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reparse-точка внутри переносимой папки",
+            ));
+        }
+        if file_type.is_dir() {
+            copy_dir_tree(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Переносит каталог: обычный `rename`, а при смене тома — безопасное
+/// копирование с последующим удалением исходника. Блокировки и ошибки
+/// возвращаются вызывающей стороне и никогда не приводят к потере данных.
+fn move_directory(source: &Path, destination: &Path) -> io::Result<()> {
+    match fs::rename(source, destination) {
+        Ok(()) => Ok(()),
+        Err(error) if matches!(error.raw_os_error(), Some(17 | 18)) => {
+            if let Err(error) = copy_dir_tree(source, destination) {
+                let _ = fs::remove_dir_all(destination);
+                return Err(error);
+            }
+            fs::remove_dir_all(source)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn prune_empty_dirs(start: &Path, stop: &Path) {
+    let mut current = Some(start);
+    while let Some(dir) = current {
+        if !is_within(stop, dir) || fs::remove_dir(dir).is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
+fn validate_appdata_quarantine_source(
+    locations: &SystemLocations,
+    path: &Path,
+    installed: &[String],
+    cancel: &AtomicBool,
+) -> Result<AppDataScope, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("операция отменена".to_string());
+    }
+    let scope = appdata_scope_for(locations, path)
+        .ok_or_else(|| "папка не является прямым потомком %LOCALAPPDATA%/%APPDATA%".to_string())?;
+    if !path.is_absolute() {
+        return Err("путь не абсолютный".to_string());
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "недопустимое имя папки".to_string())?;
+    if !is_orphan_dir_name_candidate(name) {
+        return Err("папка входит в защищённый белый список".to_string());
+    }
+    if installed_name_conflicts(name, installed) {
+        return Err("имя совпадает с установленной программой".to_string());
+    }
+    let meta = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if !meta.is_dir() || is_reparse_meta(&meta) {
+        return Err("папка отсутствует или является reparse-точкой".to_string());
+    }
+    if has_install_markers(path, cancel) {
+        return Err("в папке есть признаки установленного приложения".to_string());
+    }
+    Ok(scope)
+}
+
+/// Переносит явно выбранные папки в карантин
+/// `<SystemDrive>\_VOID_APPDATA_QUARANTINE\<YYYYMMDD_HHMMSS>\<Local|Roaming>\<Имя>`.
+/// Перед каждым переносом повторно проверяются путь, белый список, маркеры
+/// установки и неизменность снимка (размер, число файлов, mtime). После
+/// каждого успешного переноса обновляется JSON-манифест отката. Папки
+/// никогда не удаляются безвозвратно; заблокированные пропускаются.
+pub fn quarantine_appdata_folders(
+    locations: &SystemLocations,
+    requests: &[AppDataQuarantineRequest],
+    cancel: Arc<AtomicBool>,
+) -> AppDataQuarantineReport {
+    let mut report = AppDataQuarantineReport::default();
+    let quarantine_root = appdata_quarantine_root(locations);
+    let manifest_path = appdata_manifest_path(locations);
+    let installed = installed_program_names();
+    let (stamp, created_utc) = utc_stamp(SystemTime::now());
+    let mut batch_name = String::new();
+    let mut batch_dir: Option<PathBuf> = None;
+    let mut entries: Vec<AppDataQuarantineEntry> = Vec::new();
+
+    for request in requests {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            break;
+        }
+        let path = &request.path;
+        let scope = match validate_appdata_quarantine_source(locations, path, &installed, &cancel) {
+            Ok(scope) => scope,
+            Err(message) => {
+                report.skipped = report.skipped.saturating_add(1);
+                report.errors.push(format!("{}: {message}", path.display()));
+                continue;
+            }
+        };
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            report.skipped = report.skipped.saturating_add(1);
+            report.errors.push(format!(
+                "{}: папка исчезла после сканирования",
+                path.display()
+            ));
+            continue;
+        };
+        let Some(summary) = summarize_dir(path, &cancel, None) else {
+            if cancel.load(Ordering::Relaxed) {
+                report.cancelled = true;
+                break;
+            }
+            report.skipped = report.skipped.saturating_add(1);
+            report
+                .errors
+                .push(format!("{}: не удалось пересчитать папку", path.display()));
+            continue;
+        };
+        let last_activity = summary.last_activity.or(meta.modified().ok());
+        if summary.bytes != request.bytes
+            || summary.files != request.files
+            || last_activity != request.last_activity
+        {
+            report.skipped = report.skipped.saturating_add(1);
+            report.errors.push(format!(
+                "{}: содержимое изменилось после сканирования — пропущено",
+                path.display()
+            ));
+            continue;
+        }
+        if batch_dir.is_none() {
+            match create_unique_batch_dir(&quarantine_root, &stamp) {
+                Ok((dir, name)) => {
+                    batch_dir = Some(dir);
+                    batch_name = name;
+                }
+                Err(error) => {
+                    report.skipped = report.skipped.saturating_add(1);
+                    report.errors.push(format!(
+                        "не удалось создать карантин {}: {error}",
+                        quarantine_root.display()
+                    ));
+                    break;
+                }
+            }
+        }
+        let Some(directory) = batch_dir.as_ref() else {
+            continue;
+        };
+        let Some(folder_name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+        else {
+            report.skipped = report.skipped.saturating_add(1);
+            report
+                .errors
+                .push(format!("{}: недопустимое имя папки", path.display()));
+            continue;
+        };
+        let destination = directory.join(scope.label()).join(&folder_name);
+        if let Some(parent) = destination.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                report.skipped = report.skipped.saturating_add(1);
+                report.errors.push(format!(
+                    "{}: не удалось создать каталог карантина: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        }
+        if destination.exists() {
+            report.skipped = report.skipped.saturating_add(1);
+            report.errors.push(format!(
+                "{}: папка с таким именем уже есть в карантине",
+                path.display()
+            ));
+            continue;
+        }
+        match move_directory(path, &destination) {
+            Ok(()) => {
+                entries.push(AppDataQuarantineEntry {
+                    original_path: path.to_string_lossy().to_string(),
+                    quarantine_path: destination.to_string_lossy().to_string(),
+                    scope,
+                    folder_name,
+                    bytes: request.bytes,
+                    files: request.files,
+                });
+                let manifest = AppDataQuarantineManifest {
+                    version: 1,
+                    created_utc: created_utc.clone(),
+                    batch: batch_name.clone(),
+                    entries: entries.clone(),
+                };
+                if let Err(error) = write_appdata_manifest(&manifest_path, &manifest) {
+                    entries.pop();
+                    let _ = move_directory(&destination, path);
+                    report.skipped = report.skipped.saturating_add(1);
+                    report.errors.push(format!(
+                        "{}: перенос отменён — не удалось записать манифест отката: {error}",
+                        path.display()
+                    ));
+                    continue;
+                }
+                report.moved = report.moved.saturating_add(1);
+                report.bytes = report.bytes.saturating_add(request.bytes);
+                report.files = report.files.saturating_add(request.files);
+                report.moved_paths.push(path.clone());
+            }
+            Err(error) => {
+                report.skipped = report.skipped.saturating_add(1);
+                report.errors.push(format!(
+                    "{}: не удалось перенести ({error})",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    if report.moved > 0 {
+        report.batch = Some(batch_name);
+        report.manifest_path = Some(manifest_path);
+    } else if let Some(directory) = batch_dir {
+        let _ = fs::remove_dir_all(&directory);
+    }
+    report
+}
+
+/// Есть ли в последнем манифесте папки, которые можно вернуть на место.
+pub fn appdata_quarantine_available(locations: &SystemLocations) -> bool {
+    let root = appdata_quarantine_root(locations);
+    let Ok(text) = fs::read_to_string(appdata_manifest_path(locations)) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_str::<AppDataQuarantineManifest>(&text) else {
+        return false;
+    };
+    manifest.entries.iter().any(|entry| {
+        let quarantine_path = PathBuf::from(&entry.quarantine_path);
+        let original_path = PathBuf::from(&entry.original_path);
+        is_within(&root, &quarantine_path)
+            && fs::symlink_metadata(&quarantine_path)
+                .is_ok_and(|meta| meta.is_dir() && !is_reparse_meta(&meta))
+            && !original_path.exists()
+    })
+}
+
+/// 1-click Undo: возвращает последний пакет из карантина на исходные места
+/// `%LOCALAPPDATA%`/`%APPDATA%`, не перезаписывая существующие папки. Пустые
+/// подкаталоги карантина удаляются, оставшиеся записи сохраняются в манифесте.
+pub fn undo_last_appdata_quarantine(locations: &SystemLocations) -> AppDataUndoReport {
+    let mut report = AppDataUndoReport::default();
+    let quarantine_root = appdata_quarantine_root(locations);
+    let manifest_path = appdata_manifest_path(locations);
+    let Ok(text) = fs::read_to_string(&manifest_path) else {
+        report
+            .errors
+            .push("манифест последнего карантина не найден".to_string());
+        return report;
+    };
+    let Ok(mut manifest) = serde_json::from_str::<AppDataQuarantineManifest>(&text) else {
+        report
+            .errors
+            .push("манифест карантина повреждён и не может быть прочитан".to_string());
+        return report;
+    };
+    let mut remaining: Vec<AppDataQuarantineEntry> = Vec::new();
+    for entry in manifest.entries.clone() {
+        let root = appdata_root_for(locations, entry.scope);
+        let original = PathBuf::from(&entry.original_path);
+        let quarantine_path = PathBuf::from(&entry.quarantine_path);
+        let original_parent_ok = original
+            .parent()
+            .is_some_and(|parent| normalized_key(parent) == normalized_key(root));
+        let original_name_ok = original
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == entry.folder_name);
+        let quarantine_ok = is_within(&quarantine_root, &quarantine_path)
+            && fs::symlink_metadata(&quarantine_path)
+                .is_ok_and(|meta| meta.is_dir() && !is_reparse_meta(&meta));
+        if !original_parent_ok || !original_name_ok || !quarantine_ok {
+            report.skipped = report.skipped.saturating_add(1);
+            report.errors.push(format!(
+                "{}: запись манифеста некорректна или папка карантина отсутствует",
+                original.display()
+            ));
+            remaining.push(entry);
+            continue;
+        }
+        if original.exists() {
+            report.skipped = report.skipped.saturating_add(1);
+            report.errors.push(format!(
+                "{}: исходная папка уже существует — восстановление пропущено",
+                original.display()
+            ));
+            remaining.push(entry);
+            continue;
+        }
+        if let Some(parent) = original.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                report.skipped = report.skipped.saturating_add(1);
+                report.errors.push(format!(
+                    "{}: не удалось создать исходный каталог: {error}",
+                    original.display()
+                ));
+                remaining.push(entry);
+                continue;
+            }
+        }
+        match move_directory(&quarantine_path, &original) {
+            Ok(()) => {
+                report.restored = report.restored.saturating_add(1);
+                report.restored_bytes = report.restored_bytes.saturating_add(entry.bytes);
+                if let Some(parent) = quarantine_path.parent() {
+                    prune_empty_dirs(parent, &quarantine_root);
+                }
+            }
+            Err(error) => {
+                report.skipped = report.skipped.saturating_add(1);
+                report.errors.push(format!(
+                    "{}: не удалось восстановить ({error})",
+                    original.display()
+                ));
+                remaining.push(entry);
+            }
+        }
+    }
+    report.remaining = remaining.len();
+    if remaining.is_empty() {
+        let _ = fs::remove_file(&manifest_path);
+        let _ = fs::remove_dir(&quarantine_root);
+    } else {
+        manifest.entries = remaining;
+        let _ = write_appdata_manifest(&manifest_path, &manifest);
+    }
+    report
 }
 
 /// Ищет каталоги сборки в выбранных пользователем корнях. Внутрь найденного
@@ -2559,10 +3455,19 @@ mod tests {
         assert_eq!(locations.folders(SystemCategory::Temp).len(), 2);
         assert_eq!(locations.folders(SystemCategory::GpuCache).len(), 5);
         assert_eq!(locations.folders(SystemCategory::Thumbnails).len(), 1);
-        assert_eq!(locations.folders(SystemCategory::ErrorDumps).len(), 3);
+        // WER-архивы и очередь принадлежат только категории `WerReports`,
+        // поэтому в `ErrorDumps` остаётся лишь каталог CrashDumps.
+        assert_eq!(locations.folders(SystemCategory::ErrorDumps).len(), 1);
+        let error_dumps = locations.folders(SystemCategory::ErrorDumps);
+        let wer_reports = locations.folders(SystemCategory::WerReports);
+        assert!(
+            error_dumps
+                .iter()
+                .all(|path| !wer_reports.iter().any(|wer| is_same_or_within(wer, path))),
+            "каталоги WER не должны дублироваться в ErrorDumps"
+        );
         assert_eq!(locations.folders(SystemCategory::WindowsUpdate).len(), 1);
         assert_eq!(locations.folders(SystemCategory::RecycleBin).len(), 1);
-        let wer_reports = locations.folders(SystemCategory::WerReports);
         assert_eq!(wer_reports.len(), 4);
         assert!(wer_reports.iter().any(|p| {
             normalized_key(p).ends_with("localappdata\\microsoft\\windows\\wer\\reportarchive")
@@ -2797,6 +3702,7 @@ mod tests {
             assert_eq!(category.index(), position);
         }
         assert!(!SystemCategory::DevCaches.default_selected());
+        assert!(!SystemCategory::GpuInstallers.default_selected());
         for category in [
             SystemCategory::Temp,
             SystemCategory::GpuCache,
@@ -3180,6 +4086,134 @@ mod tests {
     }
 
     #[test]
+    fn appdata_scan_is_conservative_and_reports_scope() {
+        let base = temp_tree("appdata_scan");
+        let local = base.join("local");
+        let roaming = base.join("roaming");
+        fs::create_dir_all(&local).expect("create local");
+        fs::create_dir_all(&roaming).expect("create roaming");
+        let old_time = SystemTime::now() - Duration::from_secs(240 * 24 * 60 * 60);
+
+        let old = local.join("OldVendorData");
+        write_bytes(&old.join("blob.bin"), 64);
+        age_file(&old.join("blob.bin"), old_time);
+        let old_roaming = roaming.join("OldRoamingThing");
+        write_bytes(&old_roaming.join("blob.bin"), 64);
+        age_file(&old_roaming.join("blob.bin"), old_time);
+        let recent = local.join("RecentVendorData");
+        write_bytes(&recent.join("blob.bin"), 64);
+        let known = local.join("Microsoft");
+        write_bytes(&known.join("old.bin"), 64);
+        age_file(&known.join("old.bin"), old_time);
+        let installed = local.join("InstalledVendor");
+        write_bytes(&installed.join("app.exe"), 8);
+        age_file(&installed.join("app.exe"), old_time);
+
+        let locations = dev_test_locations(&base, Vec::new());
+        let options = AppDataScanOptions {
+            include_local: true,
+            include_roaming: true,
+            min_age_days: 30,
+        };
+        let scan = scan_appdata_orphans(
+            &locations,
+            &options,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_, _| {},
+        );
+        let names: Vec<String> = scan
+            .folders
+            .iter()
+            .map(|folder| {
+                folder
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert!(names.iter().any(|name| name == "OldVendorData"));
+        assert!(names.iter().any(|name| name == "OldRoamingThing"));
+        for skipped in ["RecentVendorData", "Microsoft", "InstalledVendor"] {
+            assert!(
+                !names.iter().any(|name| name == skipped),
+                "{skipped} must not be marked as orphaned"
+            );
+        }
+        let found_local = scan
+            .folders
+            .iter()
+            .find(|folder| folder.path == old)
+            .expect("local orphan");
+        assert_eq!(found_local.scope, AppDataScope::Local);
+        assert!(found_local.age_days >= 30);
+        let found_roaming = scan
+            .folders
+            .iter()
+            .find(|folder| folder.path == old_roaming)
+            .expect("roaming orphan");
+        assert_eq!(found_roaming.scope, AppDataScope::Roaming);
+        assert!(scan.skipped_protected >= 1);
+        assert!(scan.skipped_installed >= 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn appdata_quarantine_and_undo_roundtrip() {
+        let base = temp_tree("appdata_quarantine");
+        let local = base.join("local");
+        fs::create_dir_all(&local).expect("create local");
+        let old_time = SystemTime::now() - Duration::from_secs(240 * 24 * 60 * 60);
+        let folder = local.join("OldVendorData");
+        write_bytes(&folder.join("nested").join("blob.bin"), 64);
+        age_file(&folder.join("nested").join("blob.bin"), old_time);
+
+        let mut locations = dev_test_locations(&base, Vec::new());
+        locations.system_drive = base.join("sys");
+        let scan = scan_appdata_orphans(
+            &locations,
+            &AppDataScanOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            &mut |_, _| {},
+        );
+        let orphan = scan
+            .folders
+            .iter()
+            .find(|candidate| candidate.path == folder)
+            .expect("orphan candidate");
+        let request = AppDataQuarantineRequest::from(orphan);
+        let report = quarantine_appdata_folders(
+            &locations,
+            std::slice::from_ref(&request),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(report.moved, 1);
+        assert!(!folder.exists());
+        let quarantine_root = appdata_quarantine_root(&locations);
+        let manifest_path = quarantine_root.join("last_quarantine.json");
+        assert!(manifest_path.is_file());
+        assert!(report.manifest_path.is_some());
+        assert!(appdata_quarantine_available(&locations));
+        let manifest: AppDataQuarantineManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let entry = manifest.entries.first().expect("manifest entry");
+        let moved_path = PathBuf::from(&entry.quarantine_path);
+        assert!(moved_path.is_dir());
+        assert!(is_within(&quarantine_root, &moved_path));
+        assert!(entry.quarantine_path.contains("Local"));
+
+        let undo = undo_last_appdata_quarantine(&locations);
+        assert_eq!(undo.restored, 1);
+        assert_eq!(undo.remaining, 0);
+        assert!(folder.join("nested").join("blob.bin").is_file());
+        assert!(!moved_path.exists());
+        assert!(!manifest_path.exists());
+        assert!(!quarantine_root.exists());
+        assert!(!appdata_quarantine_available(&locations));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn dev_build_dirs_require_category_and_explicit_valid_choice() {
         let base = temp_tree("build_clean");
         let root = base.join("root");
@@ -3238,9 +4272,11 @@ mod tests {
                     .expect("category must be in ALL")
             );
         }
-        // Прежняя небезопасная категория и кэш обновлений остаются выключены.
+        // Прежняя небезопасная категория, кэш обновлений и установщики GPU
+        // остаются выключены по умолчанию.
         assert!(!SystemCategory::DevCaches.default_selected());
         assert!(!SystemCategory::WindowsUpdate.default_selected());
+        assert!(!SystemCategory::GpuInstallers.default_selected());
     }
 
     #[test]
@@ -3252,6 +4288,36 @@ mod tests {
         assert!(!allowed("active.log.tmp"));
         assert!(!allowed("notes.txt"));
         assert!(!allowed("CBS.log.old"));
+
+        let gpu_root = Path::new("C:\\NVIDIA");
+        assert!(!gpu_installer_relative_allowed(
+            gpu_root,
+            &gpu_root.join("notes.txt")
+        ));
+        assert!(!gpu_installer_relative_allowed(
+            gpu_root,
+            &gpu_root.join("UserBackup").join("notes.txt")
+        ));
+        assert!(gpu_installer_relative_allowed(
+            gpu_root,
+            &gpu_root.join("DisplayDriver").join("setup.exe")
+        ));
+        assert!(gpu_installer_relative_allowed(
+            gpu_root,
+            &gpu_root.join("DisplayDriver").join("readme.dat")
+        ));
+        assert!(gpu_installer_relative_allowed(
+            gpu_root,
+            &gpu_root.join("NVI2").join("payload.bin")
+        ));
+        assert!(gpu_installer_relative_allowed(
+            gpu_root,
+            &gpu_root.join("driver.msi")
+        ));
+        assert!(gpu_installer_relative_allowed(
+            gpu_root,
+            &gpu_root.join("UserBackup").join("driver.cab")
+        ));
 
         let package_cache = Path::new("C:\\Users\\User\\AppData\\Local\\Package Cache");
         assert!(installer_cache_name_allowed(
@@ -3371,6 +4437,26 @@ mod tests {
     }
 
     #[test]
+    fn wer_report_is_counted_once_when_categories_overlap() {
+        let base = temp_tree("wer_dedup");
+        let wer_root = base.join("wer");
+        let report = wer_root.join("ReportArchive").join("report.wer");
+        write_bytes(&report, 1024);
+        let mut locations = dev_test_locations(&base, Vec::new());
+        locations.system_drive = base.join("sys");
+        locations.wer_dirs = vec![wer_root.clone()];
+        locations.wer_report_dirs = vec![wer_root];
+
+        let scan = scan_system_with_cancel(&locations, Arc::new(AtomicBool::new(false)));
+        assert_eq!(scan.category(SystemCategory::ErrorDumps).files, 0);
+        assert_eq!(scan.category(SystemCategory::WerReports).files, 1);
+        assert_eq!(scan.category(SystemCategory::WerReports).bytes, 1024);
+        assert_eq!(scan.total_files(), 1);
+        assert_eq!(scan.total_bytes(), 1024);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn new_cache_categories_scan_only_their_whitelisted_roots() {
         let base = temp_tree("new_cache_categories");
         let mut locations = dev_test_locations(&base, Vec::new());
@@ -3383,6 +4469,8 @@ mod tests {
             .join("DisplayDriver")
             .join("setup.exe");
         let amd = system.join("AMD").join("setup.exe");
+        let nvidia_notes = system.join("NVIDIA").join("notes.txt");
+        let amd_notes = system.join("AMD").join("notes.txt");
         let steam_http = locations
             .local_app_data
             .join("Steam")
@@ -3455,6 +4543,8 @@ mod tests {
         for (path, age) in [
             (&nvidia, None),
             (&amd, None),
+            (&nvidia_notes, None),
+            (&amd_notes, None),
             (&steam_http, None),
             (&steam_depot, None),
             (&steam_game, None),
@@ -3544,6 +4634,8 @@ mod tests {
             );
         }
         for kept in [
+            &nvidia_notes,
+            &amd_notes,
             &steam_game,
             &steam_save,
             &telegram_keys,

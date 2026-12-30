@@ -19,12 +19,12 @@ use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::cli::min_size_bytes;
-use crate::config::{self, AnimationMode, AppConfig, SearchMode, TabConfig};
+use crate::config::{self, AnimationMode, AppConfig, SearchMode, TabConfig, WindowBorderMode};
 use crate::duplicates::{
     DuplicateGroup, HashStats, KeepStrategy, best_name_index, keep_index,
     reclaimable_bytes_for_selection,
@@ -52,6 +52,341 @@ use egui::{
 use inspector::winning_side;
 use video_gui::video_cache_present;
 
+/// Встроенный фоновый трек и собственный Windows-плеер (`waveOut`) с
+/// программной громкостью. PCM масштабируется в памяти, а цикл организует
+/// `waveOut` независимо от `PlaySoundW`, которым воспроизводятся UI-звуки.
+#[cfg(target_os = "windows")]
+mod bg_music {
+    use std::mem::size_of;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use windows_sys::Win32::Media::Audio::{
+        HWAVEOUT, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEHDR, WHDR_BEGINLOOP, WHDR_ENDLOOP,
+        waveOutClose, waveOutOpen, waveOutPause, waveOutPrepareHeader, waveOutReset,
+        waveOutRestart, waveOutUnprepareHeader, waveOutWrite,
+    };
+
+    static BG_MUSIC_RAW_WAV: &[u8] = include_bytes!("../assets/bg_music.wav");
+    /// Показатель перцептивной кривой громкости.
+    const VOLUME_CURVE_EXPONENT: f32 = 1.35;
+    /// `WAVERR_STILLPLAYING`: заголовок ещё используется драйвером.
+    const WAVERR_STILLPLAYING: u32 = 33;
+    /// `WAVE_MAPPER`: устройство вывода по умолчанию.
+    const WAVE_MAPPER: u32 = u32::MAX;
+
+    /// Формат 16-битного PCM из `fmt `-чанка встроенного WAV.
+    struct PcmFormat {
+        channels: u16,
+        sample_rate: u32,
+        avg_bytes_per_sec: u32,
+        block_align: u16,
+    }
+
+    /// Активный поток `waveOut`: устройство, зацикленный заголовок и буфер
+    /// PCM, на который этот заголовок ссылается.
+    struct Player {
+        device: HWAVEOUT,
+        header: Box<WAVEHDR>,
+        /// Владеет памятью, на которую указывает `header.lpData`.
+        _buffer: Vec<u8>,
+        volume: u8,
+        paused: bool,
+    }
+
+    // SAFETY: доступ к Player сериализован мьютексом PLAYER; WinAPI `waveOut`
+    // допускает вызовы из любого потока, а буфер и заголовок живут ровно
+    // столько же, сколько сам Player, и не покидают его.
+    unsafe impl Send for Player {}
+
+    /// Единственный фоновый плеер. `PlaySoundW` UI-звуков его не трогает.
+    static PLAYER: Mutex<Option<Player>> = Mutex::new(None);
+
+    fn lock_player() -> std::sync::MutexGuard<'static, Option<Player>> {
+        PLAYER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Находит `data`-чанк 16-битного PCM WAV: `(начало данных, конец данных)`.
+    fn pcm16_data_range(raw: &[u8]) -> Option<(usize, usize)> {
+        if raw.len() < 12 || &raw[..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
+            return None;
+        }
+        let mut offset = 12usize;
+        let mut is_pcm16 = false;
+        while offset + 8 <= raw.len() {
+            let chunk_id = &raw[offset..offset + 4];
+            let chunk_size = u32::from_le_bytes([
+                raw[offset + 4],
+                raw[offset + 5],
+                raw[offset + 6],
+                raw[offset + 7],
+            ]) as usize;
+            let body = offset + 8;
+            let end = body.saturating_add(chunk_size).min(raw.len());
+            if chunk_id == b"fmt " && end.saturating_sub(body) >= 16 {
+                let format_tag = u16::from_le_bytes([raw[body], raw[body + 1]]);
+                let bits_per_sample = u16::from_le_bytes([raw[body + 14], raw[body + 15]]);
+                is_pcm16 = format_tag == 1 && bits_per_sample == 16;
+            } else if chunk_id == b"data" {
+                return (is_pcm16 && end > body).then_some((body, end));
+            }
+            let next = body
+                .saturating_add(chunk_size)
+                .saturating_add(chunk_size & 1);
+            if next <= offset || next > raw.len() {
+                break;
+            }
+            offset = next;
+        }
+        None
+    }
+
+    /// Разбирает `fmt `-чанк и возвращает параметры 16-битного PCM.
+    fn pcm16_format(raw: &[u8]) -> Option<PcmFormat> {
+        if raw.len() < 12 || &raw[..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
+            return None;
+        }
+        let mut offset = 12usize;
+        while offset + 8 <= raw.len() {
+            let chunk_id = &raw[offset..offset + 4];
+            let chunk_size = u32::from_le_bytes([
+                raw[offset + 4],
+                raw[offset + 5],
+                raw[offset + 6],
+                raw[offset + 7],
+            ]) as usize;
+            let body = offset + 8;
+            let end = body.saturating_add(chunk_size).min(raw.len());
+            if chunk_id == b"fmt " && end.saturating_sub(body) >= 16 {
+                let format_tag = u16::from_le_bytes([raw[body], raw[body + 1]]);
+                let channels = u16::from_le_bytes([raw[body + 2], raw[body + 3]]);
+                let sample_rate = u32::from_le_bytes([
+                    raw[body + 4],
+                    raw[body + 5],
+                    raw[body + 6],
+                    raw[body + 7],
+                ]);
+                let avg_bytes_per_sec = u32::from_le_bytes([
+                    raw[body + 8],
+                    raw[body + 9],
+                    raw[body + 10],
+                    raw[body + 11],
+                ]);
+                let block_align = u16::from_le_bytes([raw[body + 12], raw[body + 13]]);
+                let bits_per_sample = u16::from_le_bytes([raw[body + 14], raw[body + 15]]);
+                if format_tag == 1
+                    && bits_per_sample == 16
+                    && channels > 0
+                    && sample_rate > 0
+                    && block_align > 0
+                {
+                    return Some(PcmFormat {
+                        channels,
+                        sample_rate,
+                        avg_bytes_per_sec,
+                        block_align,
+                    });
+                }
+                return None;
+            }
+            let next = body
+                .saturating_add(chunk_size)
+                .saturating_add(chunk_size & 1);
+            if next <= offset || next > raw.len() {
+                break;
+            }
+            offset = next;
+        }
+        None
+    }
+
+    /// Копирует WAV в собственный буфер и масштабирует каждый `i16`-сэмпл
+    /// по перцептивной кривой `(volume / 100)^1.35`. При 100% возвращается
+    /// исходный WAV без масштабирования: усиление строго `1.0x` (unity gain).
+    fn scaled_wav(volume: u8) -> Option<Vec<u8>> {
+        let raw = BG_MUSIC_RAW_WAV;
+        let (start, end) = pcm16_data_range(raw)?;
+        if volume.min(100) >= 100 {
+            // Полная громкость: никакого дополнительного затухания и округления.
+            return Some(raw.to_vec());
+        }
+        let mut wav = raw.to_vec();
+        let factor = (f32::from(volume.min(100)) / 100.0).powf(VOLUME_CURVE_EXPONENT);
+        // Последний непарный байт data-чанка не является сэмплом.
+        let sample_bytes = &mut wav[start..end - ((end - start) % 2)];
+        for pair in sample_bytes.chunks_exact_mut(2) {
+            let sample = i16::from_le_bytes([pair[0], pair[1]]);
+            let scaled = (f32::from(sample) * factor)
+                .round()
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            pair.copy_from_slice(&scaled.to_le_bytes());
+        }
+        Some(wav)
+    }
+
+    impl Player {
+        /// Открывает отдельное устройство `waveOut` и запускает PCM по кругу.
+        fn new(volume: u8) -> Option<Self> {
+            let wav = scaled_wav(volume)?;
+            let format = pcm16_format(&wav)?;
+            let (start, end) = pcm16_data_range(&wav)?;
+            let end = start + ((end - start) / 2) * 2;
+            if end <= start {
+                return None;
+            }
+            let mut pcm = wav[start..end].to_vec();
+            let wave_format = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: format.channels,
+                nSamplesPerSec: format.sample_rate,
+                nAvgBytesPerSec: format.avg_bytes_per_sec,
+                nBlockAlign: format.block_align,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            let mut device: HWAVEOUT = std::ptr::null_mut();
+            // SAFETY: `wave_format` валиден на время вызова, callback не нужен
+            // (`fdwOpen = 0`), поэтому устройство только заполняет `device`.
+            let opened = unsafe { waveOutOpen(&mut device, WAVE_MAPPER, &wave_format, 0, 0, 0) };
+            if opened != 0 || device.is_null() {
+                return None;
+            }
+            // SAFETY: WAVEHDR — структура POD; все поля инициализируются ниже
+            // либо остаются нулевыми, как требует WinAPI.
+            let mut header: Box<WAVEHDR> = Box::new(unsafe { std::mem::zeroed() });
+            header.lpData = pcm.as_mut_ptr().cast();
+            header.dwBufferLength = pcm.len() as u32;
+            header.dwFlags = WHDR_BEGINLOOP | WHDR_ENDLOOP;
+            header.dwLoops = u32::MAX;
+            let header_bytes = size_of::<WAVEHDR>() as u32;
+            // SAFETY: `device` открыт, `header` живёт в Box до конца Player.
+            let prepared = unsafe { waveOutPrepareHeader(device, header.as_mut(), header_bytes) };
+            if prepared != 0 {
+                // SAFETY: устройство открыто и больше не используется.
+                unsafe { waveOutClose(device) };
+                return None;
+            }
+            // SAFETY: заголовок подготовлен, буфер принадлежит `pcm` и
+            // остаётся на месте при перемещении Vec (данные лежат в куче).
+            let written = unsafe { waveOutWrite(device, header.as_mut(), header_bytes) };
+            if written != 0 {
+                // SAFETY: освобождаем подготовленный заголовок и устройство.
+                unsafe {
+                    waveOutReset(device);
+                    waveOutUnprepareHeader(device, header.as_mut(), header_bytes);
+                    waveOutClose(device);
+                }
+                return None;
+            }
+            Some(Self {
+                device,
+                header,
+                _buffer: pcm,
+                volume,
+                paused: false,
+            })
+        }
+
+        fn pause(&mut self) {
+            // SAFETY: `device` открыт, пока существует Player.
+            if !self.paused && unsafe { waveOutPause(self.device) } == 0 {
+                self.paused = true;
+            }
+        }
+
+        fn resume(&mut self) {
+            // SAFETY: `device` открыт, пока существует Player.
+            if self.paused && unsafe { waveOutRestart(self.device) } == 0 {
+                self.paused = false;
+            }
+        }
+    }
+
+    impl Drop for Player {
+        fn drop(&mut self) {
+            let header_bytes = size_of::<WAVEHDR>() as u32;
+            // SAFETY: поле `header` и `_buffer` ещё живы; сначала останавливаем
+            // поток, затем дожидаемся освобождения заголовка и закрываем
+            // устройство. После `waveOutClose` буфер можно освобождать.
+            unsafe {
+                waveOutReset(self.device);
+                for _ in 0..100 {
+                    if waveOutUnprepareHeader(self.device, self.header.as_mut(), header_bytes)
+                        != WAVERR_STILLPLAYING
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                waveOutClose(self.device);
+            }
+        }
+    }
+
+    /// Запускает трек по кругу с громкостью `0..=100`; `0` — тишина.
+    pub fn start(volume: u8) {
+        let volume = volume.min(100);
+        let mut player = lock_player();
+        if volume == 0 {
+            if let Some(current) = player.as_mut() {
+                current.pause();
+            }
+            return;
+        }
+        if let Some(current) = player.as_mut() {
+            if current.volume == volume {
+                current.resume();
+                return;
+            }
+        }
+        // Смена громкости: старый поток закрывается в Drop, новый начинается
+        // с масштабированного PCM. UI-звуки на `PlaySoundW` это не затрагивает.
+        *player = Player::new(volume);
+    }
+
+    /// Временно приостанавливает музыку (мьют, нулевая громкость, трей).
+    pub fn pause() {
+        let mut player = lock_player();
+        if let Some(current) = player.as_mut() {
+            current.pause();
+        }
+    }
+
+    /// Немедленно останавливает воспроизведение и освобождает ресурсы.
+    pub fn stop() {
+        *lock_player() = None;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn full_volume_keeps_original_wav_amplitude() {
+            let full = scaled_wav(100).expect("встроенный WAV — 16-битный PCM");
+            assert_eq!(full, BG_MUSIC_RAW_WAV, "100% должно быть unity gain 1.0x");
+        }
+
+        #[test]
+        fn embedded_wav_has_pcm16_format_and_data() {
+            let format = pcm16_format(BG_MUSIC_RAW_WAV).expect("fmt-чанк 16-битного PCM");
+            assert!(format.channels > 0);
+            assert!(format.sample_rate > 0);
+            assert!(format.block_align > 0);
+            let (start, end) = pcm16_data_range(BG_MUSIC_RAW_WAV).expect("data-чанк");
+            assert!(end > start);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod bg_music {
+    pub fn start(_volume: u8) {}
+    pub fn pause() {}
+    pub fn stop() {}
+}
+
 const BG: Color32 = Color32::from_rgb(11, 11, 13);
 const HEADER_BG: Color32 = Color32::from_rgb(11, 12, 16);
 const CARD: Color32 = Color32::from_rgb(18, 18, 22);
@@ -72,6 +407,26 @@ pub(super) const INSPECTOR_VALUE: Color32 = Color32::from_rgb(242, 242, 247);
 pub const LEFT_SIDEBAR_WIDTH: f32 = 288.0;
 /// Единая ширина правого инспектора для всех разделов и подвкладок.
 pub const RIGHT_INSPECTOR_WIDTH: f32 = 344.0;
+/// Варианты масштаба интерфейса: `0` — «Авто (умный)», остальные —
+/// точный ручной процент.
+const UI_SCALE_OPTIONS: [(u16, &str); 5] = [
+    (0, "Авто"),
+    (90, "90%"),
+    (100, "100%"),
+    (110, "110%"),
+    (120, "120%"),
+];
+/// Безопасный диапазон эффективного `pixels_per_point`.
+const MIN_EFFECTIVE_PPP: f32 = 0.85;
+const MAX_EFFECTIVE_PPP: f32 = 1.65;
+/// Минимальный логический размер окна. Ширины панелей заданы в points:
+/// 288 (левая) + 344 (правый инспектор) + 588 (центральная область) = 1220.
+/// Минимум остаётся в points, поэтому запас между панелями не зависит от
+/// масштаба, а физический размер окна следует за `effective_ppp`.
+const MIN_WINDOW_WIDTH: f32 = LEFT_SIDEBAR_WIDTH + RIGHT_INSPECTOR_WIDTH + 588.0;
+const MIN_WINDOW_HEIGHT: f32 = 720.0;
+/// Отображаемая версия приложения.
+const APP_VERSION: &str = "v1.0.4";
 /// Зафиксированные габариты верхней части «ИНСПЕКТОРА» и видоискателя
 /// «СИСТЕМНЫЙ МОНИТОР»: не зависят от вкладки и от ширины инспектора.
 const INSPECTOR_HEADER_HEIGHT: f32 = 24.0;
@@ -79,9 +434,16 @@ const MONITOR_CARD_HEIGHT: f32 = 210.0;
 const MONITOR_RADAR_RADIUS: f32 = 84.0;
 const ACTIVE_TAB_SCANNING_ID: &str = "vd_active_tab_scanning";
 const ABOUT_CARD_WIDTH: f32 = 430.0;
-const ABOUT_CARD_HEIGHT: f32 = 226.0;
+const ABOUT_CARD_HEIGHT: f32 = 262.0;
 const ABOUT_CARD_PADDING: f32 = 26.0;
 const ABOUT_SHIMMER_SECONDS: f32 = 3.2;
+/// Сколько секунд держится строка подтверждения под ссылками «О ПРОЕКТЕ».
+const ABOUT_URL_FEEDBACK_SECONDS: f64 = 4.0;
+/// Состояние фоновой попытки открыть ссылку из модалки «О ПРОЕКТЕ»:
+/// 1 — браузер запущен, 2 — COM не сработал при повышенных привилегиях
+/// и ссылку нужно скопировать в буфер обмена.
+const URL_LAUNCH_OK: u8 = 1;
+const URL_LAUNCH_NEEDS_CLIPBOARD: u8 = 2;
 /// Канал (через `ctx.data`) для события «пользователь выбрал папку».
 const FOLDER_PICK_EVENT_ID: &str = "vd_folder_pick_event";
 const SCAN_TOAST_SECONDS: f64 = 7.0;
@@ -178,15 +540,26 @@ fn window_icon() -> Option<egui::IconData> {
 }
 
 pub fn run() -> eframe::Result<()> {
-    run_with_options(false)
+    run_with_options(false, None)
 }
 
 /// Запуск GUI сразу в системном трее (флаг `--minimized`).
 pub fn run_minimized() -> eframe::Result<()> {
-    run_with_options(true)
+    run_with_options(true, None)
 }
 
-fn run_with_options(minimized: bool) -> eframe::Result<()> {
+/// Запуск GUI с предварительно выбранной папкой-источником
+/// (`VOID_CLEANER.exe "<папка>"` из контекстного меню Проводника).
+pub fn run_with_folder(folder: PathBuf) -> eframe::Result<()> {
+    run_with_options(false, Some(folder))
+}
+
+/// Запуск свёрнутого в трей GUI с предварительно выбранной папкой.
+pub fn run_minimized_with_folder(folder: PathBuf) -> eframe::Result<()> {
+    run_with_options(true, Some(folder))
+}
+
+fn run_with_options(minimized: bool, initial_folder: Option<PathBuf>) -> eframe::Result<()> {
     // GUI — единственный режим, где звук должен работать: снимаем возможную
     // CLI-блокировку до запуска окна и прогреваем audio-поток.
     crate::sound::enable_for_gui();
@@ -194,7 +567,7 @@ fn run_with_options(minimized: bool) -> eframe::Result<()> {
     crate::smart_organizer::spawn_auto_sort_timer();
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1540.0, 930.0])
-        .with_min_inner_size([1220.0, 720.0])
+        .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT])
         .with_clamp_size_to_monitor_size(true)
         .with_decorations(false)
         .with_transparent(false)
@@ -212,10 +585,34 @@ fn run_with_options(minimized: bool) -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             let mut app = VideoDupesApp::new(cc);
+            if let Some(folder) = initial_folder {
+                app.select_initial_folder(folder);
+            }
             app.start_minimized = minimized;
+            if !minimized {
+                app.apply_bg_music_state();
+            }
             Ok(Box::new(app))
         }),
     )
+}
+
+impl VideoDupesApp {
+    /// Делает переданную из командной строки папку единственным активным
+    /// источником вкладки «ПОИСК ДУБЛИКАТОВ ФАЙЛОВ»: выбранные плитки дисков
+    /// снимаются, а сканирование пойдёт строго по этой папке.
+    fn select_initial_folder(&mut self, folder: PathBuf) {
+        if !folder.is_dir() {
+            return;
+        }
+        let absolute = std::path::absolute(&folder).unwrap_or(folder);
+        self.config.folders = vec![absolute];
+        normalize_folders(&mut self.config.folders);
+        self.active_tab = AppTab::Video;
+        self.last_dup_tab = AppTab::Video;
+        self.last_active_tab = Some(AppTab::Video);
+        self.config_dirty = true;
+    }
 }
 
 /// Рендерит ключевые экраны приложения без окна, GPU и дисплея и сохраняет
@@ -242,16 +639,22 @@ fn demo_app() -> VideoDupesApp {
         sound_enabled: false,
         sound_tab_slash: false,
         sound_volume: sound::DEFAULT_SOUND_VOLUME,
+        bg_music_enabled: true,
+        bg_music_volume: 100,
         include_hidden: true,
+        fast_scan_mode: false,
+        hidden_files_notice_acknowledged: true,
         photo: TabConfig::photo_defaults(),
         music: TabConfig::music_defaults(),
         documents: TabConfig::documents_defaults(),
         portable: false,
         animations: AnimationMode::Full,
+        window_border_mode: WindowBorderMode::Pulse,
         screen_shake_enabled: true,
         organizer: crate::organizer_targets::OrganizerConfig::default(),
         smart_organizer: crate::smart_organizer::SmartOrganizerConfig::default(),
         tools: config::ToolsConfig::default(),
+        ui_scale_percent: 0,
     };
     let photo_tab = media_gui::MediaTabState::new(MediaKind::Photo, config.photo.clone());
     let music_tab = media_gui::MediaTabState::new(MediaKind::Music, config.music.clone());
@@ -265,11 +668,13 @@ fn demo_app() -> VideoDupesApp {
     let tools = tools_gui::ToolsState::new(&config.tools);
     let mut broken_files = broken_files_gui::BrokenFilesState::new(&[]);
     broken_files.undo_available = false;
+    let steps_guide_anim_start = (config.animations == AnimationMode::Full).then(Instant::now);
     VideoDupesApp {
         extensions_input: config.extensions.join(", "),
         config,
         config_dirty: false,
         config_error: None,
+        applied_ui_scale: None,
         reposition_frames: 0,
         extensions_error: None,
         drives: Vec::new(),
@@ -295,8 +700,10 @@ fn demo_app() -> VideoDupesApp {
         compare_mode: true,
         review_finish: None,
         pending_delete_report: None,
+        pending_hidden_notice_scan: None,
         freed_animation: None,
         folder_pick_animation: None,
+        folder_showcase: FolderShowcaseState::default(),
         center_rect: None,
         removal_choice: RemovalChoice::Trash,
         deleting: false,
@@ -310,8 +717,9 @@ fn demo_app() -> VideoDupesApp {
         tab_blade_started: None,
         tab_transition_counter: 0,
         last_active_tab: None,
-        main_underline: None,
-        main_underline_from: None,
+        main_tab_anim_x: 0.0,
+        main_tab_anim_w: 0.0,
+        main_tab_anim_ready: false,
         sub_underline: None,
         sub_underline_from: None,
         system_cut_started: None,
@@ -333,7 +741,12 @@ fn demo_app() -> VideoDupesApp {
         about_open: false,
         about_visibility: 0.0,
         about_animation: None,
+        about_last_opened_url: None,
+        about_link_copied: false,
+        about_fallback_copy: false,
+        about_url_launch: None,
         startup_splash: fx::StartupSplash::new(),
+        steps_guide_anim_start,
         onboarding: onboarding_gui::OnboardingState::default(),
         settings_tab: onboarding_gui::SettingsTab::General,
         cache_usage: config::CacheUsage::default(),
@@ -764,6 +1177,13 @@ enum UiMessage {
     },
     SystemScanFinished(Box<crate::system::SystemScan>),
     SystemCleanFinished(Box<crate::system::CleanReport>),
+    AppDataScanProgress {
+        done: usize,
+        total: usize,
+    },
+    AppDataScanFinished(Box<crate::system::AppDataScan>),
+    AppDataQuarantineFinished(Box<crate::system::AppDataQuarantineReport>),
+    AppDataUndoFinished(Box<crate::system::AppDataUndoReport>),
     ToolsSpaceFinished(Box<crate::space::SpaceScan>),
     ToolsTailsFinished(Box<crate::tails::TailScan>),
     ToolsDeleteFinished(tools_gui::TailDeleteReport),
@@ -841,10 +1261,17 @@ enum Preset {
     Clear,
 }
 
+/// Отложенный запуск сканирования, ожидающий ответа пользователя в
+/// предупреждении о скрытых файлах.
+type PendingScanAction = Box<dyn FnOnce(&mut VideoDupesApp, &egui::Context)>;
+
 pub(crate) struct VideoDupesApp {
     config: AppConfig,
     config_dirty: bool,
     config_error: Option<String>,
+    /// Последний применённый `(native_ppp.to_bits(), ui_scale_percent)`.
+    /// Пока пара не изменилась, масштаб и минимальный размер окна не трогаем.
+    applied_ui_scale: Option<(u32, u16)>,
     reposition_frames: u8,
     extensions_input: String,
     extensions_error: Option<String>,
@@ -872,9 +1299,14 @@ pub(crate) struct VideoDupesApp {
     compare_mode: bool,
     review_finish: Option<ReviewFinishAnimation>,
     pending_delete_report: Option<DeleteReport>,
+    /// Отложенный запуск сканирования, ожидающий ответа пользователя в
+    /// предупреждении о скрытых файлах. При старте приложения — `None`.
+    pending_hidden_notice_scan: Option<PendingScanAction>,
     freed_animation: Option<FreedAnimation>,
     /// Оверлей «ВЫБРАНА ПАПКА ДЛЯ СКАНИРОВАНИЯ» после выбора папки.
     folder_pick_animation: Option<fx::FolderPickAnimation>,
+    /// Анимация карточек выбранных папок в центре рабочей области.
+    folder_showcase: FolderShowcaseState,
     center_rect: Option<Rect>,
     removal_choice: RemovalChoice,
     deleting: bool,
@@ -890,10 +1322,12 @@ pub(crate) struct VideoDupesApp {
     tab_transition_counter: u64,
     /// Последняя вкладка, для которой уже запускался (или учитывался) переход.
     last_active_tab: Option<AppTab>,
-    /// Текущая геометрия `(left, width)` подчёркивания главных вкладок.
-    main_underline: Option<(f32, f32)>,
-    /// Геометрия, от которой подчёркивание главных вкладок скользит к цели.
-    main_underline_from: Option<(f32, f32)>,
+    /// Текущая горизонтальная позиция капсулы активной главной вкладки.
+    main_tab_anim_x: f32,
+    /// Текущая ширина капсулы активной главной вкладки.
+    main_tab_anim_w: f32,
+    /// Капсула инициализирована геометрией активной вкладки (первый кадр).
+    main_tab_anim_ready: bool,
     /// Текущая геометрия `(left, width)` подчёркивания подвкладок.
     sub_underline: Option<(f32, f32)>,
     /// Геометрия, от которой подчёркивание подвкладок скользит к цели.
@@ -922,8 +1356,20 @@ pub(crate) struct VideoDupesApp {
     about_visibility: f32,
     /// Активная анимация: `(монотонное время старта, from, to)`.
     about_animation: Option<(f64, f32, f32)>,
+    /// Последняя ссылка, переданная в браузер из «О ПРОЕКТЕ», и время клика.
+    about_last_opened_url: Option<(String, Instant)>,
+    /// Показывать ли в строке подтверждения «Ссылка скопирована!».
+    about_link_copied: bool,
+    /// COM-диспетчер оболочки недоступен при повышенных правах: ссылка
+    /// автоматически скопирована и в строке нужно показать подсказку.
+    about_fallback_copy: bool,
+    /// Флаг завершения фоновой попытки открыть последнюю ссылку.
+    about_url_launch: Option<Arc<AtomicU8>>,
     /// Стартовая заставка с рассыпающейся папкой (один раз за запуск).
     startup_splash: fx::StartupSplash,
+    /// Старт каскадного появления карточки «ПОРЯДОК ДЕЙСТВИЙ» на пустых
+    /// экранах поиска дубликатов; `None` — показывать без анимации.
+    steps_guide_anim_start: Option<Instant>,
     /// Рантайм-состояние подсказок: открываются только кнопкой в настройках.
     onboarding: onboarding_gui::OnboardingState,
     /// Активная вкладка окна «⚙ НАСТРОЙКИ».
@@ -945,42 +1391,407 @@ pub(crate) struct VideoDupesApp {
 
 /// Радиус внешнего контура окна: 8 px в оконном режиме и 0 у развёрнутого.
 /// Совпадает с нативным скруглением DWM, поэтому углы не дают острых выступов.
-fn window_frame_radius(is_maximized: bool) -> CornerRadius {
+const WINDOW_FRAME_RADIUS_PX: f32 = 8.0;
+
+fn window_frame_radius_px(is_maximized: bool) -> f32 {
     if is_maximized {
-        CornerRadius::ZERO
+        0.0
     } else {
-        CornerRadius::same(8)
+        WINDOW_FRAME_RADIUS_PX
     }
 }
 
-/// Плавная синусоида 3.6 с: тёмно-багровая → алая артериальная рамка.
-fn window_outline_color(phase: f32) -> Color32 {
-    const DEEP: [f32; 4] = [110.0, 14.0, 24.0, 150.0];
-    const VIVID: [f32; 4] = [230.0, 32.0, 48.0, 235.0];
-    let mix =
-        |index: usize| -> u8 { (DEEP[index] + (VIVID[index] - DEEP[index]) * phase).round() as u8 };
-    Color32::from_rgba_unmultiplied(mix(0), mix(1), mix(2), mix(3))
+/// Внешний кант рамки.
+const BORDER_RIM_WIDTH: f32 = 2.2;
+/// Ширина каждого из четырёх внутренних слоёв свечения.
+const BORDER_GLOW_WIDTH: f32 = 2.4;
+/// Число слоёв, затухающих внутрь окна.
+const BORDER_GLOW_LAYERS: usize = 4;
+/// Альфа слоёв свечения на пике яркости (снаружи внутрь).
+const BORDER_GLOW_ALPHA: [f32; BORDER_GLOW_LAYERS] = [150.0, 110.0, 72.0, 40.0];
+/// Затемнение RGB каждого следующего слоя свечения.
+const BORDER_GLOW_DIM: [f32; BORDER_GLOW_LAYERS] = [0.88, 0.74, 0.56, 0.38];
+/// Базовый тёмно-багровый цвет рамки.
+const BORDER_CRIMSON: [u8; 3] = [155, 14, 26];
+/// Период лёгкого дыхания бегающих сегментов.
+const BORDER_ORBIT_PULSE_SECONDS: f64 = 1.8;
+
+fn border_alpha(rgb: [u8; 3], alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha.clamp(0.0, 255.0) as u8)
 }
 
-/// Рисует тонкий пульсирующий контур безрамочного окна поверх интерфейса.
-/// Слой `Foreground` неинтерактивен и не перехватывает ввод.
-fn paint_window_frame(ctx: &egui::Context, is_maximized: bool, pulse: bool) {
-    let rect = ctx.screen_rect();
-    let color = if pulse {
-        let now = ctx.input(|input| input.time);
-        let phase = (now * std::f64::consts::TAU / 3.6).sin() * 0.5 + 0.5;
-        ctx.request_repaint_after(Duration::from_millis(33));
-        window_outline_color(phase as f32)
-    } else {
-        Color32::from_rgba_unmultiplied(230, 32, 48, 235)
+fn dim_border_rgb(rgb: [u8; 3], factor: f32) -> [u8; 3] {
+    [
+        (rgb[0] as f32 * factor).round() as u8,
+        (rgb[1] as f32 * factor).round() as u8,
+        (rgb[2] as f32 * factor).round() as u8,
+    ]
+}
+
+fn inset_radius(radius: f32, inset: f32) -> CornerRadius {
+    CornerRadius::same((radius - inset).max(0.0).round() as u8)
+}
+
+/// Один слой рамки: наружный отступ, толщина, цвет и альфа.
+#[derive(Clone, Copy)]
+struct BorderLayer {
+    inset: f32,
+    width: f32,
+    rgb: [u8; 3],
+    alpha: f32,
+}
+
+/// Внешний кант и четыре затухающих внутрь слоя свечения.
+fn border_layers(
+    rim_rgb: [u8; 3],
+    rim_alpha: f32,
+    glow_strength: f32,
+) -> [BorderLayer; BORDER_GLOW_LAYERS + 1] {
+    let rim = BorderLayer {
+        inset: 0.0,
+        width: BORDER_RIM_WIDTH,
+        rgb: rim_rgb,
+        alpha: rim_alpha.clamp(0.0, 255.0),
     };
-    let layer = LayerId::new(Order::Foreground, egui::Id::new("vd_window_frame"));
-    ctx.layer_painter(layer).with_clip_rect(rect).rect_stroke(
-        rect,
-        window_frame_radius(is_maximized),
-        Stroke::new(1.2_f32, color),
+    let mut layers = [rim; BORDER_GLOW_LAYERS + 1];
+    for (index, (dim, alpha)) in BORDER_GLOW_DIM.iter().zip(BORDER_GLOW_ALPHA).enumerate() {
+        layers[index + 1] = BorderLayer {
+            inset: BORDER_RIM_WIDTH + BORDER_GLOW_WIDTH * index as f32,
+            width: BORDER_GLOW_WIDTH,
+            rgb: dim_border_rgb(rim_rgb, *dim),
+            alpha: (alpha * glow_strength).clamp(0.0, 255.0),
+        };
+    }
+    layers
+}
+
+/// Точка на контуре скруглённого прямоугольника, `t ∈ [0, 1)` по часовой
+/// стрелке от конца верхней левой дуги.
+fn rounded_rect_point(rect: Rect, radius: f32, t: f32) -> egui::Pos2 {
+    let width = rect.width().max(0.0);
+    let height = rect.height().max(0.0);
+    if width <= 0.0 || height <= 0.0 {
+        return rect.center();
+    }
+    let radius = radius.max(0.0).min(width.min(height) * 0.5);
+    let straight_w = (width - 2.0 * radius).max(0.0);
+    let straight_h = (height - 2.0 * radius).max(0.0);
+    let arc = std::f32::consts::FRAC_PI_2 * radius;
+    let total = 2.0 * straight_w + 2.0 * straight_h + 4.0 * arc;
+    if total <= f32::EPSILON {
+        return rect.center();
+    }
+    let left = rect.left();
+    let right = rect.right();
+    let top = rect.top();
+    let bottom = rect.bottom();
+    let mut distance = t.rem_euclid(1.0) * total;
+    // Верхняя сторона слева направо.
+    if distance <= straight_w {
+        return egui::pos2(left + radius + distance, top);
+    }
+    distance -= straight_w;
+    // Дуга верхнего правого угла: от верхней точки к правой.
+    if distance <= arc {
+        let angle = -std::f32::consts::FRAC_PI_2
+            + (distance / arc.max(f32::EPSILON)) * std::f32::consts::FRAC_PI_2;
+        return egui::pos2(
+            right - radius + radius * angle.cos(),
+            top + radius + radius * angle.sin(),
+        );
+    }
+    distance -= arc;
+    // Правая сторона сверху вниз.
+    if distance <= straight_h {
+        return egui::pos2(right, top + radius + distance);
+    }
+    distance -= straight_h;
+    // Дуга нижнего правого угла.
+    if distance <= arc {
+        let angle = (distance / arc.max(f32::EPSILON)) * std::f32::consts::FRAC_PI_2;
+        return egui::pos2(
+            right - radius + radius * angle.cos(),
+            bottom - radius + radius * angle.sin(),
+        );
+    }
+    distance -= arc;
+    // Нижняя сторона справа налево.
+    if distance <= straight_w {
+        return egui::pos2(right - radius - distance, bottom);
+    }
+    distance -= straight_w;
+    // Дуга нижнего левого угла.
+    if distance <= arc {
+        let angle = std::f32::consts::FRAC_PI_2
+            + (distance / arc.max(f32::EPSILON)) * std::f32::consts::FRAC_PI_2;
+        return egui::pos2(
+            left + radius + radius * angle.cos(),
+            bottom - radius + radius * angle.sin(),
+        );
+    }
+    distance -= arc;
+    // Левая сторона снизу вверх.
+    if distance <= straight_h {
+        return egui::pos2(left, bottom - radius - distance);
+    }
+    distance -= straight_h;
+    // Дуга верхнего левого угла.
+    let angle =
+        std::f32::consts::PI + (distance / arc.max(f32::EPSILON)) * std::f32::consts::FRAC_PI_2;
+    egui::pos2(
+        left + radius + radius * angle.cos(),
+        top + radius + radius * angle.sin(),
+    )
+}
+
+/// Четыре пары `(центр, полуширина)` в долях периметра: угловые скобки с
+/// плечом `arm` пикселей по обе стороны от каждой скруглённой дуги.
+fn corner_ranges(rect: Rect, radius: f32, arm: f32) -> [(f32, f32); 4] {
+    let width = rect.width().max(0.0);
+    let height = rect.height().max(0.0);
+    let radius = radius.max(0.0).min(width.min(height) * 0.5);
+    let straight_w = (width - 2.0 * radius).max(0.0);
+    let straight_h = (height - 2.0 * radius).max(0.0);
+    let arc = std::f32::consts::FRAC_PI_2 * radius;
+    let total = 2.0 * straight_w + 2.0 * straight_h + 4.0 * arc;
+    if total <= f32::EPSILON {
+        return [(0.0, 0.0); 4];
+    }
+    let half = ((arc * 0.5 + arm) / total).min(0.25);
+    let centers = [
+        (total - arc * 0.5) / total,
+        (straight_w + arc * 0.5) / total,
+        (straight_w + arc + straight_h + arc * 0.5) / total,
+        (straight_w + arc + straight_h + arc + straight_w + arc * 0.5) / total,
+    ];
+    centers.map(|center| (center, half))
+}
+
+/// Полное кольцо: внешний кант и четыре затухающих внутрь слоя свечения.
+fn paint_border_ring(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    rim_rgb: [u8; 3],
+    rim_alpha: f32,
+    glow_strength: f32,
+) {
+    for layer in border_layers(rim_rgb, rim_alpha, glow_strength) {
+        if layer.alpha < 0.5 {
+            continue;
+        }
+        painter.rect_stroke(
+            rect.shrink(layer.inset),
+            inset_radius(radius, layer.inset),
+            Stroke::new(layer.width, border_alpha(layer.rgb, layer.alpha)),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Тонкая статичная направляющая под бегающим сегментом.
+fn paint_border_track(painter: &egui::Painter, rect: Rect, radius: f32) {
+    const TRACK_WIDTH: f32 = 1.5;
+    const TRACK_INSET: f32 = 0.75;
+    painter.rect_stroke(
+        rect.shrink(TRACK_INSET),
+        inset_radius(radius, TRACK_INSET),
+        Stroke::new(TRACK_WIDTH, border_alpha([110, 26, 36], 40.0)),
         egui::StrokeKind::Inside,
     );
+}
+
+/// Сегмент периметра из пяти слоёв: кант и затухающее внутрь свечение.
+/// `tapered` плавно усиливает яркость от хвоста к голове.
+#[allow(clippy::too_many_arguments)]
+fn paint_border_band(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    start: f32,
+    fraction: f32,
+    rim_rgb: [u8; 3],
+    rim_alpha: f32,
+    glow_strength: f32,
+    tapered: bool,
+) {
+    const SAMPLES: usize = 40;
+    for layer in border_layers(rim_rgb, rim_alpha, glow_strength) {
+        if layer.alpha < 0.5 {
+            continue;
+        }
+        let outer_rect = rect.shrink(layer.inset);
+        let inner_rect = rect.shrink(layer.inset + layer.width);
+        let outer_radius = (radius - layer.inset).max(0.0);
+        let inner_radius = (radius - layer.inset - layer.width).max(0.0);
+        let mut mesh = egui::epaint::Mesh::default();
+        for sample in 0..=SAMPLES {
+            let u = sample as f32 / SAMPLES as f32;
+            let t = start + fraction * u;
+            let taper = if tapered { u.powf(1.6) } else { 1.0 };
+            let color = border_alpha(layer.rgb, layer.alpha * taper);
+            mesh.colored_vertex(rounded_rect_point(outer_rect, outer_radius, t), color);
+            mesh.colored_vertex(rounded_rect_point(inner_rect, inner_radius, t), color);
+        }
+        for sample in 0..SAMPLES {
+            let first = (sample * 2) as u32;
+            mesh.add_triangle(first, first + 1, first + 2);
+            mesh.add_triangle(first + 2, first + 1, first + 3);
+        }
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+/// Четыре угловые скобки: плечи идут по скруглённому контуру и не заходят
+/// на середины сторон.
+fn paint_border_corners(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    rim_rgb: [u8; 3],
+    rim_alpha: f32,
+    glow_strength: f32,
+) {
+    const ARM: f32 = 56.0;
+    const SAMPLES: usize = 20;
+    for layer in border_layers(rim_rgb, rim_alpha, glow_strength) {
+        if layer.alpha < 0.5 {
+            continue;
+        }
+        let outer_rect = rect.shrink(layer.inset);
+        let inner_rect = rect.shrink(layer.inset + layer.width);
+        let outer_radius = (radius - layer.inset).max(0.0);
+        let inner_radius = (radius - layer.inset - layer.width).max(0.0);
+        let ranges = corner_ranges(outer_rect, outer_radius, ARM);
+        let color = border_alpha(layer.rgb, layer.alpha);
+        let mut mesh = egui::epaint::Mesh::default();
+        for (center, half) in ranges {
+            for sample in 0..=SAMPLES {
+                let u = sample as f32 / SAMPLES as f32;
+                let t = center - half + 2.0 * half * u;
+                mesh.colored_vertex(rounded_rect_point(outer_rect, outer_radius, t), color);
+                mesh.colored_vertex(rounded_rect_point(inner_rect, inner_radius, t), color);
+            }
+        }
+        for corner in 0..4 {
+            let base = (corner * (SAMPLES + 1) * 2) as u32;
+            for sample in 0..SAMPLES {
+                let first = base + (sample * 2) as u32;
+                mesh.add_triangle(first, first + 1, first + 2);
+                mesh.add_triangle(first + 2, first + 1, first + 3);
+            }
+        }
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+/// Рисует толстую слоистую тёмно-багровую рамку поверх интерфейса.
+/// Слой `Foreground` неинтерактивен и не перехватывает ввод.
+fn paint_window_frame(
+    ctx: &egui::Context,
+    is_maximized: bool,
+    mode: WindowBorderMode,
+    is_scanning: bool,
+) {
+    let rect = ctx.screen_rect();
+    let radius = window_frame_radius_px(is_maximized);
+    let layer = LayerId::new(Order::Foreground, egui::Id::new("vd_window_frame"));
+    let painter = ctx.layer_painter(layer).with_clip_rect(rect);
+    if mode == WindowBorderMode::Off {
+        // Статичная тонкая линия: ни одного периодического перерисовывания.
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(radius as u8),
+            Stroke::new(1.0_f32, Color32::from_rgb(55, 14, 20)),
+            egui::StrokeKind::Inside,
+        );
+        return;
+    }
+    let now = ctx.input(|input| input.time);
+    match mode {
+        WindowBorderMode::Pulse => {
+            let phase = ((now * std::f64::consts::TAU / 4.4).sin() * 0.5 + 0.5).powf(1.5) as f32;
+            paint_border_ring(
+                &painter,
+                rect,
+                radius,
+                BORDER_CRIMSON,
+                6.0 + 249.0 * phase,
+                phase,
+            );
+        }
+        WindowBorderMode::Orbit => {
+            let phase = (now / 4.5).fract() as f32;
+            let pulse =
+                0.8 + 0.2 * (now * std::f64::consts::TAU / BORDER_ORBIT_PULSE_SECONDS).sin() as f32;
+            paint_border_track(&painter, rect, radius);
+            paint_border_band(
+                &painter,
+                rect,
+                radius,
+                phase,
+                0.22,
+                BORDER_CRIMSON,
+                235.0 * pulse,
+                0.9 * pulse,
+                true,
+            );
+        }
+        WindowBorderMode::DualOrbit => {
+            let phase = (now / 4.0).fract() as f32;
+            let pulse = 0.82 + 0.18 * (now * std::f64::consts::TAU / 1.6).sin() as f32;
+            for offset in [0.0_f32, 0.5] {
+                paint_border_band(
+                    &painter,
+                    rect,
+                    radius,
+                    phase + offset,
+                    0.16,
+                    BORDER_CRIMSON,
+                    225.0 * pulse,
+                    0.85 * pulse,
+                    true,
+                );
+            }
+        }
+        WindowBorderMode::Corners => {
+            let phase = ((now * std::f64::consts::TAU / 3.8).sin() * 0.5 + 0.5) as f32;
+            paint_border_corners(
+                &painter,
+                rect,
+                radius,
+                BORDER_CRIMSON,
+                80.0 + 170.0 * phase,
+                0.35 + 0.65 * phase,
+            );
+        }
+        WindowBorderMode::ScannerEcho => {
+            if is_scanning {
+                let phase =
+                    ((now * std::f64::consts::TAU / 1.3).sin() * 0.5 + 0.5).powf(1.2) as f32;
+                paint_border_ring(
+                    &painter,
+                    rect,
+                    radius,
+                    [220, 24, 42],
+                    90.0 + 165.0 * phase,
+                    0.35 + 0.65 * phase,
+                );
+            } else {
+                let phase = ((now * std::f64::consts::TAU / 6.0).sin() * 0.5 + 0.5) as f32;
+                paint_border_ring(
+                    &painter,
+                    rect,
+                    radius,
+                    [120, 18, 32],
+                    12.0 + 33.0 * phase,
+                    0.3 * phase,
+                );
+            }
+        }
+        WindowBorderMode::Off => {}
+    }
+    ctx.request_repaint_after(Duration::from_millis(25));
 }
 
 /// Сообщает DWM желаемое скругление внешних углов безрамочного окна:
@@ -1063,6 +1874,299 @@ pub(super) fn render_charts_empty_state(ui: &mut egui::Ui, section_title: &str) 
                 });
             });
         });
+}
+
+/// Резервирует фиксированный верхний слот 108 px под карточку диаграмм.
+/// Благодаря этому блок «СКАНИРОВАНИЕ НЕ ЗАПУЩЕНО» / превью папки всегда
+/// начинается на одной и той же высоте и не сдвигается при включении диаграмм.
+pub(super) fn reserve_idle_charts_slot(
+    ui: &mut egui::Ui,
+    charts_visible: bool,
+    section_title: &str,
+) {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(vec2(width, 108.0), Layout::top_down(Align::LEFT), |ui| {
+        ui.set_width(width);
+        ui.set_min_height(108.0);
+        if charts_visible {
+            render_charts_empty_state(ui, section_title);
+        }
+    });
+}
+
+/// Папки, добавленные пользователем вручную или перетаскиванием.
+/// Корневые диски в эту выборку не попадают: для них остаётся обычный idle-экран.
+pub(super) fn custom_source_folders(folders: &[PathBuf]) -> Vec<PathBuf> {
+    folders
+        .iter()
+        .filter(|folder| !config::is_drive_root(folder))
+        .cloned()
+        .collect()
+}
+
+/// Анимационное состояние одной папки в центре рабочей области.
+#[derive(Clone, Copy)]
+struct FolderCardAnim {
+    cur_x: f32,
+    cur_y: f32,
+    scale: f32,
+}
+
+/// Хранит текущие координаты и масштаб карточек по пути папки. Состояние
+/// живёт в `VideoDupesApp`, поэтому переживает перерисовки и смену вкладок.
+#[derive(Default)]
+pub struct FolderShowcaseState {
+    cards: HashMap<PathBuf, FolderCardAnim>,
+}
+
+/// Общий центрированный showcase выбранных/перетащенных папок. Карточки
+/// перестраиваются в сбалансированную сетку, плавно переезжают при добавлении
+/// или удалении папок и запрашивают кадры только пока анимация не завершена.
+pub fn render_selected_folders_showcase(
+    ui: &mut egui::Ui,
+    folders: &[PathBuf],
+    state: &mut FolderShowcaseState,
+) {
+    if folders.is_empty() {
+        state.cards.clear();
+        return;
+    }
+    const CARD_W: f32 = 156.0;
+    const CARD_H: f32 = 108.0;
+    const GAP: f32 = 18.0;
+    const STATUS_GAP: f32 = 18.0;
+    let available_width = ui.available_width().max(CARD_W);
+    let columns = (((available_width + GAP) / (CARD_W + GAP)).floor() as usize).clamp(1, 4);
+    let rows = folders.len().div_ceil(columns);
+    let grid_height = rows as f32 * CARD_H + rows.saturating_sub(1) as f32 * GAP;
+
+    let mut targets: HashMap<PathBuf, (f32, f32)> = HashMap::with_capacity(folders.len());
+    for (index, folder) in folders.iter().enumerate() {
+        let row = index / columns;
+        let column = index % columns;
+        let items_in_row = (folders.len() - row * columns).min(columns);
+        let row_width = items_in_row as f32 * CARD_W + items_in_row.saturating_sub(1) as f32 * GAP;
+        let row_left = (available_width - row_width) * 0.5;
+        let x = row_left + column as f32 * (CARD_W + GAP);
+        let y = row as f32 * (CARD_H + GAP);
+        targets.insert(folder.clone(), (x, y));
+    }
+
+    let dt = ui.ctx().input(|input| input.stable_dt).clamp(0.0, 0.1);
+    // Полный переход позиции/масштаба занимает ровно 0.22 с при плавном lerp.
+    let ease = (dt / 0.22).clamp(0.0, 1.0);
+    state.cards.retain(|path, _| targets.contains_key(path));
+    for (path, (target_x, target_y)) in &targets {
+        if let Some(card) = state.cards.get_mut(path) {
+            card.cur_x = lerp(card.cur_x, *target_x, ease);
+            card.cur_y = lerp(card.cur_y, *target_y, ease);
+            card.scale = lerp(card.scale, 1.0, ease);
+        } else {
+            state.cards.insert(
+                path.clone(),
+                FolderCardAnim {
+                    cur_x: *target_x,
+                    cur_y: *target_y,
+                    scale: 0.86,
+                },
+            );
+        }
+    }
+
+    let painter = ui.painter().clone();
+    let status_color = Color32::from_rgb(255, 104, 112);
+    let status_galley = painter.layout(
+        "ГОТОВО К СКАНИРОВАНИЮ // НАЖМИТЕ «ЗАПУСТИТЬ СКАНИРОВАНИЕ» СЛЕВА".to_owned(),
+        FontId::proportional(10.5),
+        status_color,
+        (available_width - 28.0).max(80.0),
+    );
+    let pill_height = status_galley.size().y + 12.0;
+    let total_height = grid_height + STATUS_GAP + pill_height + 4.0;
+    let (_, area) = ui.allocate_space(vec2(available_width, total_height));
+    let origin = area.min;
+
+    let mut animating = false;
+    for folder in folders {
+        let Some(&(target_x, target_y)) = targets.get(folder) else {
+            continue;
+        };
+        let Some(card) = state.cards.get(folder) else {
+            continue;
+        };
+        let delta = (card.cur_x - target_x)
+            .abs()
+            .max((card.cur_y - target_y).abs());
+        if delta > 0.35 || (card.scale - 1.0).abs() > 0.004 {
+            animating = true;
+        }
+        let base_rect = Rect::from_min_size(
+            pos2(origin.x + card.cur_x, origin.y + card.cur_y),
+            vec2(CARD_W, CARD_H),
+        );
+        let rect = Rect::from_center_size(
+            base_rect.center(),
+            vec2(CARD_W * card.scale, CARD_H * card.scale),
+        );
+        let response = ui.interact(
+            rect,
+            ui.id().with(("vd_folder_showcase", folder)),
+            Sense::hover(),
+        );
+        let opacity = ((card.scale - 0.86) / 0.14).clamp(0.0, 1.0);
+        paint_showcase_folder(&painter, rect, folder, response.hovered(), opacity);
+    }
+    if animating {
+        ui.ctx().request_repaint();
+    }
+
+    let pill_width = (status_galley.size().x + 24.0).min(available_width - 4.0);
+    let pill_rect = Rect::from_center_size(
+        pos2(
+            origin.x + available_width * 0.5,
+            origin.y + grid_height + STATUS_GAP + pill_height * 0.5,
+        ),
+        vec2(pill_width, pill_height),
+    );
+    painter.rect_filled(
+        pill_rect,
+        CornerRadius::same(2),
+        Color32::from_rgb(34, 12, 18),
+    );
+    painter.rect_stroke(
+        pill_rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0_f32, Color32::from_rgb(128, 26, 36)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            pill_rect.center().x - status_galley.size().x * 0.5,
+            pill_rect.center().y - status_galley.size().y * 0.5,
+        ),
+        status_galley,
+        status_color,
+    );
+}
+
+fn paint_showcase_folder(
+    painter: &egui::Painter,
+    rect: Rect,
+    folder: &Path,
+    hovered: bool,
+    opacity: f32,
+) {
+    let fade = opacity.clamp(0.0, 1.0);
+    let faded = |color: Color32, factor: f32| {
+        Color32::from_rgba_unmultiplied(
+            color.r(),
+            color.g(),
+            color.b(),
+            (f32::from(color.a()) * factor * fade).round() as u8,
+        )
+    };
+    let x = rect.left();
+    let y = rect.top();
+    let w = rect.width();
+    let h = rect.height();
+    let body_left = x + 4.0;
+    let body_right = x + w - 4.0;
+    let body_top = y + 0.28 * h;
+    let body_bottom = y + h - 8.0;
+    let tab_left = x + 4.0;
+    let tab_right = x + 0.37 * w;
+    let tab_top = y + 0.18 * h;
+    let fill = faded(
+        if hovered {
+            Color32::from_rgb(40, 10, 16)
+        } else {
+            Color32::from_rgb(13, 15, 20)
+        },
+        1.0,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(pos2(tab_left, tab_top), pos2(tab_right, body_top)),
+        CornerRadius::ZERO,
+        fill,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(pos2(body_left, body_top), pos2(body_right, body_bottom)),
+        CornerRadius::ZERO,
+        fill,
+    );
+    let wire = faded(Color32::from_rgb(205, 28, 44), 1.0);
+    painter.add(egui::Shape::line(
+        vec![
+            pos2(body_left, body_bottom),
+            pos2(body_left, tab_top),
+            pos2(tab_right, tab_top),
+            pos2(tab_right + 0.07 * w, body_top),
+            pos2(body_right, body_top),
+            pos2(body_right, body_bottom),
+            pos2(body_left, body_bottom),
+        ],
+        Stroke::new(1.2_f32, wire),
+    ));
+    painter.line_segment(
+        [
+            pos2(body_left + 8.0, body_top + 7.0),
+            pos2(body_right - 8.0, body_top + 7.0),
+        ],
+        Stroke::new(0.9_f32, faded(Color32::from_rgb(150, 30, 42), 0.9)),
+    );
+    let tick_stroke = Stroke::new(1.0_f32, faded(Color32::from_rgb(150, 24, 36), 0.9));
+    for (corner, dx, dy) in [
+        (pos2(body_left, body_top), 1.0, 1.0),
+        (pos2(body_right, body_top), -1.0, 1.0),
+        (pos2(body_left, body_bottom), 1.0, -1.0),
+        (pos2(body_right, body_bottom), -1.0, -1.0),
+    ] {
+        painter.line_segment([corner, pos2(corner.x + dx * 4.0, corner.y)], tick_stroke);
+        painter.line_segment([corner, pos2(corner.x, corner.y + dy * 4.0)], tick_stroke);
+    }
+
+    let name = folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| folder.display().to_string());
+    let path = folder.display().to_string();
+    let max_text_width = (w - 22.0).max(18.0);
+    let name_color = faded(Color32::from_rgb(242, 242, 247), 1.0);
+    let path_color = faded(Color32::from_rgb(140, 144, 160), 1.0);
+    let name_galley = fitted_galley(
+        painter,
+        &name,
+        FontId::proportional(12.5),
+        name_color,
+        max_text_width,
+    );
+    let path_galley = fitted_galley(
+        painter,
+        &path,
+        FontId::proportional(10.0),
+        path_color,
+        max_text_width,
+    );
+    let center_x = (body_left + body_right) * 0.5;
+    let body_height = (body_bottom - body_top).max(1.0);
+    let name_y = body_top + body_height * 0.42;
+    let path_y = body_top + body_height * 0.67;
+    painter.galley(
+        pos2(
+            center_x - name_galley.size().x * 0.5,
+            name_y - name_galley.size().y * 0.5,
+        ),
+        name_galley,
+        name_color,
+    );
+    painter.galley(
+        pos2(
+            center_x - path_galley.size().x * 0.5,
+            path_y - path_galley.size().y * 0.5,
+        ),
+        path_galley,
+        path_color,
+    );
 }
 
 /// Возвращает признак развёрнутого окна и запускает resize у внешних 8 px.
@@ -1150,6 +2254,78 @@ fn window_control_button(ui: &mut Ui, glyph: fx::WindowGlyph, is_close: bool) ->
     };
     ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
     fx::paint_window_glyph(ui.painter(), rect, glyph, color);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// Компактная кнопка-динамик для шапки: алый динамик с волнами у включённой
+/// музыки и приглушённый динамик с диагональной чертой у выключенной.
+fn bg_music_button(ui: &mut Ui, active: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+    let hovered = response.hovered();
+    let fill = if hovered {
+        Color32::from_rgb(55, 16, 22)
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+    let color = if !active {
+        if hovered {
+            Color32::from_rgb(190, 140, 146)
+        } else {
+            MUTED
+        }
+    } else if hovered {
+        Color32::from_rgb(255, 112, 122)
+    } else {
+        ACCENT_BRIGHT
+    };
+    let center = rect.center();
+    let painter = ui.painter();
+    // Прямоугольная часть корпуса и раструб-трапеция (обе выпуклые).
+    painter.rect_filled(
+        Rect::from_min_max(
+            pos2(center.x - 8.5, center.y - 3.0),
+            pos2(center.x - 5.0, center.y + 3.0),
+        ),
+        CornerRadius::same(1),
+        color,
+    );
+    painter.add(Shape::convex_polygon(
+        vec![
+            pos2(center.x - 5.0, center.y - 3.0),
+            pos2(center.x - 1.4, center.y - 6.6),
+            pos2(center.x - 1.4, center.y + 6.6),
+            pos2(center.x - 5.0, center.y + 3.0),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    if active {
+        let arc_center = pos2(center.x - 1.4, center.y);
+        for (radius, width) in [(4.4_f32, 1.5_f32), (7.6, 1.35)] {
+            let points: Vec<egui::Pos2> = (0..=10)
+                .map(|step| {
+                    let t = -0.75 + 1.5 * (step as f32 / 10.0);
+                    pos2(
+                        arc_center.x + radius * t.cos(),
+                        arc_center.y + radius * t.sin(),
+                    )
+                })
+                .collect();
+            painter.add(Shape::line(points, Stroke::new(width, color)));
+        }
+    } else {
+        painter.line_segment(
+            [
+                pos2(center.x - 7.0, center.y - 6.5),
+                pos2(center.x + 6.5, center.y + 6.5),
+            ],
+            Stroke::new(1.8_f32, color),
+        );
+    }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1326,6 +2502,15 @@ impl VideoDupesApp {
         apply_theme(&cc.egui_ctx);
         let mut config = config::load();
         normalize_config(&mut config);
+        // Первый кадр сразу рисуется в «умном» масштабе, без вспышки
+        // нативного (избыточно крупного на 125–175% дисплеях) интерфейса.
+        let native_ppp = cc.egui_ctx.native_pixels_per_point().unwrap_or(1.0);
+        cc.egui_ctx
+            .set_zoom_factor(smart_ui_zoom_factor(native_ppp, config.ui_scale_percent));
+        cc.egui_ctx.set_pixels_per_point(smart_ui_pixels_per_point(
+            native_ppp,
+            config.ui_scale_percent,
+        ));
         let (tx, rx) = mpsc::channel();
         let photo_tab = media_gui::MediaTabState::new(MediaKind::Photo, config.photo.clone());
         let music_tab = media_gui::MediaTabState::new(MediaKind::Music, config.music.clone());
@@ -1338,11 +2523,13 @@ impl VideoDupesApp {
         let drives = config::detect_drives();
         let broken_files = broken_files_gui::BrokenFilesState::new(&drives);
         let extensions_input = config.extensions.join(", ");
+        let steps_guide_anim_start = (config.animations == AnimationMode::Full).then(Instant::now);
         Self {
             extensions_input,
             config,
             config_dirty: false,
             config_error: None,
+            applied_ui_scale: None,
             reposition_frames: 12,
             extensions_error: None,
             drives,
@@ -1368,8 +2555,10 @@ impl VideoDupesApp {
             compare_mode: true,
             review_finish: None,
             pending_delete_report: None,
+            pending_hidden_notice_scan: None,
             freed_animation: None,
             folder_pick_animation: None,
+            folder_showcase: FolderShowcaseState::default(),
             center_rect: None,
             removal_choice: RemovalChoice::Trash,
             deleting: false,
@@ -1383,8 +2572,9 @@ impl VideoDupesApp {
             tab_blade_started: None,
             tab_transition_counter: 0,
             last_active_tab: None,
-            main_underline: None,
-            main_underline_from: None,
+            main_tab_anim_x: 0.0,
+            main_tab_anim_w: 0.0,
+            main_tab_anim_ready: false,
             sub_underline: None,
             sub_underline_from: None,
             system_cut_started: None,
@@ -1406,7 +2596,12 @@ impl VideoDupesApp {
             about_open: false,
             about_visibility: 0.0,
             about_animation: None,
+            about_last_opened_url: None,
+            about_link_copied: false,
+            about_fallback_copy: false,
+            about_url_launch: None,
             startup_splash: fx::StartupSplash::new(),
+            steps_guide_anim_start,
             onboarding: onboarding_gui::OnboardingState::default(),
             settings_tab: onboarding_gui::SettingsTab::General,
             cache_usage: config::CacheUsage::default(),
@@ -1427,6 +2622,7 @@ impl VideoDupesApp {
     /// оставив лёгкий фоновый таймер автосортировки.
     fn enter_tray(&mut self, ctx: &egui::Context) {
         self.in_tray = true;
+        bg_music::pause();
         self.previews.clear();
         self.thumbs.clear();
         self.preview_queue.clear();
@@ -1443,8 +2639,26 @@ impl VideoDupesApp {
         self.config.smart_organizer.auto_sort_enabled
     }
 
+    /// Приводит фоновую музыку к текущим настройкам и состоянию окна:
+    /// в трее и при выключенной музыке (или нулевой громкости) — тишина.
+    fn apply_bg_music_state(&mut self) {
+        if self.in_tray || !self.config.bg_music_enabled || self.config.bg_music_volume == 0 {
+            bg_music::pause();
+        } else {
+            bg_music::start(self.config.bg_music_volume);
+        }
+    }
+
+    /// Применяет настройку фоновой музыки и сразу сохраняет `config.json`.
+    fn commit_bg_music(&mut self) {
+        self.config_dirty = true;
+        self.apply_bg_music_state();
+        self.persist_config();
+    }
+
     /// Полное завершение: сохранить конфигурацию, убрать значок трея и выйти.
     fn exit_completely(&mut self) -> ! {
+        bg_music::stop();
         self.sync_tab_configs();
         let _ = config::save(&self.config);
         crate::smart_organizer::remove_tray_icon_now();
@@ -1464,13 +2678,38 @@ impl VideoDupesApp {
             AppTab::Photo => self.photo_tab.scanning,
             AppTab::Music => self.music_tab.scanning,
             AppTab::Documents => self.docs_tab.scanning,
-            AppTab::System => self.system.scanning,
+            AppTab::System => {
+                if self.system.appdata_active {
+                    self.system.appdata_scanning
+                } else {
+                    self.system.scanning
+                }
+            }
             AppTab::BrokenFiles => self.broken_files.scanning,
             AppTab::Space => self.tools.space_scanning(),
             AppTab::Tails => self.tools.tails_scanning(),
             AppTab::SortTargets => self.organizer.scanning,
             AppTab::SortSmart => self.smart_organizer.scanning,
         }
+    }
+
+    /// Идёт ли фоновая операция хотя бы в одной вкладке: сканирование,
+    /// очистка, сортировка, удаление или создание жёстких ссылок.
+    fn any_background_activity(&self) -> bool {
+        self.scanning
+            || self.deleting
+            || self.hardlinking
+            || self.photo_tab.scanning
+            || self.photo_tab.deleting
+            || self.music_tab.scanning
+            || self.music_tab.deleting
+            || self.docs_tab.scanning
+            || self.docs_tab.deleting
+            || self.system.is_busy()
+            || self.broken_files.is_busy()
+            || self.tools.is_busy()
+            || self.organizer.is_busy()
+            || self.smart_organizer.is_busy()
     }
 
     fn queue_scan_toast(
@@ -1539,6 +2778,34 @@ impl VideoDupesApp {
     /// Воспроизводит звуковой эффект с учётом настроек и CLI-режима.
     pub(super) fn play_sound(&self, event: SoundEvent) {
         sound::play(event, &self.config);
+    }
+
+    /// Применяет «умный» масштаб, когда меняется системный DPI или выбранный
+    /// пользователем `ui_scale_percent`. Результат всегда попадает в
+    /// безопасный диапазон `0.85..=1.65`.
+    fn apply_smart_ui_scale(&mut self, ctx: &egui::Context) {
+        let native_ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
+        let percent = self.config.ui_scale_percent;
+        let signature = (native_ppp.to_bits(), percent);
+        if self.applied_ui_scale == Some(signature) {
+            return;
+        }
+        let effective = smart_ui_pixels_per_point(native_ppp, percent);
+        // Бэкенд/egui пересчитывает pixels_per_point как
+        // `native_pixels_per_point * zoom_factor`, поэтому фиксируем
+        // отношение в zoom_factor: значение сохраняется между кадрами, а
+        // прямой вызов ниже сразу применяет его к текущему кадру.
+        ctx.set_zoom_factor(smart_ui_zoom_factor(native_ppp, percent));
+        ctx.set_pixels_per_point(effective);
+        // Минимум задан в points и пересчитывается бэкендом через актуальный
+        // effective_ppp: физический размер следует за масштабом, а логический
+        // запас 288 + 344 + 588 points сохраняется на любом DPI.
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(
+            MIN_WINDOW_WIDTH,
+            MIN_WINDOW_HEIGHT,
+        )));
+        self.applied_ui_scale = Some(signature);
+        ctx.request_repaint();
     }
 
     fn persist_config(&mut self) {
@@ -1744,6 +3011,28 @@ impl VideoDupesApp {
                 }
                 Ok(UiMessage::SystemCleanFinished(report)) => {
                     system_gui::handle_clean_finished(self, *report, ctx);
+                }
+                Ok(UiMessage::AppDataScanProgress { done, total }) => {
+                    self.system.appdata_progress = (done, total);
+                    ctx.request_repaint();
+                }
+                Ok(UiMessage::AppDataScanFinished(scan)) => {
+                    let found = scan.folders.len();
+                    let bytes = scan.total_bytes();
+                    if system_gui::handle_appdata_scan_finished(self, *scan) {
+                        self.queue_scan_toast(
+                            ctx,
+                            AppTab::System,
+                            "СКАНИРОВАНИЕ APPDATA ЗАВЕРШЕНО",
+                            format!("Найдено папок: {found} · {}", format_size(bytes)),
+                        );
+                    }
+                }
+                Ok(UiMessage::AppDataQuarantineFinished(report)) => {
+                    system_gui::handle_appdata_quarantine_finished(self, *report, ctx);
+                }
+                Ok(UiMessage::AppDataUndoFinished(report)) => {
+                    system_gui::handle_appdata_undo_finished(self, *report, ctx);
                 }
                 Ok(UiMessage::ToolsSpaceFinished(scan)) => {
                     let body = format!(
@@ -1973,6 +3262,14 @@ impl VideoDupesApp {
             self.startup_splash.skip();
         }
         self.startup_splash.advance(now);
+        if was_running
+            && self.startup_splash.is_done()
+            && self.config.animations == AnimationMode::Full
+        {
+            // Заставка закрыла пустой экран — запускаем каскад карточки
+            // «ПОРЯДОК ДЕЙСТВИЙ» сразу после её исчезновения.
+            self.steps_guide_anim_start = Some(Instant::now());
+        }
         if was_running {
             // Невидимая полноэкранная область выше панелей принимает клик,
             // закрывающий заставку, и не даёт ему нажать элемент под ней.
@@ -2000,21 +3297,7 @@ impl VideoDupesApp {
         if self.folder_pick_animation.is_some() {
             return true;
         }
-        if self.scanning
-            || self.deleting
-            || self.hardlinking
-            || self.photo_tab.scanning
-            || self.photo_tab.deleting
-            || self.music_tab.scanning
-            || self.music_tab.deleting
-            || self.docs_tab.scanning
-            || self.docs_tab.deleting
-            || self.system.is_busy()
-            || self.broken_files.is_busy()
-            || self.tools.is_busy()
-            || self.organizer.is_busy()
-            || self.smart_organizer.is_busy()
-        {
+        if self.any_background_activity() {
             return true;
         }
         if self.config.animations != AnimationMode::Full {
@@ -2111,6 +3394,217 @@ impl VideoDupesApp {
         fx::paint_scan_cut(&painter, rect, elapsed, self.system_cut_seed);
     }
 
+    /// Обрабатывает папки, брошенные в окно из Проводника: маршрутизирует их
+    /// в активный раздел и запускает ту же flash-анимацию, что и диалог выбора.
+    fn handle_dropped_folders(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for file in dropped {
+            let Some(path) = file.path else {
+                continue;
+            };
+            // Брошенный обычный файл трактуем как его родительскую папку.
+            let directory = if path.is_dir() {
+                path
+            } else {
+                match path.parent() {
+                    Some(parent) if parent.is_dir() => parent.to_path_buf(),
+                    _ => continue,
+                }
+            };
+            let absolute = std::path::absolute(&directory).unwrap_or(directory);
+            if !folders.iter().any(|known| same_path(known, &absolute)) {
+                folders.push(absolute);
+            }
+        }
+        if folders.is_empty() {
+            return;
+        }
+        normalize_folders(&mut folders);
+        if folders.is_empty() || !self.route_dropped_folders(&folders) {
+            return;
+        }
+        // Для нескольких папок сохраняем имя первой и добавляем «(+N)».
+        let first = &folders[0];
+        let flash_folder = if folders.len() > 1 {
+            let name = first
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| first.display().to_string());
+            let mut labeled = first.clone();
+            labeled.set_file_name(format!("{name} (+{})", folders.len() - 1));
+            labeled
+        } else {
+            first.clone()
+        };
+        announce_folder_picked(ctx, &flash_folder);
+    }
+
+    /// Возвращает `true`, если активный раздел принимает папки-источники.
+    fn route_dropped_folders(&mut self, folders: &[PathBuf]) -> bool {
+        let first = folders[0].clone();
+        match self.active_tab {
+            AppTab::Video => {
+                append_source_folders(&mut self.config.folders, folders);
+                self.config_dirty = true;
+                true
+            }
+            AppTab::Photo => {
+                append_source_folders(&mut self.photo_tab.config.folders, folders);
+                self.config_dirty = true;
+                true
+            }
+            AppTab::Music => {
+                append_source_folders(&mut self.music_tab.config.folders, folders);
+                self.config_dirty = true;
+                true
+            }
+            AppTab::Documents => {
+                append_source_folders(&mut self.docs_tab.config.folders, folders);
+                self.config_dirty = true;
+                true
+            }
+            AppTab::BrokenFiles => {
+                append_source_folders(&mut self.broken_files.roots, folders);
+                self.config_dirty = true;
+                true
+            }
+            AppTab::Space => {
+                self.tools.adopt_space_dropped_folder(first);
+                self.config_dirty = true;
+                true
+            }
+            AppTab::Tails => {
+                self.tools.adopt_tails_dropped_folder(first);
+                self.config_dirty = true;
+                true
+            }
+            AppTab::SortTargets => {
+                append_source_folders(&mut self.organizer.sources, folders);
+                self.config_dirty = true;
+                true
+            }
+            AppTab::SortSmart => {
+                let accepted = self.smart_organizer.adopt_dropped_folder(first);
+                if accepted {
+                    self.config_dirty = true;
+                }
+                accepted
+            }
+            // «Очистка мусора» и «Призраки AppData» работают по белым спискам
+            // системы и не принимают произвольные папки-источники.
+            AppTab::System => false,
+        }
+    }
+
+    /// Полноэкранная метка зоны сброса: пока Проводник тащит файлы над
+    /// окном, поверх интерфейса рисуется затемнённая подложка с crimson-рамкой.
+    fn paint_drop_overlay(&self, ctx: &egui::Context) {
+        if !ctx.input(|input| !input.raw.hovered_files.is_empty()) || self.in_tray {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let layer = LayerId::new(Order::Foreground, egui::Id::new("vd_drop_overlay"));
+        let painter = ctx.layer_painter(layer).with_clip_rect(screen);
+        painter.rect_filled(
+            screen,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(8, 9, 13, 195),
+        );
+        painter.rect_stroke(
+            screen.shrink(12.0),
+            CornerRadius::same(8),
+            Stroke::new(1.8_f32, ACCENT_BRIGHT),
+            egui::StrokeKind::Inside,
+        );
+        let badge = Rect::from_center_size(
+            screen.center(),
+            vec2((screen.width() - 160.0).clamp(360.0, 640.0), 132.0),
+        );
+        painter.rect_filled(
+            badge,
+            CornerRadius::same(14),
+            Color32::from_rgba_unmultiplied(18, 11, 15, 236),
+        );
+        painter.rect_stroke(
+            badge,
+            CornerRadius::same(14),
+            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(229, 9, 20, 190)),
+            egui::StrokeKind::Inside,
+        );
+        // Векторная папка: тонкий crimson-контур и лёгкая заливка.
+        let icon = Rect::from_center_size(
+            pos2(badge.left() + 54.0, badge.center().y),
+            vec2(48.0, 42.0),
+        );
+        let tab = Rect::from_min_max(
+            pos2(icon.left() + 1.0, icon.top() + icon.height() * 0.12),
+            pos2(
+                icon.left() + icon.width() * 0.48,
+                icon.top() + icon.height() * 0.36,
+            ),
+        );
+        let body = Rect::from_min_max(
+            pos2(icon.left() + 1.0, icon.top() + icon.height() * 0.28),
+            pos2(icon.right() - 1.0, icon.bottom() - 1.0),
+        );
+        painter.rect_filled(tab, CornerRadius::same(3), fx::fade(ACCENT_BRIGHT, 0.16));
+        painter.rect_filled(body, CornerRadius::same(4), fx::fade(ACCENT_BRIGHT, 0.16));
+        painter.rect_stroke(
+            body,
+            CornerRadius::same(4),
+            Stroke::new(1.7_f32, ACCENT_BRIGHT),
+            egui::StrokeKind::Inside,
+        );
+        let tab_stroke = Stroke::new(1.7_f32, ACCENT_BRIGHT);
+        painter.line_segment(
+            [
+                pos2(tab.left() + 0.5, body.top()),
+                pos2(tab.left() + 0.5, tab.top()),
+            ],
+            tab_stroke,
+        );
+        painter.line_segment(
+            [
+                pos2(tab.left() + 0.5, tab.top()),
+                pos2(tab.right() - 0.5, tab.top()),
+            ],
+            tab_stroke,
+        );
+        painter.line_segment(
+            [
+                pos2(tab.right() - 0.5, tab.top()),
+                pos2(tab.right() - 0.5, body.top()),
+            ],
+            tab_stroke,
+        );
+        let text_left = icon.right() + 22.0;
+        let title = "ПЕРЕТАЩИТЕ ПАПКУ СЮДА";
+        let title_font = FontId::proportional(16.0);
+        let title_pos = pos2(text_left, badge.center().y - 15.0);
+        // Двойная отрисовка с микро-смещением имитирует bold без отдельного шрифта.
+        for offset in [0.0_f32, 0.55] {
+            painter.text(
+                title_pos + vec2(offset, 0.0),
+                Align2::LEFT_CENTER,
+                title,
+                title_font.clone(),
+                WHITE,
+            );
+        }
+        painter.text(
+            pos2(text_left, badge.center().y + 17.0),
+            Align2::LEFT_CENTER,
+            "Отпустите, чтобы добавить в источники активного раздела",
+            FontId::proportional(12.0),
+            Color32::from_rgb(168, 176, 194),
+        );
+        ctx.request_repaint();
+    }
+
     /// Забирает событие выбора папки (его пишет общий пикер источников и
     /// «УБОРКА») и запускает 0.85-секундный оверлей подтверждения.
     fn collect_folder_pick_animation(&mut self, ctx: &egui::Context) {
@@ -2178,7 +3672,16 @@ impl VideoDupesApp {
             AppTab::Photo => (self.photo_tab.scanning, self.photo_tab.deleting),
             AppTab::Music => (self.music_tab.scanning, self.music_tab.deleting),
             AppTab::Documents => (self.docs_tab.scanning, self.docs_tab.deleting),
-            AppTab::System => (self.system.scanning, self.system.cleaning),
+            AppTab::System => {
+                if self.system.appdata_active {
+                    (
+                        self.system.appdata_scanning,
+                        self.system.appdata_moving || self.system.appdata_undoing,
+                    )
+                } else {
+                    (self.system.scanning, self.system.cleaning)
+                }
+            }
             AppTab::BrokenFiles => (
                 self.broken_files.scanning,
                 self.broken_files.moving || self.broken_files.undoing,
@@ -2193,7 +3696,9 @@ impl VideoDupesApp {
             ),
         };
         let status_text = if scanning {
-            if self.active_tab == AppTab::System {
+            if self.active_tab == AppTab::System && self.system.appdata_active {
+                "ИДЁТ СКАНИРОВАНИЕ APPDATA"
+            } else if self.active_tab == AppTab::System {
                 "ИДЁТ АНАЛИЗ СИСТЕМЫ"
             } else if self.active_tab == AppTab::BrokenFiles {
                 "ИДЁТ ПОИСК БИТЫХ ФАЙЛОВ"
@@ -2211,6 +3716,12 @@ impl VideoDupesApp {
         } else if deleting {
             if self.active_tab == AppTab::Video && self.hardlinking {
                 "ИДЁТ ЗАМЕНА ССЫЛКАМИ"
+            } else if self.active_tab == AppTab::System && self.system.appdata_active {
+                if self.system.appdata_undoing {
+                    "ИДЁТ ВОССТАНОВЛЕНИЕ APPDATA"
+                } else {
+                    "ИДЁТ ПЕРЕНОС В КАРАНТИН"
+                }
             } else if self.active_tab == AppTab::System {
                 "ИДЁТ ОЧИСТКА СИСТЕМЫ"
             } else if self.active_tab == AppTab::BrokenFiles {
@@ -2244,11 +3755,6 @@ impl VideoDupesApp {
             ("ОЧИСТКА СИСТЕМЫ", self.last_sys_tab),
             ("СОРТИРОВКА", self.last_sort_tab),
         ];
-        // Скользящее подчёркивание главных вкладок: та же кривая и тот же
-        // таймер, что у кровавого разреза.
-        let main_slide = self.tab_slide_ease(now);
-        let main_from = self.main_underline_from;
-        let mut main_underline_now: Option<(f32, f32)> = None;
         let header_panel = egui::TopBottomPanel::top("main_top_header")
             .exact_height(74.0)
             .show_separator_line(false)
@@ -2309,7 +3815,9 @@ impl VideoDupesApp {
                     // Справа в одной строке живут 4 оконные кнопки, «НАСТРОЙКИ»
                     // «О ПРОЕКТЕ» и статус-бейдж — резервируем всю строку целиком.
                     let window_controls_w = 4.0 * 28.0 + 3.0 * 3.0;
+                    let music_button_w = 28.0 + 3.0;
                     let right_reserve = window_controls_w
+                        + music_button_w
                         + 6.0
                         + settings_probe
                         + 6.0
@@ -2324,12 +3832,14 @@ impl VideoDupesApp {
                     let tab_w = ((center_rect.width() - gap * 2.0) / 3.0).clamp(118.0, 230.0);
                     let total_w = tab_w * 3.0 + gap * 2.0;
                     let start_x = center_rect.center().x - total_w / 2.0;
-                    let tab_top = center_rect.center().y - 18.0;
+                    let tab_height = 34.0_f32;
+                    let tab_top = center_rect.center().y - tab_height / 2.0;
                     let mut tab_rects = Vec::with_capacity(main_modes.len());
-                    for (index, (label, target)) in main_modes.iter().enumerate() {
+                    let mut tab_responses = Vec::with_capacity(main_modes.len());
+                    for index in 0..main_modes.len() {
                         let rect = Rect::from_min_size(
                             pos2(start_x + index as f32 * (tab_w + gap), tab_top),
-                            vec2(tab_w, 36.0),
+                            vec2(tab_w, tab_height),
                         );
                         tab_rects.push(rect);
                         let response = ui.interact(
@@ -2337,21 +3847,80 @@ impl VideoDupesApp {
                             ui.id().with(("vd_main_mode", index)),
                             Sense::click(),
                         );
-                        let active = active_mode == index;
-                        let hovered = response.hovered();
-                        if active {
+                        tab_responses.push((rect, response));
+                    }
+                    // Неактивные вкладки получают только прозрачный hover-тон
+                    // и рисуются под капсулой, чтобы не перекрывать её.
+                    for (index, (rect, response)) in tab_responses.iter().enumerate() {
+                        if active_mode != index && response.hovered() {
                             ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::ZERO,
-                                Color32::from_rgb(24, 24, 31),
-                            );
-                        } else if hovered {
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::ZERO,
-                                Color32::from_rgb(18, 18, 24),
+                                *rect,
+                                CornerRadius::same(5),
+                                Color32::from_rgba_unmultiplied(40, 8, 12, 95),
                             );
                         }
+                    }
+                    // Капсула активной вкладки: экспоненциальное сглаживание
+                    // позиции и ширины. Первый кадр сразу попадает в цель,
+                    // поэтому при запуске нет прыжка.
+                    let target_rect = tab_rects[active_mode];
+                    if !self.main_tab_anim_ready {
+                        self.main_tab_anim_x = target_rect.left();
+                        self.main_tab_anim_w = target_rect.width();
+                        self.main_tab_anim_ready = true;
+                    } else {
+                        let dt = ui.ctx().input(|input| input.stable_dt).max(0.0);
+                        let blend = 1.0 - (-dt * 18.0).exp();
+                        self.main_tab_anim_x =
+                            lerp(self.main_tab_anim_x, target_rect.left(), blend);
+                        self.main_tab_anim_w =
+                            lerp(self.main_tab_anim_w, target_rect.width(), blend);
+                        let dx = (target_rect.left() - self.main_tab_anim_x).abs();
+                        let dw = (target_rect.width() - self.main_tab_anim_w).abs();
+                        if dx > 0.35 || dw > 0.35 {
+                            ui.ctx().request_repaint();
+                        } else {
+                            self.main_tab_anim_x = target_rect.left();
+                            self.main_tab_anim_w = target_rect.width();
+                        }
+                    }
+                    let capsule = Rect::from_min_size(
+                        pos2(self.main_tab_anim_x, tab_top),
+                        vec2(self.main_tab_anim_w, tab_height),
+                    );
+                    let pill_radius = CornerRadius::same(5);
+                    ui.painter().rect_filled(
+                        capsule,
+                        pill_radius,
+                        Color32::from_rgba_unmultiplied(54, 10, 16, 215),
+                    );
+                    ui.painter().rect_stroke(
+                        capsule,
+                        pill_radius,
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(135, 22, 34, 190)),
+                        egui::StrokeKind::Inside,
+                    );
+                    // Алая полоса по нижнему внутреннему краю капсулы.
+                    let accent_inset = 1.0_f32;
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(
+                            pos2(
+                                capsule.left() + accent_inset,
+                                capsule.bottom() - accent_inset - 2.5,
+                            ),
+                            pos2(
+                                capsule.right() - accent_inset,
+                                capsule.bottom() - accent_inset,
+                            ),
+                        ),
+                        CornerRadius::same(2),
+                        Color32::from_rgb(235, 24, 42),
+                    );
+                    for (index, ((label, target), (rect, response))) in
+                        main_modes.iter().zip(tab_responses.iter()).enumerate()
+                    {
+                        let active = active_mode == index;
+                        let hovered = response.hovered();
                         let text_color = if active || hovered {
                             INSPECTOR_VALUE
                         } else {
@@ -2370,20 +3939,6 @@ impl VideoDupesApp {
                             galley,
                             text_color,
                         );
-                        if active {
-                            let from = main_from.unwrap_or((rect.left(), rect.width()));
-                            let left = lerp(from.0, rect.left(), main_slide);
-                            let width = lerp(from.1, rect.width(), main_slide);
-                            main_underline_now = Some((left, width));
-                            ui.painter().rect_filled(
-                                Rect::from_min_max(
-                                    pos2(left, rect.bottom() - 3.0),
-                                    pos2(left + width, rect.bottom()),
-                                ),
-                                CornerRadius::ZERO,
-                                ACCENT_BRIGHT,
-                            );
-                        }
                         if hovered {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
@@ -2440,6 +3995,15 @@ impl VideoDupesApp {
                             if tray.on_hover_text("Свернуть в трей").clicked() {
                                 window_action = Some(WindowControlAction::Tray);
                             }
+                            let music_on =
+                                self.config.bg_music_enabled && self.config.bg_music_volume > 0;
+                            if bg_music_button(ui, music_on)
+                                .on_hover_text("Фоновая музыка: ВКЛ / ВЫКЛ")
+                                .clicked()
+                            {
+                                self.config.bg_music_enabled = !self.config.bg_music_enabled;
+                                self.commit_bg_music();
+                            }
                             ui.add_space(6.0);
                             if outline_button(ui, "⚙ НАСТРОЙКИ")
                                 .on_hover_text("Общие настройки хранения, анимаций и кэша")
@@ -2494,7 +4058,6 @@ impl VideoDupesApp {
                     );
                 });
             });
-        self.main_underline = main_underline_now;
         {
             let rect = header_panel.response.rect;
             ctx.layer_painter(LayerId::new(
@@ -2565,11 +4128,177 @@ impl VideoDupesApp {
         }
     }
 
+    /// Включён ли фильтр скрытых и read-only файлов на активной вкладке.
+    fn active_include_hidden(&self) -> bool {
+        match self.active_tab {
+            AppTab::Photo => self.photo_tab.config.include_hidden,
+            AppTab::Music => self.music_tab.config.include_hidden,
+            AppTab::Documents => self.docs_tab.config.include_hidden,
+            AppTab::Video
+            | AppTab::System
+            | AppTab::BrokenFiles
+            | AppTab::Space
+            | AppTab::Tails
+            | AppTab::SortTargets
+            | AppTab::SortSmart => self.config.include_hidden,
+        }
+    }
+
+    /// Переключает фильтр скрытых и read-only файлов на активной вкладке.
+    fn set_active_include_hidden(&mut self, enabled: bool) {
+        match self.active_tab {
+            AppTab::Photo => self.photo_tab.config.include_hidden = enabled,
+            AppTab::Music => self.music_tab.config.include_hidden = enabled,
+            AppTab::Documents => self.docs_tab.config.include_hidden = enabled,
+            AppTab::Video
+            | AppTab::System
+            | AppTab::BrokenFiles
+            | AppTab::Space
+            | AppTab::Tails
+            | AppTab::SortTargets
+            | AppTab::SortSmart => self.config.include_hidden = enabled,
+        }
+    }
+
+    /// Запускает сканирование сразу либо откладывает его до ответа в
+    /// предупреждении о скрытых файлах. Вызывается только из явных
+    /// обработчиков кнопок запуска сканирования.
+    fn request_scan(
+        &mut self,
+        ctx: &egui::Context,
+        start: impl FnOnce(&mut Self, &egui::Context) + 'static,
+    ) {
+        if self.pending_hidden_notice_scan.is_some() {
+            return;
+        }
+        if self.active_include_hidden() && !self.config.hidden_files_notice_acknowledged {
+            self.pending_hidden_notice_scan = Some(Box::new(start));
+        } else {
+            start(self, ctx);
+        }
+    }
+
+    /// Применяет выбор пользователя в предупреждении о скрытых файлах:
+    /// фиксирует согласие, при отказе снимает фильтр на активной вкладке и
+    /// сразу сохраняет `config.json`.
+    fn acknowledge_hidden_files_notice(&mut self, include_hidden: bool) {
+        self.set_active_include_hidden(include_hidden);
+        self.config.hidden_files_notice_acknowledged = true;
+        self.sync_tab_configs();
+        self.config_dirty = false;
+        self.config_error = None;
+        if let Err(error) = config::save(&self.config) {
+            self.config_error = Some(error);
+        }
+    }
+
+    /// Однократное предупреждение о сканировании скрытых и защищённых от
+    /// записи файлов. Показывается только при наличии отложенного запуска,
+    /// то есть после явного нажатия кнопки сканирования, и никогда — при
+    /// старте приложения или переключении вкладок.
+    fn show_hidden_files_notice(&mut self, ctx: &egui::Context) {
+        if self.pending_hidden_notice_scan.is_none() || !self.startup_splash.is_done() {
+            return;
+        }
+        const TITLE: &str = "ВНИМАНИЕ // СКРЫТЫЕ И ЗАЩИЩЁННЫЕ ФАЙЛЫ";
+        const MESSAGE: &str = "При проверке будут также просканированы скрытые файлы и файлы с атрибутом «Только для чтения». Продолжить сканирование с их учётом?";
+        let mut decision: Option<bool> = None;
+        let modal = egui::Modal::new(egui::Id::new("vd_hidden_files_notice")).frame(
+            Frame::new()
+                .fill(Color32::from_rgb(9, 10, 13))
+                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(184, 29, 36)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(22, 20)),
+        );
+        let _ = modal.show(ctx, |ui| {
+            // 386 px контента + поля 22×2 ≈ 430 px ширины карточки.
+            ui.set_width(386.0);
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(vec2(4.0, 38.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(1), ACCENT_BRIGHT);
+                ui.add_space(7.0);
+                ui.label(
+                    RichText::new(TITLE)
+                        .size(14.5)
+                        .color(Color32::from_rgb(255, 104, 112))
+                        .strong(),
+                );
+            });
+            ui.add_space(14.0);
+            ui.add(
+                egui::Label::new(RichText::new(MESSAGE).size(13.0).color(INSPECTOR_VALUE)).wrap(),
+            );
+            ui.add_space(16.0);
+            draw_hrule(ui);
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let gap = 10.0_f32;
+                let button_width = (ui.available_width() - gap).max(120.0) / 2.0;
+                if cut_button_sized(
+                    ui,
+                    "Не согласен",
+                    Some(button_width),
+                    CARD_ALT,
+                    INSPECTOR_VALUE,
+                    false,
+                    true,
+                )
+                .clicked()
+                {
+                    decision = Some(false);
+                }
+                ui.add_space(gap);
+                if cut_button_sized(
+                    ui,
+                    "Согласен",
+                    Some(button_width),
+                    ACCENT,
+                    WHITE,
+                    true,
+                    true,
+                )
+                .clicked()
+                {
+                    decision = Some(true);
+                }
+            });
+        });
+        match decision {
+            Some(include_hidden) => {
+                self.acknowledge_hidden_files_notice(include_hidden);
+                if let Some(start) = self.pending_hidden_notice_scan.take() {
+                    start(self, ctx);
+                }
+                ctx.request_repaint();
+            }
+            None => {
+                ctx.request_repaint();
+            }
+        }
+    }
+
     /// Центрированная модалка «О ПРОЕКТЕ»: затемнение фона, масштаб 0.94→1.0,
     /// пульсирующая алая типографика и две shimmer-кнопки GitHub / Telegram.
     /// Пока окно закрыто и анимация завершена, метод не рисует и не просит кадры.
     fn show_about_modal(&mut self, ctx: &egui::Context, now: f64) {
         self.advance_about_animation(now);
+        let launch_state = self
+            .about_url_launch
+            .as_ref()
+            .map(|state| state.load(Ordering::Acquire));
+        match launch_state {
+            Some(URL_LAUNCH_OK) => self.about_url_launch = None,
+            Some(URL_LAUNCH_NEEDS_CLIPBOARD) => {
+                if let Some((url, opened_at)) = self.about_last_opened_url.as_mut() {
+                    ctx.copy_text(url.clone());
+                    *opened_at = Instant::now();
+                }
+                self.about_fallback_copy = true;
+                self.about_url_launch = None;
+            }
+            _ => {}
+        }
         let opacity = self.about_visibility.clamp(0.0, 1.0);
         if opacity <= 0.001 {
             if self.about_animation.is_some() {
@@ -2605,6 +4334,16 @@ impl VideoDupesApp {
 
         let mut github_clicked = false;
         let mut telegram_clicked = false;
+        let mut copy_link_clicked = false;
+        let last_opened_url = self
+            .about_last_opened_url
+            .as_ref()
+            .and_then(|(url, opened_at)| {
+                (opened_at.elapsed().as_secs_f64() < ABOUT_URL_FEEDBACK_SECONDS)
+                    .then(|| url.clone())
+            });
+        let link_copied = self.about_link_copied;
+        let link_fallback = self.about_fallback_copy;
         let _ = egui::Area::new(egui::Id::new("vd_about_card"))
             .order(Order::Tooltip)
             .fixed_pos(card_rect.min)
@@ -2652,8 +4391,16 @@ impl VideoDupesApp {
                     FontId::proportional(15.0 * s),
                     red,
                 );
+                // Версия приложения — отдельной строкой под заголовком.
                 painter.text(
-                    pos2(center_x, rect.top() + 62.0 * s),
+                    pos2(center_x, rect.top() + 51.0 * s),
+                    Align2::CENTER_CENTER,
+                    APP_VERSION,
+                    FontId::proportional(11.5 * s),
+                    fx::fade(Color32::from_rgb(255, 104, 112), opacity),
+                );
+                painter.text(
+                    pos2(center_x, rect.top() + 68.0 * s),
                     Align2::CENTER_CENTER,
                     "Задумка и проектировка: pittbur",
                     FontId::proportional(13.5 * s),
@@ -2661,8 +4408,8 @@ impl VideoDupesApp {
                 );
                 // Тэглайн — чистое центрированное двухстрочное разбиение.
                 for (line, y) in [
-                    ("«Разработано по брейндед системе", 87.0),
-                    ("в обнимку с ИИ-ассистентами.»", 103.0),
+                    ("«Разработано по брейндед системе", 89.0),
+                    ("в обнимку с ИИ-ассистентами.»", 105.0),
                 ] {
                     painter.text(
                         pos2(center_x, rect.top() + y * s),
@@ -2772,13 +4519,134 @@ impl VideoDupesApp {
                 );
                 github_clicked = github.clicked();
                 telegram_clicked = telegram.clicked();
+
+                if last_opened_url.is_some() {
+                    let painter = ui.painter();
+                    let feedback_rect = Rect::from_min_size(
+                        pos2(rect.left() + ABOUT_CARD_PADDING * s, rect.top() + 214.0 * s),
+                        vec2((ABOUT_CARD_WIDTH - 2.0 * ABOUT_CARD_PADDING) * s, 26.0 * s),
+                    );
+                    painter.rect_filled(
+                        feedback_rect,
+                        CornerRadius::same(5),
+                        fx::fade(Color32::from_rgb(38, 14, 20), opacity),
+                    );
+                    painter.rect_stroke(
+                        feedback_rect,
+                        CornerRadius::same(5),
+                        Stroke::new(
+                            1.0_f32,
+                            fx::fade(Color32::from_rgb(104, 24, 34), opacity * 0.9),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    if link_fallback {
+                        let message = "Ссылка скопирована — вставьте в браузер";
+                        let color = fx::fade(Color32::from_rgb(255, 190, 196), opacity);
+                        let galley = painter.layout_no_wrap(
+                            message.to_owned(),
+                            FontId::proportional(11.5 * s),
+                            color,
+                        );
+                        painter.galley(
+                            pos2(
+                                feedback_rect.center().x - galley.size().x / 2.0,
+                                feedback_rect.center().y - galley.size().y / 2.0,
+                            ),
+                            galley,
+                            color,
+                        );
+                    } else {
+                        let prefix = "Передано в браузер · ";
+                        let action_label = if link_copied {
+                            "Ссылка скопирована!"
+                        } else {
+                            "Скопировать ссылку"
+                        };
+                        let font = FontId::proportional(11.5 * s);
+                        let prefix_color = fx::fade(Color32::from_rgb(214, 134, 144), opacity);
+                        let prefix_galley =
+                            painter.layout_no_wrap(prefix.to_owned(), font.clone(), prefix_color);
+                        let action_color = fx::fade(
+                            if link_copied {
+                                Color32::from_rgb(255, 190, 196)
+                            } else {
+                                Color32::from_rgb(255, 104, 112)
+                            },
+                            opacity,
+                        );
+                        let action_galley =
+                            painter.layout_no_wrap(action_label.to_owned(), font, action_color);
+                        let gap = 4.0 * s;
+                        let total = prefix_galley.size().x + gap + action_galley.size().x;
+                        let start_x = feedback_rect.center().x - total / 2.0;
+                        let text_y = feedback_rect.center().y - prefix_galley.size().y / 2.0;
+                        painter.galley(pos2(start_x, text_y), prefix_galley.clone(), prefix_color);
+                        let action_x = start_x + prefix_galley.size().x + gap;
+                        let action_rect = Rect::from_min_size(
+                            pos2(action_x - 4.0 * s, feedback_rect.top()),
+                            vec2(action_galley.size().x + 8.0 * s, feedback_rect.height()),
+                        );
+                        let action_response = ui.interact(
+                            action_rect,
+                            ui.id().with("vd_about_copy_link"),
+                            Sense::click(),
+                        );
+                        if action_response.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            painter.rect_filled(
+                                action_rect,
+                                CornerRadius::same(4),
+                                fx::fade(Color32::from_rgb(86, 22, 30), opacity),
+                            );
+                            painter.line_segment(
+                                [
+                                    pos2(action_x, text_y + action_galley.size().y),
+                                    pos2(
+                                        action_x + action_galley.size().x,
+                                        text_y + action_galley.size().y,
+                                    ),
+                                ],
+                                Stroke::new(1.0_f32 * s, action_color),
+                            );
+                        }
+                        painter.galley(pos2(action_x, text_y), action_galley, action_color);
+                        if action_response.clicked() {
+                            copy_link_clicked = true;
+                        }
+                    }
+                }
             });
 
         if github_clicked {
-            ctx.open_url(egui::OpenUrl::new_tab("https://github.com/Pittbur18"));
+            let url = "https://github.com/Pittbur18";
+            self.about_url_launch = open_url_in_default_browser(ctx, url);
+            self.about_last_opened_url = Some((url.to_owned(), Instant::now()));
+            self.about_link_copied = false;
+            self.about_fallback_copy = false;
         }
         if telegram_clicked {
-            ctx.open_url(egui::OpenUrl::new_tab("https://t.me/uselessexe"));
+            let url = "https://t.me/uselessexe";
+            self.about_url_launch = open_url_in_default_browser(ctx, url);
+            self.about_last_opened_url = Some((url.to_owned(), Instant::now()));
+            self.about_link_copied = false;
+            self.about_fallback_copy = false;
+        }
+        if copy_link_clicked {
+            if let Some((url, _)) = &self.about_last_opened_url {
+                ctx.copy_text(url.clone());
+                self.about_link_copied = true;
+            }
+        }
+        if self.about_url_launch.is_none()
+            && self
+                .about_last_opened_url
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed().as_secs_f64() >= ABOUT_URL_FEEDBACK_SECONDS)
+        {
+            self.about_last_opened_url = None;
+            self.about_link_copied = false;
+            self.about_fallback_copy = false;
         }
         if close_requested {
             self.set_about_open(ctx, now, false);
@@ -2793,14 +4661,17 @@ impl VideoDupesApp {
             return;
         }
         let previous = self.active_tab;
-        // Текущее положение подчёркиваний становится стартом плавного
-        // скольжения к геометрии новой вкладки за те же 0.18 с.
-        self.main_underline_from = self.main_underline;
+        // Текущее положение подчёркивания подвкладок становится стартом
+        // плавного скольжения к геометрии новой вкладки.
         self.sub_underline_from = self.sub_underline;
         self.active_tab = kind;
         self.last_active_tab = Some(kind);
         if kind.is_duplicates() {
             self.last_dup_tab = kind;
+            // Каскад карточки «ПОРЯДОК ДЕЙСТВИЙ» стартует заново при входе
+            // в раздел и при переключении между его четырьмя подвкладками.
+            self.steps_guide_anim_start =
+                (self.config.animations == AnimationMode::Full).then(Instant::now);
         } else if kind.is_system() {
             self.last_sys_tab = kind;
         } else {
@@ -2849,26 +4720,41 @@ impl VideoDupesApp {
         // Фиксированный верхний отступ — единственный источник вертикальной
         // позиции полосы подвкладок во всех разделах.
         ui.add_space(CENTER_SUBTAB_TOP_SPACER);
-        let switch_to = self.workspace_tabs_content(ui, active_tab);
+        let switch_to = self.workspace_tabs_content(ui, ctx, active_tab);
         if let Some(tab) = switch_to {
             self.activate_tab(ctx, tab);
         }
     }
 
-    fn workspace_tabs_content(&mut self, ui: &mut Ui, active_tab: AppTab) -> Option<AppTab> {
+    fn workspace_tabs_content(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        active_tab: AppTab,
+    ) -> Option<AppTab> {
         let mut switch_to: Option<AppTab> = None;
+        let mut appdata_subtab_click: Option<bool> = None;
         let now = ui.input(|input| input.time);
         let animate = self.config.animations == AnimationMode::Full;
         let tabs = workspace_subtabs(active_tab);
         let mut active_subtab_rect: Option<Rect> = None;
         let strip = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-            for (label, tab) in tabs {
-                let response = subtab_button(ui, label, *tab == active_tab);
-                if *tab == active_tab {
+            for (label, tab, is_appdata) in tabs {
+                let selected = *tab == active_tab
+                    && if active_tab == AppTab::System {
+                        self.system.appdata_active == *is_appdata
+                    } else {
+                        true
+                    };
+                let response = subtab_button(ui, label, selected);
+                if selected {
                     active_subtab_rect = Some(response.rect);
                 }
                 if response.clicked() {
+                    if active_tab == AppTab::System {
+                        appdata_subtab_click = Some(*is_appdata);
+                    }
                     switch_to = Some(*tab);
                 }
             }
@@ -2876,6 +4762,16 @@ impl VideoDupesApp {
                 self.charts_toggle_for_active(ui, now, animate);
             });
         });
+        if let Some(appdata) = appdata_subtab_click {
+            if self.system.appdata_active != appdata {
+                self.system.appdata_active = appdata;
+                self.last_sys_tab = AppTab::System;
+                self.sub_underline_from = self.sub_underline;
+                self.start_tab_transition(ctx, AppTab::System, AppTab::System);
+                self.play_sound(SoundEvent::TabSlash);
+                ctx.request_repaint();
+            }
+        }
         // Единое скользящее подчёркивание подвкладок: X и ширина плавно
         // интерполируются к активной подвкладке по тому же таймеру 0.18 с.
         if let Some(target) = active_subtab_rect {
@@ -2952,10 +4848,16 @@ impl VideoDupesApp {
                     AppTab::Music => &mut self.music_tab,
                     _ => &mut self.docs_tab,
                 };
-                charts::toggle_button(ui, &mut state.charts, now, animate);
+                // Кнопка всегда активна: до сканирования она открывает
+                // такую же карточку-заглушку, как и во вкладке «ВИДЕО».
+                charts::toggle_button_enabled(ui, &mut state.charts, now, animate, true);
             }
             AppTab::System => {
-                charts::toggle_button(ui, &mut self.system.charts, now, animate);
+                if self.system.appdata_active {
+                    charts::toggle_button(ui, &mut self.system.appdata_charts, now, animate);
+                } else {
+                    charts::toggle_button(ui, &mut self.system.charts, now, animate);
+                }
             }
             AppTab::BrokenFiles => {
                 // Диаграммы для битых файлов пока не строятся, но кнопка
@@ -2996,9 +4898,14 @@ impl VideoDupesApp {
         let mut chosen_animations: Option<AnimationMode> = None;
         let mut clear_cache = false;
         let mut test_sound = false;
+        let mut music_volume_committed = false;
+        let mut music_enabled_toggled = false;
         let mut close = false;
         let mut settings_tab = self.settings_tab;
         let mut restart_onboarding = false;
+        // Живое состояние реестра: чекбокс всегда отражает реальность.
+        let mut explorer_menu_enabled = config::is_explorer_context_menu_enabled();
+        let mut explorer_menu_toggle: Option<bool> = None;
         let modal = egui::Modal::new(egui::Id::new("vd_general_settings_modal"))
             .frame(
                 Frame::new()
@@ -3028,7 +4935,9 @@ impl VideoDupesApp {
                             .strong(),
                     );
                     ui.label(
-                        RichText::new("ХРАНЕНИЕ  //  АНИМАЦИИ  //  ЗВУК  //  КЭШ")
+                        RichText::new(
+                            "ХРАНЕНИЕ  //  АНИМАЦИИ  //  МАСШТАБ  //  ЗВУК  //  ПРОВОДНИК  //  КЭШ",
+                        )
                             .size(11.5)
                             .color(MUTED),
                     );
@@ -3171,8 +5080,76 @@ impl VideoDupesApp {
                     }
                 });
 
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(BG)
+                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Подсветка рамки окна:")
+                                .size(12.5)
+                                .color(TEXT)
+                                .strong(),
+                        );
+                        ui.add_space(2.0);
+                        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                        for mode in WindowBorderMode::ALL {
+                            let active = self.config.window_border_mode == mode;
+                            if preset_chip(ui, mode.label(), active).clicked() && !active {
+                                self.config.window_border_mode = mode;
+                                self.config_dirty = true;
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Толстая тёмно-багровая рамка с затухающим внутрь свечением. «Выкл» — статичная тонкая линия без анимации.",
+                        )
+                        .size(11.5)
+                        .color(Color32::from_rgb(112, 112, 128)),
+                    );
+                });
+
             ui.add_space(14.0);
-            settings_section_heading(ui, "03", "ЗВУКОВОЕ СОПРОВОЖДЕНИЕ");
+            settings_section_heading(ui, "03", "МАСШТАБ ИНТЕРФЕЙСА");
+            ui.add_space(5.0);
+            Frame::new()
+                .fill(BG)
+                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Масштаб интерфейса:")
+                                .size(12.5)
+                                .color(TEXT)
+                                .strong(),
+                        );
+                        ui.add_space(2.0);
+                        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                        for (value, label) in UI_SCALE_OPTIONS {
+                            let active = self.config.ui_scale_percent == value;
+                            if preset_chip(ui, label, active).clicked() && !active {
+                                self.config.ui_scale_percent = value;
+                                self.config_dirty = true;
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Авто — умная нормализация системного DPI (125–175%): текст и карточки остаются компактными. Ручной режим задаёт точный масштаб.",
+                        )
+                        .size(11.5)
+                        .color(Color32::from_rgb(112, 112, 128)),
+                    );
+                });
+
+            ui.add_space(14.0);
+            settings_section_heading(ui, "04", "ЗВУКОВОЕ СОПРОВОЖДЕНИЕ");
             ui.add_space(5.0);
             Frame::new()
                 .fill(BG)
@@ -3244,7 +5221,91 @@ impl VideoDupesApp {
                 });
 
             ui.add_space(14.0);
-            settings_section_heading(ui, "04", "УПРАВЛЕНИЕ КЭШЕМ");
+            settings_section_heading(ui, "05", "ФОНОВАЯ МУЗЫКА");
+            ui.add_space(5.0);
+            Frame::new()
+                .fill(BG)
+                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    let mut changed = false;
+                    if tactical_checkbox(
+                        ui,
+                        &mut self.config.bg_music_enabled,
+                        "Фоновая музыка (встроенный WAV-трек, зацикленный)",
+                    )
+                    .changed()
+                    {
+                        music_enabled_toggled = true;
+                        changed = true;
+                    }
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Громкость фоновой музыки:")
+                                .size(12.5)
+                                .color(TEXT)
+                                .strong(),
+                        );
+                        ui.spacing_mut().slider_width = 220.0;
+                        let response = ui.add(
+                            egui::Slider::new(&mut self.config.bg_music_volume, 0..=100)
+                                .step_by(1.0)
+                                .suffix("%"),
+                        );
+                        if response.changed() {
+                            self.config.bg_music_volume = self.config.bg_music_volume.min(100);
+                            changed = true;
+                        }
+                        if response.drag_stopped()
+                            || response.lost_focus()
+                            || response.clicked()
+                        {
+                            music_volume_committed = true;
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "0% — тишина, 100% — максимальная громкость. Программное масштабирование PCM, шаг 1%.",
+                        )
+                        .size(11.5)
+                        .color(Color32::from_rgb(112, 112, 128)),
+                    );
+                    if changed {
+                        self.config_dirty = true;
+                    }
+                });
+
+            ui.add_space(14.0);
+            settings_section_heading(ui, "06", "ПРОВОДНИК WINDOWS");
+            ui.add_space(5.0);
+            Frame::new()
+                .fill(BG)
+                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    if tactical_checkbox(
+                        ui,
+                        &mut explorer_menu_enabled,
+                        "Добавить пункт «Проверить в VOID_CLEANER» в меню Проводника (ПКМ по папке)",
+                    )
+                    .changed()
+                    {
+                        explorer_menu_toggle = Some(explorer_menu_enabled);
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Пункт добавляется в контекстное меню папки и фона папки. Хранится в реестре текущего пользователя (HKCU) — права администратора не требуются.",
+                        )
+                        .size(11.5)
+                        .color(Color32::from_rgb(112, 112, 128)),
+                    );
+                });
+
+            ui.add_space(14.0);
+            settings_section_heading(ui, "07", "УПРАВЛЕНИЕ КЭШЕМ");
             ui.add_space(5.0);
             Frame::new()
                 .fill(BG)
@@ -3322,6 +5383,27 @@ impl VideoDupesApp {
             close = true;
         }
         self.settings_tab = settings_tab;
+        if let Some(enabled) = explorer_menu_toggle {
+            match config::set_explorer_context_menu_enabled(enabled) {
+                Ok(()) => {
+                    self.set_status(
+                        if enabled {
+                            "Пункт «Проверить в VOID_CLEANER» добавлен в контекстное меню Проводника."
+                        } else {
+                            "Пункт «Проверить в VOID_CLEANER» удалён из контекстного меню Проводника."
+                        },
+                        false,
+                    );
+                }
+                Err(error) => {
+                    self.set_status(
+                        format!("Не удалось изменить контекстное меню Проводника: {error}"),
+                        true,
+                    );
+                }
+            }
+            ctx.request_repaint();
+        }
         if let Some(mode) = chosen_animations {
             if self.config.animations != mode {
                 self.config.animations = mode;
@@ -3336,6 +5418,9 @@ impl VideoDupesApp {
         }
         if test_sound {
             sound::preview(&self.config);
+        }
+        if music_volume_committed || music_enabled_toggled {
+            self.commit_bg_music();
         }
         if let Some(wanted) = chosen_portable {
             if wanted != self.config.portable {
@@ -3698,6 +5783,7 @@ impl VideoDupesApp {
 
 impl eframe::App for VideoDupesApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_smart_ui_scale(ctx);
         let window_is_maximized = handle_window_edge_resize(ctx);
         sync_native_window_corners(window_is_maximized);
         let tray_enabled = self.background_tray_enabled();
@@ -3725,6 +5811,7 @@ impl eframe::App for VideoDupesApp {
             if crate::smart_organizer::take_tray_restore_request() {
                 self.in_tray = false;
                 crate::smart_organizer::leave_tray();
+                self.apply_bg_music_state();
             }
             // Лёгкий опрос: окно скрыто, но app продолжает получать тики таймера.
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -3753,6 +5840,7 @@ impl eframe::App for VideoDupesApp {
                 self.active_tab_scanning(),
             );
         });
+        self.handle_dropped_folders(ctx);
         self.show_header(ctx);
         match self.active_tab {
             AppTab::Video => {
@@ -3769,7 +5857,13 @@ impl eframe::App for VideoDupesApp {
             AppTab::Photo => media_gui::show_media_workspace(self, ctx, MediaKind::Photo),
             AppTab::Music => media_gui::show_media_workspace(self, ctx, MediaKind::Music),
             AppTab::Documents => media_gui::show_media_workspace(self, ctx, MediaKind::Documents),
-            AppTab::System => system_gui::show_system_workspace(self, ctx),
+            AppTab::System => {
+                if self.system.appdata_active {
+                    system_gui::show_appdata_workspace(self, ctx);
+                } else {
+                    system_gui::show_system_workspace(self, ctx);
+                }
+            }
             AppTab::BrokenFiles => broken_files_gui::show_broken_files_workspace(self, ctx),
             AppTab::Space => tools_gui::show_space_workspace(self, ctx),
             AppTab::Tails => tools_gui::show_tails_workspace(self, ctx),
@@ -3780,6 +5874,7 @@ impl eframe::App for VideoDupesApp {
         self.show_analysis_errors_modal(ctx);
         self.show_general_settings(ctx);
         self.show_about_modal(ctx, now);
+        self.show_hidden_files_notice(ctx);
         // Подсказки никогда не открываются автоматически при запуске:
         // оверлей показывается только после нажатия кнопки в настройках.
         if self.onboarding.is_active() {
@@ -3795,12 +5890,15 @@ impl eframe::App for VideoDupesApp {
         if !self.startup_splash.is_done() {
             self.paint_startup_splash(ctx, now);
         }
+        let border_activity = self.any_background_activity();
         paint_window_frame(
             ctx,
             window_is_maximized,
-            self.config.animations != AnimationMode::Off,
+            self.config.window_border_mode,
+            border_activity,
         );
         self.show_scan_toast(ctx, now);
+        self.paint_drop_overlay(ctx);
         if self.has_active_animation(now) {
             // Активные фазы анимируются на каждом кадре (обычно 60 FPS).
             ctx.request_repaint();
@@ -3820,6 +5918,7 @@ impl eframe::App for VideoDupesApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        bg_music::stop();
         self.sync_tab_configs();
         let _ = config::save(&self.config);
     }
@@ -3901,7 +6000,51 @@ fn run_delete_plan(
     }
 }
 
+/// Рассчитывает эргономичный effective `pixels_per_point`.
+///
+/// `ui_scale_percent == 0` — «Авто (умный)»: при системном масштабе до 105%
+/// сохраняется нативный коэффициент (100% мониторы остаются предельно
+/// чёткими), а выше 105% избыточное увеличение сжимается коэффициентом 0.45:
+/// 125% → 111.25%, 150% → 122.5%, 175% → 133.75%. Явное значение задаёт
+/// точный процент. Итог всегда ограничен `0.85..=1.65`.
+fn smart_ui_pixels_per_point(native_ppp: f32, ui_scale_percent: u16) -> f32 {
+    let native = if native_ppp.is_finite() && native_ppp > 0.0 {
+        native_ppp
+    } else {
+        1.0
+    };
+    let raw = if ui_scale_percent == 0 {
+        if native <= 1.05 {
+            native
+        } else {
+            1.0 + (native - 1.0) * 0.45
+        }
+    } else {
+        f32::from(ui_scale_percent) / 100.0
+    };
+    raw.clamp(MIN_EFFECTIVE_PPP, MAX_EFFECTIVE_PPP)
+}
+
+/// `zoom_factor`, который egui умножает на нативный DPI. Отношение
+/// `effective / native` превращает системный масштаб в эффективный.
+fn smart_ui_zoom_factor(native_ppp: f32, ui_scale_percent: u16) -> f32 {
+    let native = if native_ppp.is_finite() && native_ppp > 0.0 {
+        native_ppp
+    } else {
+        1.0
+    };
+    smart_ui_pixels_per_point(native, ui_scale_percent) / native
+}
+
 fn normalize_config(config: &mut AppConfig) {
+    config.bg_music_volume = config.bg_music_volume.min(100);
+    if !UI_SCALE_OPTIONS
+        .iter()
+        .any(|(value, _)| *value == config.ui_scale_percent)
+    {
+        // Неизвестное значение из старого/испорченного config.json — «Авто».
+        config.ui_scale_percent = 0;
+    }
     normalize_folders(&mut config.folders);
     if !config.min_size_mb.is_finite() || config.min_size_mb < 0.0 {
         config.min_size_mb = 1.0;
@@ -3953,6 +6096,19 @@ fn normalize_folders(folders: &mut Vec<PathBuf>) {
         }
     }
     *folders = kept;
+}
+
+/// Добавляет папки-источники к уже выбранным: выбранные целиком диски
+/// снимаются, а пользовательские папки сохраняются и дополняются новыми
+/// без дублей. Используется и диалогом выбора, и drag-and-drop.
+fn append_source_folders(target: &mut Vec<PathBuf>, incoming: &[PathBuf]) {
+    target.retain(|folder| !config::is_drive_root(folder));
+    for folder in incoming {
+        if !target.iter().any(|existing| same_path(existing, folder)) {
+            target.push(folder.clone());
+        }
+    }
+    normalize_folders(target);
 }
 
 fn path_key(path: &Path) -> String {
@@ -4130,6 +6286,430 @@ fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Запуск внешнего URL силами оболочки рабочего стола через COM.
+///
+/// `VOID_CLEANER.exe` может работать с правами администратора. Прямой
+/// `ShellExecute` из такого процесса порождает браузер с High Integrity,
+/// и уже запущенный обычный браузер конфликтует с ним. Здесь URL передаётся
+/// объекту `IShellDispatch2` окна рабочего стола (`explorer.exe`):
+/// `IShellWindows::FindWindowSW(SWC_DESKTOP)` →
+/// `IShellBrowser::QueryActiveShellView` → `IShellView::GetItemObject` →
+/// `IShellFolderViewDual::get_Application`. Вызов `ShellExecute` исполняется
+/// в процессе оболочки с Medium Integrity, поэтому ссылка открывается так же,
+/// как при клике по ней на рабочем столе.
+#[cfg(target_os = "windows")]
+mod win_shell_dispatch {
+    #![allow(non_snake_case)]
+
+    use std::ffi::c_void;
+    use std::mem::zeroed;
+    use std::ptr::{null, null_mut};
+
+    type Hresult = i32;
+
+    const S_OK: Hresult = 0;
+    const S_FALSE: Hresult = 1;
+    const RPC_E_CHANGED_MODE: Hresult = 0x8001_0106_u32 as Hresult;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const CLSCTX_ALL: u32 = 0x17;
+    const SWC_DESKTOP: i32 = 8;
+    const SWFO_NEEDDISPATCH: i32 = 1;
+    const SVGIO_BACKGROUND: u32 = 0;
+    const LOCALE_USER_DEFAULT: u32 = 0x0400;
+    const DISPATCH_METHOD: u16 = 0x1;
+    const VT_EMPTY: u16 = 0;
+    const VT_BSTR: u16 = 8;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: i32 = 20;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const CLSID_SHELL_WINDOWS: Guid = Guid {
+        data1: 0x9BA0_5972,
+        data2: 0xF6A8,
+        data3: 0x11CF,
+        data4: [0xA4, 0x42, 0x00, 0xA0, 0xC9, 0x0A, 0x8F, 0x39],
+    };
+
+    const IID_ISHELL_WINDOWS: Guid = Guid {
+        data1: 0x85CB_6900,
+        data2: 0x4D95,
+        data3: 0x11CF,
+        data4: [0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85],
+    };
+
+    const IID_ISHELL_BROWSER: Guid = Guid {
+        data1: 0x0002_14E2,
+        data2: 0,
+        data3: 0,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    const IID_ISHELL_FOLDER_VIEW_DUAL: Guid = Guid {
+        data1: 0xE7A1_AF80,
+        data2: 0x4D96,
+        data3: 0x11CF,
+        data4: [0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85],
+    };
+
+    const IID_IDISPATCH: Guid = Guid {
+        data1: 0x0002_0400,
+        data2: 0,
+        data3: 0,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    const IID_NULL: Guid = Guid {
+        data1: 0,
+        data2: 0,
+        data3: 0,
+        data4: [0; 8],
+    };
+
+    #[repr(C)]
+    struct Variant {
+        vt: u16,
+        reserved1: u16,
+        reserved2: u16,
+        reserved3: u16,
+        data: [usize; 2],
+    }
+
+    #[repr(C)]
+    struct Dispparams {
+        rgvarg: *mut Variant,
+        rgdispid_named_args: *mut i32,
+        c_args: u32,
+        c_named_args: u32,
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *const c_void, coinit: u32) -> Hresult;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            clsid: *const Guid,
+            outer: *mut c_void,
+            clsctx: u32,
+            riid: *const Guid,
+            object: *mut *mut c_void,
+        ) -> Hresult;
+    }
+
+    #[link(name = "oleaut32")]
+    unsafe extern "system" {
+        fn SysAllocStringLen(text: *const u16, length: u32) -> *mut u16;
+        fn SysFreeString(bstr: *mut u16);
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: isize, desired_access: u32, token: *mut isize) -> i32;
+        fn GetTokenInformation(
+            token: isize,
+            info_class: i32,
+            info: *mut c_void,
+            info_len: u32,
+            returned_len: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn CloseHandle(object: isize) -> i32;
+    }
+
+    /// Возвращает указатель на метод COM-интерфейса по индексу в vtable.
+    macro_rules! com_method {
+        ($this:expr, $slot:expr, $($arg:ty),+ $(,)?) => {{
+            let vtable = *($this as *const *const *const c_void);
+            let address = *vtable.add($slot);
+            std::mem::transmute::<*const c_void, unsafe extern "system" fn($($arg),+) -> Hresult>(
+                address,
+            )
+        }};
+    }
+
+    /// Владеющий указатель COM-интерфейса: вызывает `Release` при выходе.
+    struct ComPtr(*mut c_void);
+
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let release = com_method!(self.0, 2, *mut c_void);
+                    let _ = release(self.0);
+                }
+            }
+        }
+    }
+
+    /// Открывает URL через COM-объект рабочего стола.
+    /// Возвращает `false` при любом сбое, чтобы вызывающий код мог
+    /// скопировать ссылку вместо запуска браузера с правами администратора.
+    pub(super) fn try_shell_execute(url: &str) -> bool {
+        let initialized = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED) };
+        if initialized != S_OK && initialized != S_FALSE && initialized != RPC_E_CHANGED_MODE {
+            return false;
+        }
+        let opened = dispatch_to_desktop(url);
+        if initialized == S_OK || initialized == S_FALSE {
+            unsafe { CoUninitialize() };
+        }
+        opened
+    }
+
+    fn dispatch_to_desktop(url: &str) -> bool {
+        let outcome = (|| -> Option<()> {
+            unsafe {
+                let mut shell_windows: *mut c_void = null_mut();
+                if CoCreateInstance(
+                    &CLSID_SHELL_WINDOWS,
+                    null_mut(),
+                    CLSCTX_ALL,
+                    &IID_ISHELL_WINDOWS,
+                    &mut shell_windows,
+                ) != S_OK
+                    || shell_windows.is_null()
+                {
+                    return None;
+                }
+                let shell_windows = ComPtr(shell_windows);
+
+                let mut location: Variant = zeroed();
+                location.vt = VT_EMPTY;
+                let mut root: Variant = zeroed();
+                root.vt = VT_EMPTY;
+                let mut hwnd: i32 = 0;
+                let mut view_dispatch: *mut c_void = null_mut();
+                let find_window = com_method!(
+                    shell_windows.0,
+                    12,
+                    *mut c_void,
+                    *mut Variant,
+                    *mut Variant,
+                    i32,
+                    *mut i32,
+                    i32,
+                    *mut *mut c_void
+                );
+                if find_window(
+                    shell_windows.0,
+                    &mut location,
+                    &mut root,
+                    SWC_DESKTOP,
+                    &mut hwnd,
+                    SWFO_NEEDDISPATCH,
+                    &mut view_dispatch,
+                ) != S_OK
+                    || view_dispatch.is_null()
+                {
+                    return None;
+                }
+                let view_dispatch = ComPtr(view_dispatch);
+
+                let mut browser: *mut c_void = null_mut();
+                let query_interface = com_method!(
+                    view_dispatch.0,
+                    0,
+                    *mut c_void,
+                    *const Guid,
+                    *mut *mut c_void
+                );
+                if query_interface(view_dispatch.0, &IID_ISHELL_BROWSER, &mut browser) != S_OK
+                    || browser.is_null()
+                {
+                    return None;
+                }
+                let browser = ComPtr(browser);
+
+                let mut view: *mut c_void = null_mut();
+                let query_active_view = com_method!(browser.0, 15, *mut c_void, *mut *mut c_void);
+                if query_active_view(browser.0, &mut view) != S_OK || view.is_null() {
+                    return None;
+                }
+                let view = ComPtr(view);
+
+                let mut background: *mut c_void = null_mut();
+                let get_item_object =
+                    com_method!(view.0, 15, *mut c_void, u32, *const Guid, *mut *mut c_void);
+                if get_item_object(view.0, SVGIO_BACKGROUND, &IID_IDISPATCH, &mut background)
+                    != S_OK
+                    || background.is_null()
+                {
+                    return None;
+                }
+                let background = ComPtr(background);
+
+                let mut folder_view: *mut c_void = null_mut();
+                let query_folder_view =
+                    com_method!(background.0, 0, *mut c_void, *const Guid, *mut *mut c_void);
+                if query_folder_view(background.0, &IID_ISHELL_FOLDER_VIEW_DUAL, &mut folder_view)
+                    != S_OK
+                    || folder_view.is_null()
+                {
+                    return None;
+                }
+                let folder_view = ComPtr(folder_view);
+
+                let mut application: *mut c_void = null_mut();
+                let get_application = com_method!(folder_view.0, 10, *mut c_void, *mut *mut c_void);
+                if get_application(folder_view.0, &mut application) != S_OK || application.is_null()
+                {
+                    return None;
+                }
+                let application = ComPtr(application);
+
+                let method_name: Vec<u16> = "ShellExecute"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let names: [*const u16; 1] = [method_name.as_ptr()];
+                let mut disp_id: i32 = 0;
+                let get_ids = com_method!(
+                    application.0,
+                    5,
+                    *mut c_void,
+                    *const Guid,
+                    *const *const u16,
+                    u32,
+                    u32,
+                    *mut i32
+                );
+                if get_ids(
+                    application.0,
+                    &IID_NULL,
+                    names.as_ptr(),
+                    1,
+                    LOCALE_USER_DEFAULT,
+                    &mut disp_id,
+                ) != S_OK
+                {
+                    return None;
+                }
+
+                let units: Vec<u16> = url.encode_utf16().collect();
+                let bstr = SysAllocStringLen(units.as_ptr(), units.len() as u32);
+                if bstr.is_null() {
+                    return None;
+                }
+                let mut argument: Variant = zeroed();
+                argument.vt = VT_BSTR;
+                argument.data[0] = bstr as usize;
+                let mut params = Dispparams {
+                    rgvarg: &mut argument,
+                    rgdispid_named_args: null_mut(),
+                    c_args: 1,
+                    c_named_args: 0,
+                };
+                let invoke = com_method!(
+                    application.0,
+                    6,
+                    *mut c_void,
+                    i32,
+                    *const Guid,
+                    u32,
+                    u16,
+                    *mut Dispparams,
+                    *mut Variant,
+                    *mut c_void,
+                    *mut u32
+                );
+                let invoked = invoke(
+                    application.0,
+                    disp_id,
+                    &IID_NULL,
+                    LOCALE_USER_DEFAULT,
+                    DISPATCH_METHOD,
+                    &mut params,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                );
+                SysFreeString(bstr);
+                if invoked != S_OK {
+                    return None;
+                }
+                Some(())
+            }
+        })();
+        outcome.is_some()
+    }
+
+    /// Проверяет, запущен ли процесс с повышенными привилегиями.
+    /// При невозможности запросить токен считает процесс повышенным, чтобы
+    /// не запустить браузер с правами администратора.
+    pub(super) fn is_elevated() -> bool {
+        unsafe {
+            let mut token: isize = 0;
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return true;
+            }
+            let mut elevated: u32 = 0;
+            let mut returned: u32 = 0;
+            let queried = GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS,
+                (&mut elevated as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+                &mut returned,
+            );
+            let _ = CloseHandle(token);
+            queried == 0 || elevated != 0
+        }
+    }
+}
+
+/// Открывает внешний HTTP(S)-адрес в браузере по умолчанию.
+///
+/// На Windows ссылка передаётся COM-объекту оболочки рабочего стола
+/// (`explorer.exe`): URL исполняется внутри уже запущенного процесса оболочки
+/// с Medium Integrity, поэтому браузер не наследует административные права
+/// `VOID_CLEANER.exe`. Если COM не сработал при повышенных привилегиях,
+/// браузер с правами администратора не запускается: вызывающий код копирует
+/// ссылку в буфер обмена. Возвращает флаг состояния фоновой попытки.
+fn open_url_in_default_browser(ctx: &egui::Context, url: &str) -> Option<Arc<AtomicU8>> {
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.contains('\'')
+        || url.contains('"')
+        || url.chars().any(char::is_control)
+    {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let state = Arc::new(AtomicU8::new(0));
+        let worker_state = Arc::clone(&state);
+        let ctx = ctx.clone();
+        let url = url.to_owned();
+        std::thread::spawn(move || {
+            let outcome = if win_shell_dispatch::try_shell_execute(&url) {
+                URL_LAUNCH_OK
+            } else if win_shell_dispatch::is_elevated() {
+                URL_LAUNCH_NEEDS_CLIPBOARD
+            } else {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+                URL_LAUNCH_OK
+            };
+            worker_state.store(outcome, Ordering::Release);
+            ctx.request_repaint();
+        });
+        Some(state)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ctx.open_url(egui::OpenUrl::new_tab(url));
+        None
+    }
+}
+
 /// Стилизованное чёрно-красное контекстное меню файла.
 /// Возвращает `true`, если пользователь попросил переключить отметку.
 fn file_context_menu(ui: &mut Ui, path: &Path, marked: bool, can_toggle: bool) -> bool {
@@ -4202,25 +6782,6 @@ fn draw_hrule(ui: &mut Ui) {
 fn cancel_flag_set(flag: &Option<Arc<AtomicBool>>) -> bool {
     flag.as_ref()
         .is_some_and(|flag| flag.load(Ordering::Relaxed))
-}
-
-fn step_badge(ui: &mut Ui, number: usize) {
-    let (rect, _) = ui.allocate_exact_size(vec2(23.0, 23.0), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(2), Color32::from_rgb(32, 17, 22));
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(2),
-        Stroke::new(1.0_f32, Color32::from_rgb(105, 28, 36)),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        number.to_string(),
-        FontId::proportional(13.5),
-        Color32::from_rgb(236, 92, 104),
-    );
 }
 
 fn settings_section_heading(ui: &mut Ui, index: &str, title: &str) {
@@ -5200,11 +7761,13 @@ pub(super) fn source_picker_block(
                 last_clicked_drive.as_deref(),
                 folders.as_slice(),
             ) {
-                // Выбранная папка становится единственным источником: все
-                // плитки дисков и прежние источники снимаются, чтобы скан шёл
-                // строго по этой папке, а её чип гарантированно был виден.
-                folders.clear();
-                folders.push(folder.clone());
+                // Новые папки накапливаются: снимаем только выбранные диски
+                // (режимы «диск» и «папка» взаимоисключающи), а все прежние
+                // пользовательские папки сохраняем и дополняем без дублей.
+                folders.retain(|existing| !config::is_drive_root(existing));
+                if !folders.iter().any(|existing| same_path(existing, &folder)) {
+                    folders.push(folder.clone());
+                }
                 changed = true;
                 announce_folder_picked(ui.ctx(), &folder);
             }
@@ -7271,6 +9834,297 @@ pub(super) fn order_steps_card(ui: &mut Ui, title: &str, steps: &[(&str, &str)])
     });
 }
 
+/// Прогресс этапа каскада: 0 до `start`, 1 после `end`.
+fn steps_cascade_progress(t: f32, start: f32, end: f32) -> f32 {
+    ((t - start) / (end - start)).clamp(0.0, 1.0)
+}
+
+/// Квадратный бейдж шага с короткой crimson-вспышкой рамки при фиксации.
+fn paint_steps_guide_badge(
+    painter: &egui::Painter,
+    top_left: egui::Pos2,
+    number: usize,
+    alpha: f32,
+    flash: f32,
+) {
+    let rect = Rect::from_min_size(top_left, vec2(23.0, 23.0));
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(2),
+        fx::fade(Color32::from_rgb(32, 17, 22), alpha),
+    );
+    let flash = flash.clamp(0.0, 1.0);
+    let base = [105.0_f32, 28.0, 36.0];
+    let hot = [210.0_f32, 40.0, 56.0];
+    let border = Color32::from_rgb(
+        (base[0] + (hot[0] - base[0]) * flash).round() as u8,
+        (base[1] + (hot[1] - base[1]) * flash).round() as u8,
+        (base[2] + (hot[2] - base[2]) * flash).round() as u8,
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0 + 0.9 * flash, fx::fade(border, alpha)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        number.to_string(),
+        FontId::proportional(13.5),
+        fx::fade(Color32::from_rgb(236, 92, 104), alpha),
+    );
+}
+
+/// Карточка «ПОРЯДОК ДЕЙСТВИЙ // 3 ШАГА» с общим для всех четырёх
+/// подвкладок дубликатов каскадом: линия → шаг 1 → стрелка → шаг 2 →
+/// стрелка → шаг 3. После 0.85 с не запрашивает перерисовку.
+pub(super) fn render_steps_guide_card(
+    ui: &mut Ui,
+    steps_guide_anim_start: Option<Instant>,
+    animations_enabled: bool,
+) {
+    const STEPS: [&str; 3] = [
+        "Выберите диски/папки слева",
+        "Настройте фильтры",
+        "Запустите сканирование",
+    ];
+    const DURATION: f32 = 0.85;
+    let available_width = ui.available_width();
+    let narrow = available_width < 500.0;
+    let card_width = available_width.min(590.0);
+    let elapsed = if animations_enabled {
+        steps_guide_anim_start.map(|start| start.elapsed().as_secs_f32())
+    } else {
+        None
+    };
+    // Перерисовка запрашивается строго до 0.85 с, затем каскад статичен.
+    let animating = elapsed.is_some_and(|t| t < DURATION);
+    if animating {
+        ui.ctx().request_repaint();
+    }
+    let t = elapsed.unwrap_or(DURATION);
+    let settled = !animating || t >= DURATION;
+    let line_progress = if settled {
+        1.0
+    } else {
+        steps_cascade_progress(t, 0.0, 0.18)
+    };
+    let step_progress = if settled {
+        [1.0; 3]
+    } else {
+        [
+            steps_cascade_progress(t, 0.12, 0.38),
+            steps_cascade_progress(t, 0.38, 0.62),
+            steps_cascade_progress(t, 0.62, 0.85),
+        ]
+    };
+    let arrow_progress = if settled {
+        [1.0; 2]
+    } else {
+        [
+            steps_cascade_progress(t, 0.32, 0.44),
+            steps_cascade_progress(t, 0.56, 0.68),
+        ]
+    };
+    let step_offset = [
+        (1.0 - fx::ease_out_cubic(step_progress[0])) * 6.0,
+        (1.0 - fx::ease_out_cubic(step_progress[1])) * 6.0,
+        (1.0 - fx::ease_out_cubic(step_progress[2])) * 6.0,
+    ];
+    let first_step_flash = if animating {
+        (step_progress[0] * std::f32::consts::PI).sin() * 0.65
+    } else {
+        0.0
+    };
+
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(18, 18, 22, 238))
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            let painter = ui.painter().clone();
+            let inner_width = (card_width - 32.0).max(160.0);
+            ui.set_width(inner_width);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ПОРЯДОК ДЕЙСТВИЙ")
+                        .size(12.0)
+                        .color(ACCENT_BRIGHT)
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("3 ШАГА").size(11.5).color(MUTED));
+                });
+            });
+            ui.add_space(5.0);
+            let (line_rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+            let line_width = line_rect.width() * line_progress;
+            if line_width > 0.0 {
+                painter.rect_filled(
+                    Rect::from_min_size(line_rect.min, vec2(line_width, 1.0)),
+                    CornerRadius::ZERO,
+                    CARD_BORDER,
+                );
+            }
+            ui.add_space(9.0);
+            let text_font = FontId::proportional(13.5);
+            if narrow {
+                let text_width = (inner_width - 29.0).max(60.0);
+                let text_galleys: Vec<_> = STEPS
+                    .iter()
+                    .enumerate()
+                    .map(|(index, step)| {
+                        painter.layout(
+                            (*step).to_owned(),
+                            text_font.clone(),
+                            fx::fade(TEXT, step_progress[index]),
+                            text_width,
+                        )
+                    })
+                    .collect();
+                let arrow_galleys: Vec<_> = arrow_progress
+                    .iter()
+                    .map(|progress| {
+                        painter.layout_no_wrap(
+                            "↓".to_owned(),
+                            FontId::proportional(12.8),
+                            fx::fade(ACCENT_BRIGHT, *progress),
+                        )
+                    })
+                    .collect();
+                let arrow_gap = 3.0;
+                let arrow_height = arrow_galleys.first().map_or(0.0, |galley| galley.size().y);
+                let mut total_height = 0.0;
+                for (index, galley) in text_galleys.iter().enumerate() {
+                    total_height += galley.size().y.max(23.0);
+                    if index + 1 < text_galleys.len() {
+                        total_height += arrow_height + arrow_gap * 2.0;
+                    }
+                }
+                let (block, _) =
+                    ui.allocate_exact_size(vec2(inner_width, total_height), Sense::hover());
+                let clip = block.intersect(ui.clip_rect());
+                let block_painter = painter.with_clip_rect(clip);
+                let mut y = block.top();
+                for (index, galley) in text_galleys.iter().enumerate() {
+                    let row_height = galley.size().y.max(23.0);
+                    let offset_y = step_offset[index];
+                    paint_steps_guide_badge(
+                        &block_painter,
+                        pos2(block.left(), y + offset_y),
+                        index + 1,
+                        step_progress[index],
+                        if index == 0 { first_step_flash } else { 0.0 },
+                    );
+                    block_painter.galley(
+                        pos2(
+                            block.left() + 27.0,
+                            y + (row_height - galley.size().y) * 0.5 + offset_y,
+                        ),
+                        galley.clone(),
+                        fx::fade(TEXT, step_progress[index]),
+                    );
+                    y += row_height;
+                    if index + 1 < text_galleys.len() {
+                        y += arrow_gap;
+                        if let Some(arrow) = arrow_galleys.get(index) {
+                            let alpha = arrow_progress[index];
+                            if alpha > 0.002 {
+                                let pos = pos2(block.left() + 6.0, y);
+                                let reveal = Rect::from_min_size(
+                                    pos,
+                                    vec2(
+                                        arrow.size().x.max(1.0),
+                                        (arrow.size().y * alpha).max(0.01),
+                                    ),
+                                );
+                                block_painter
+                                    .clone()
+                                    .with_clip_rect(reveal.intersect(clip))
+                                    .galley(pos, arrow.clone(), fx::fade(ACCENT_BRIGHT, alpha));
+                            }
+                        }
+                        y += arrow_height + arrow_gap;
+                    }
+                }
+            } else {
+                let arrow_galleys: Vec<_> = arrow_progress
+                    .iter()
+                    .map(|progress| {
+                        painter.layout_no_wrap(
+                            "→".to_owned(),
+                            FontId::proportional(15.0),
+                            fx::fade(ACCENT_BRIGHT, *progress),
+                        )
+                    })
+                    .collect();
+                let arrow_width = arrow_galleys.first().map_or(0.0, |galley| galley.size().x);
+                let arrow_slot = arrow_width + 16.0;
+                let column_width = ((inner_width - 2.0 * arrow_slot) / 3.0).max(80.0);
+                let text_galleys: Vec<_> = STEPS
+                    .iter()
+                    .enumerate()
+                    .map(|(index, step)| {
+                        painter.layout(
+                            (*step).to_owned(),
+                            text_font.clone(),
+                            fx::fade(TEXT, step_progress[index]),
+                            column_width,
+                        )
+                    })
+                    .collect();
+                let text_height = text_galleys
+                    .iter()
+                    .map(|galley| galley.size().y)
+                    .fold(0.0_f32, f32::max);
+                let row_height = 23.0 + 7.0 + text_height;
+                let total_width = 3.0 * column_width + 2.0 * arrow_slot;
+                let (block, _) =
+                    ui.allocate_exact_size(vec2(inner_width, row_height), Sense::hover());
+                let clip = block.intersect(ui.clip_rect());
+                let block_painter = painter.with_clip_rect(clip);
+                let start_x = block.left() + ((inner_width - total_width) * 0.5).max(0.0);
+                let arrow_height = arrow_galleys.first().map_or(0.0, |galley| galley.size().y);
+                for (index, galley) in text_galleys.iter().enumerate() {
+                    let x = start_x + index as f32 * (column_width + arrow_slot);
+                    let offset_y = step_offset[index];
+                    paint_steps_guide_badge(
+                        &block_painter,
+                        pos2(x, block.top() + offset_y),
+                        index + 1,
+                        step_progress[index],
+                        if index == 0 { first_step_flash } else { 0.0 },
+                    );
+                    block_painter.galley(
+                        pos2(x, block.top() + 30.0 + offset_y),
+                        galley.clone(),
+                        fx::fade(TEXT, step_progress[index]),
+                    );
+                    if let Some(arrow) = arrow_galleys.get(index) {
+                        let alpha = arrow_progress[index];
+                        if alpha > 0.002 {
+                            let pos = pos2(
+                                x + column_width + (arrow_slot - arrow.size().x) * 0.5,
+                                block.top() + (row_height - arrow_height) * 0.5,
+                            );
+                            let reveal = Rect::from_min_size(
+                                pos,
+                                vec2((arrow.size().x * alpha).max(0.01), arrow.size().y.max(1.0)),
+                            );
+                            block_painter
+                                .clone()
+                                .with_clip_rect(reveal.intersect(clip))
+                                .galley(pos, arrow.clone(), fx::fade(ACCENT_BRIGHT, alpha));
+                        }
+                    }
+                }
+            }
+        });
+}
+
 /// Содержимое выбранной строки для общего правого «ИНСПЕКТОРА».
 pub(super) struct InspectorDetails {
     pub title: String,
@@ -7613,25 +10467,26 @@ fn subtab_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
 }
 
 /// Состав второй строки навигации для выбранной главной вкладки.
-fn workspace_subtabs(active: AppTab) -> &'static [(&'static str, AppTab)] {
+fn workspace_subtabs(active: AppTab) -> &'static [(&'static str, AppTab, bool)] {
     if active.is_duplicates() {
         &[
-            ("ВИДЕО", AppTab::Video),
-            ("ФОТО", AppTab::Photo),
-            ("МУЗЫКА", AppTab::Music),
-            ("ДОКУМЕНТЫ", AppTab::Documents),
+            ("ВИДЕО", AppTab::Video, false),
+            ("ФОТО", AppTab::Photo, false),
+            ("МУЗЫКА", AppTab::Music, false),
+            ("ДОКУМЕНТЫ", AppTab::Documents, false),
         ]
     } else if active.is_system() {
         &[
-            ("УБОРКА ХВОСТОВ", AppTab::Tails),
-            ("БИТЫЕ ФАЙЛЫ", AppTab::BrokenFiles),
-            ("АНАЛИЗ МЕСТА", AppTab::Space),
-            ("ОЧИСТКА МУСОРА", AppTab::System),
+            ("УБОРКА ХВОСТОВ", AppTab::Tails, false),
+            ("БИТЫЕ ФАЙЛЫ", AppTab::BrokenFiles, false),
+            ("АНАЛИЗ МЕСТА", AppTab::Space, false),
+            ("ОЧИСТКА МУСОРА", AppTab::System, false),
+            ("ПРИЗРАКИ APPDATA", AppTab::System, true),
         ]
     } else {
         &[
-            ("ПО ЦЕЛЕВЫМ ПАПКАМ", AppTab::SortTargets),
-            ("УМНАЯ РАСКЛАДКА", AppTab::SortSmart),
+            ("ПО ЦЕЛЕВЫМ ПАПКАМ", AppTab::SortTargets, false),
+            ("УМНАЯ РАСКЛАДКА", AppTab::SortSmart, false),
         ]
     }
 }
@@ -8200,6 +11055,32 @@ mod tests {
     use super::inspector::{CompareCard, compare_winners, comparison_card, comparison_pair};
     use super::review::draw_review_animation_card;
     use super::video_gui::group_matches_search;
+
+    #[test]
+    fn smart_ui_scale_normalizes_high_dpi_and_honors_manual_percent() {
+        let close = |left: f32, right: f32| (left - right).abs() < 1e-4;
+        // 100% мониторы остаются нативными.
+        assert!(close(smart_ui_pixels_per_point(1.0, 0), 1.0));
+        // 125% → ~111.25%, 150% → ~122.5%, 175% → ~133.75%.
+        assert!(close(smart_ui_pixels_per_point(1.25, 0), 1.1125));
+        assert!(close(smart_ui_pixels_per_point(1.5, 0), 1.225));
+        assert!(close(smart_ui_pixels_per_point(1.75, 0), 1.3375));
+        // Ручные значения задают точный процент.
+        for percent in [90u16, 100, 110, 120] {
+            assert!(close(
+                smart_ui_pixels_per_point(1.5, percent),
+                percent as f32 / 100.0
+            ));
+        }
+        // Защитные границы и некорректный вход.
+        assert!(close(smart_ui_pixels_per_point(3.0, 0), 1.65));
+        assert!(close(smart_ui_pixels_per_point(0.5, 0), 0.85));
+        assert!(close(smart_ui_pixels_per_point(f32::NAN, 0), 1.0));
+        assert!(close(smart_ui_pixels_per_point(1.0, 200), 1.65));
+        // zoom_factor вместе с нативным DPI даёт тот же effective_ppp.
+        assert!(close(smart_ui_zoom_factor(1.25, 0), 1.1125 / 1.25));
+        assert!(close(smart_ui_zoom_factor(1.5, 110), 1.1 / 1.5));
+    }
 
     fn test_file(
         name: &str,
@@ -9130,6 +12011,7 @@ mod tests {
         }
         for needle in [
             "VOID_CLEANER // О ПРОЕКТЕ",
+            "v1.0.4",
             "Задумка и проектировка: pittbur",
             "«Разработано по брейндед системе",
             "в обнимку с ИИ-ассистентами.»",

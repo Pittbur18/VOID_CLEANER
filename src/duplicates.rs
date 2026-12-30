@@ -2,15 +2,27 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use blake3::Hash;
+use blake3::{Hash, Hasher};
 use rayon::prelude::*;
 
 use crate::hash::{PARTIAL_CHUNK_SIZE, hash_full_with_progress, hash_partial};
 use crate::progress::{Progress, Stage};
 use crate::scan::{FileInfo, hard_link_info};
 use crate::session::{flush_media_cache, get_cached_file_hashes, store_cached_file_hashes};
+
+/// Размер краевого блока быстрого режима: 64 КБ в начале и 64 КБ в конце.
+const FAST_EDGE_CHUNK_BYTES: u64 = 65_536;
+/// Суммарный максимум чтения на файл в быстром режиме (128 КБ).
+const FAST_EDGE_TOTAL_BYTES: u64 = FAST_EDGE_CHUNK_BYTES * 2;
+/// Быстрый режим намеренно ограничен двумя потоками, чтобы не перегружать
+/// диск и процессор во время многотерабайтных сканов.
+const FAST_SCAN_THREADS: usize = 2;
+/// Порция заданий между короткими паузами: успевает остыть очередь I/O.
+const FAST_SCAN_BATCH_JOBS: usize = 64;
 
 /// Статистика вычисления хешей.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -398,6 +410,220 @@ pub fn find_duplicate_groups_with_progress(
     ranked.into_iter().map(|(_, group)| group).collect()
 }
 
+/// Читает ровно `len` байт с позиции `offset`.
+fn read_exact_at(file: &mut File, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buffer = vec![0_u8; len as usize];
+    file.read_exact(&mut buffer)?;
+    Ok(buffer)
+}
+
+/// Сколько байт прочитает [`fast_edge_hash`] для файла данного размера.
+fn fast_edge_read_bytes(size: u64) -> u64 {
+    size.min(FAST_EDGE_TOTAL_BYTES)
+}
+
+/// Быстрый краевой отпечаток: BLAKE3 по первым 64 КБ и последним 64 КБ
+/// файла. Файлы размером до 128 КБ читаются целиком. Тяжёлые данные в
+/// середине больших файлов не читаются, поэтому режим почти не нагружает диск.
+pub fn fast_edge_hash(path: &Path, size: u64) -> std::io::Result<Hash> {
+    let mut file = File::open(path)?;
+    let mut hasher = Hasher::new();
+    // Размер добавляем в отпечаток, чтобы разные по длине файлы не могли
+    // случайно совпасть только по краям (группировка по размеру это и так
+    // гарантирует, но отпечаток остаётся самодостаточным).
+    hasher.update(&size.to_le_bytes());
+    if size <= FAST_EDGE_TOTAL_BYTES {
+        let whole = read_exact_at(&mut file, 0, size)?;
+        hasher.update(&whole);
+    } else {
+        let head = read_exact_at(&mut file, 0, FAST_EDGE_CHUNK_BYTES)?;
+        hasher.update(&head);
+        let tail = read_exact_at(
+            &mut file,
+            size - FAST_EDGE_CHUNK_BYTES,
+            FAST_EDGE_CHUNK_BYTES,
+        )?;
+        hasher.update(&tail);
+    }
+    Ok(hasher.finalize())
+}
+
+fn fast_edge_job(group_id: GroupId, file: FileInfo, progress: &Progress) -> PartialResult {
+    if progress.is_cancelled() {
+        return Err((
+            file.path,
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "операция отменена"),
+        ));
+    }
+    let result = fast_edge_hash(&file.path, file.size);
+    progress.add_file();
+    match result {
+        Ok(hash) => {
+            progress.add_bytes(fast_edge_read_bytes(file.size));
+            Ok((group_id, file, hash))
+        }
+        Err(error) => Err((file.path, error)),
+    }
+}
+
+/// Быстрый поиск дубликатов (без прогресса): размер → краевой BLAKE3-хеш.
+pub fn find_duplicate_groups_fast(
+    files: Vec<FileInfo>,
+    stats: &mut HashStats,
+) -> Vec<DuplicateGroup> {
+    find_duplicate_groups_fast_with_progress(files, stats, &Progress::disabled())
+}
+
+/// Быстрый щадящий поиск дубликатов:
+/// 1) точная группировка по размеру без открытия файлов;
+/// 2) BLAKE3 только по первым 64 КБ и последним 64 КБ каждого кандидата
+///    (файлы до 128 КБ читаются целиком);
+/// 3) не более двух рабочих потоков и 1 мс паузы между порциями заданий.
+///
+/// Полный хеш, декодирование видео и dHash-анализ изображений не выполняются.
+/// Результат имеет ту же структуру [`DuplicateGroup`], поэтому правила
+/// сохранения последней копии и учёта жёстких ссылок продолжают работать.
+pub fn find_duplicate_groups_fast_with_progress(
+    files: Vec<FileInfo>,
+    stats: &mut HashStats,
+    progress: &Progress,
+) -> Vec<DuplicateGroup> {
+    if progress.is_cancelled() {
+        return Vec::new();
+    }
+    // Этап 1. Только размер из уже собранных метаданных: ни одного открытия.
+    let mut by_size: HashMap<u64, Vec<FileInfo>> = HashMap::new();
+    for file in files {
+        by_size.entry(file.size).or_default().push(file);
+    }
+    let mut size_groups: Vec<(u64, Vec<FileInfo>)> = by_size
+        .into_iter()
+        .filter(|(_, group)| group.len() > 1)
+        .collect();
+    size_groups.sort_unstable_by_key(|(size, _)| *size);
+
+    let mut sizes = Vec::with_capacity(size_groups.len());
+    let mut jobs: Vec<(usize, FileInfo)> = Vec::new();
+    for (group_id, (size, mut group)) in size_groups.into_iter().enumerate() {
+        group.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        sizes.push(size);
+        stats.size_candidates += group.len() as u64;
+        jobs.extend(group.into_iter().map(|file| (group_id, file)));
+    }
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+
+    // Этап 2. Краевой хеш — только для файлов одинакового размера.
+    let total_bytes = jobs.iter().fold(0_u64, |total, (_, file)| {
+        total.saturating_add(fast_edge_read_bytes(file.size))
+    });
+    progress.begin_stage(Stage::Partial, Some(jobs.len() as u64), Some(total_bytes));
+
+    // Свой пул не больше чем на 2 потока: глобальный rayon-пул может иметь
+    // десятки потоков и в быстром режиме не используется.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(FAST_SCAN_THREADS)
+        .thread_name(|index| format!("vd-fast-scan-{index}"))
+        .build()
+        .ok();
+
+    let mut batches: Vec<Vec<(usize, FileInfo)>> = Vec::new();
+    let mut jobs = jobs.into_iter();
+    loop {
+        let batch: Vec<(usize, FileInfo)> = jobs.by_ref().take(FAST_SCAN_BATCH_JOBS).collect();
+        if batch.is_empty() {
+            break;
+        }
+        batches.push(batch);
+    }
+
+    let mut results: Vec<PartialResult> = Vec::with_capacity(batches.iter().map(Vec::len).sum());
+    let batch_count = batches.len();
+    for (batch_index, batch) in batches.into_iter().enumerate() {
+        if progress.is_cancelled() {
+            break;
+        }
+        let batch_results: Vec<PartialResult> = match &pool {
+            Some(pool) => pool.install(|| {
+                batch
+                    .into_par_iter()
+                    .map(|(group_id, file)| fast_edge_job(group_id, file, progress))
+                    .collect()
+            }),
+            // Если пул не удалось создать, работаем последовательно: это
+            // строго не превышает лимит в два потока.
+            None => batch
+                .into_iter()
+                .map(|(group_id, file)| fast_edge_job(group_id, file, progress))
+                .collect(),
+        };
+        results.extend(batch_results);
+        if progress.is_cancelled() {
+            break;
+        }
+        if batch_index + 1 < batch_count {
+            // Даём ОС и диску передохнуть между порциями больших очередей.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    if progress.is_cancelled() {
+        return Vec::new();
+    }
+
+    let mut fast_groups: HashMap<PartialKey, Vec<FileInfo>> = HashMap::new();
+    for result in results {
+        match result {
+            Ok((group_id, file, hash)) => {
+                stats.partial_hashed += 1;
+                // Отдельного полного хеша в быстром режиме нет; для
+                // статистики интерфейса считаем краевой отпечаток финальным.
+                stats.full_hashed += 1;
+                fast_groups.entry((group_id, hash)).or_default().push(file);
+            }
+            Err((path, error)) => {
+                if progress.is_cancelled() {
+                    continue;
+                }
+                progress.clear();
+                eprintln!(
+                    "Предупреждение: не удалось вычислить краевой хеш {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let mut groups = Vec::new();
+    for ((group_id, hash), mut group) in fast_groups {
+        if group.len() > 1 {
+            group.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+            let Some(&size) = sizes.get(group_id) else {
+                continue;
+            };
+            groups.push(DuplicateGroup {
+                size,
+                partial_hash: hash,
+                full_hash: hash,
+                files: group,
+            });
+        }
+    }
+
+    // Тот же порядок групп, что и в глубоком режиме.
+    let mut ranked: Vec<(u64, DuplicateGroup)> = groups
+        .into_iter()
+        .map(|group| (group.wasted_bytes(), group))
+        .collect();
+    ranked.sort_unstable_by(|(left_bytes, left), (right_bytes, right)| {
+        right_bytes
+            .cmp(left_bytes)
+            .then_with(|| left.files[0].path.cmp(&right.files[0].path))
+    });
+    ranked.into_iter().map(|(_, group)| group).collect()
+}
+
 /// Сколько байт прочитает [`hash_partial`] для файла данного размера.
 fn partial_read_bytes(size: u64) -> u64 {
     let prefix = size.min(PARTIAL_CHUNK_SIZE);
@@ -779,5 +1005,66 @@ mod tests {
         };
         // Одна из двух ссылок остаётся — физически ничего не освободится.
         assert_eq!(only_links.wasted_bytes(), 0);
+    }
+
+    #[test]
+    fn fast_scan_groups_by_exact_size_and_edge_hash_only() {
+        let directory = TempDir::new("fast_edges");
+        const CHUNK: usize = 65_536;
+        const SIZE: usize = 200_000;
+
+        // a и b совпадают по размеру и обоим краям, но различаются в середине.
+        let a = vec![1_u8; SIZE];
+        let mut b = vec![1_u8; SIZE];
+        b[CHUNK..SIZE - CHUNK].fill(2);
+        // c отличается только последним байтом, d — уникального размера.
+        let mut c = vec![1_u8; SIZE];
+        c[SIZE - 1] = 9;
+        let d = vec![1_u8; SIZE + 1];
+
+        let path_a = directory.path().join("a.bin");
+        let path_b = directory.path().join("b.bin");
+        let path_c = directory.path().join("c.bin");
+        let path_d = directory.path().join("d.bin");
+        fs::write(&path_a, &a).unwrap();
+        fs::write(&path_b, &b).unwrap();
+        fs::write(&path_c, &c).unwrap();
+        fs::write(&path_d, &d).unwrap();
+
+        assert_eq!(
+            fast_edge_hash(&path_a, SIZE as u64).unwrap(),
+            fast_edge_hash(&path_b, SIZE as u64).unwrap(),
+            "края и размер совпадают — быстрый отпечаток должен совпасть"
+        );
+        assert_ne!(blake3::hash(&a), blake3::hash(&b));
+        assert_ne!(
+            fast_edge_hash(&path_a, SIZE as u64).unwrap(),
+            fast_edge_hash(&path_c, SIZE as u64).unwrap(),
+            "разный хвост должен различаться"
+        );
+
+        let files = vec![
+            scanned(&path_a),
+            scanned(&path_b),
+            scanned(&path_c),
+            scanned(&path_d),
+        ];
+        let mut stats = HashStats::default();
+        let groups = find_duplicate_groups_fast(files, &mut stats);
+        assert_eq!(groups.len(), 1, "ожидалась только пара a+b");
+        assert_eq!(groups[0].files.len(), 2);
+        assert_eq!(stats.size_candidates, 3, "уникальный размер не кандидат");
+        let names: Vec<String> = groups[0]
+            .files
+            .iter()
+            .map(|file| {
+                file.path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["a.bin".to_string(), "b.bin".to_string()]);
     }
 }

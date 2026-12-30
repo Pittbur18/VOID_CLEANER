@@ -1,5 +1,114 @@
 use super::*;
 
+const DEEP_SCAN_MODE_TOOLTIP: &str =
+    "Полный анализ содержимого и визуальных отпечатков (максимальная точность)";
+const FAST_SCAN_MODE_TOOLTIP: &str = "Экспресс-поиск по размеру и краевым блокам (64+64 КБ) — в 10–30 раз быстрее и почти не нагружает диск";
+
+/// Компактный переключатель «Глубокий / Быстрый» для левой панели
+/// «КОНФИГУРАЦИЯ» всех подвкладок поиска дубликатов. Возвращает `true`,
+/// если режим был изменён (вызывающий сразу сохраняет конфигурацию).
+pub(super) fn fast_scan_mode_selector(ui: &mut Ui, fast_scan_mode: &mut bool) -> bool {
+    let mut changed = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        ui.label(RichText::new("Режим поиска:").size(10.0).color(MUTED));
+        ui.add_space(3.0);
+        let width = ui.available_width().max(120.0);
+        let (bar_rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+        let bar_radius = CornerRadius::same(4);
+        let dark_border = Color32::from_rgb(38, 41, 54);
+        let normal_fill = Color32::from_rgb(15, 17, 23);
+        let active_fill = Color32::from_rgb(54, 10, 16);
+        let active_stroke = Color32::from_rgb(185, 24, 38);
+        let inactive_text = Color32::from_rgb(118, 122, 138);
+        let mid_x = bar_rect.center().x;
+        let deep_rect = Rect::from_min_max(bar_rect.min, pos2(mid_x, bar_rect.bottom()));
+        let fast_rect = Rect::from_min_max(pos2(mid_x, bar_rect.top()), bar_rect.max);
+        let painter = ui.painter().clone();
+        painter.rect_filled(bar_rect, bar_radius, normal_fill);
+        painter.rect_stroke(
+            bar_rect,
+            bar_radius,
+            Stroke::new(1.0_f32, dark_border),
+            egui::StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                pos2(mid_x, bar_rect.top() + 1.0),
+                pos2(mid_x, bar_rect.bottom() - 1.0),
+            ],
+            Stroke::new(1.0_f32, dark_border),
+        );
+        let deep_radius = CornerRadius {
+            nw: 4,
+            sw: 4,
+            ne: 0,
+            se: 0,
+        };
+        let fast_radius = CornerRadius {
+            nw: 0,
+            sw: 0,
+            ne: 4,
+            se: 4,
+        };
+        if *fast_scan_mode {
+            painter.rect_filled(fast_rect, fast_radius, active_fill);
+            painter.rect_stroke(
+                fast_rect,
+                fast_radius,
+                Stroke::new(1.0_f32, active_stroke),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            painter.rect_filled(deep_rect, deep_radius, active_fill);
+            painter.rect_stroke(
+                deep_rect,
+                deep_radius,
+                Stroke::new(1.0_f32, active_stroke),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let text_font = FontId::proportional(11.0);
+        painter.text(
+            deep_rect.center(),
+            Align2::CENTER_CENTER,
+            "ГЛУБОКИЙ",
+            text_font.clone(),
+            if *fast_scan_mode {
+                inactive_text
+            } else {
+                WHITE
+            },
+        );
+        painter.text(
+            fast_rect.center(),
+            Align2::CENTER_CENTER,
+            "БЫСТРЫЙ",
+            text_font,
+            if *fast_scan_mode {
+                WHITE
+            } else {
+                inactive_text
+            },
+        );
+        let deep_response = ui
+            .interact(deep_rect, ui.id().with("vd_scan_mode_deep"), Sense::click())
+            .on_hover_text(DEEP_SCAN_MODE_TOOLTIP);
+        let fast_response = ui
+            .interact(fast_rect, ui.id().with("vd_scan_mode_fast"), Sense::click())
+            .on_hover_text(FAST_SCAN_MODE_TOOLTIP);
+        if deep_response.clicked() && *fast_scan_mode {
+            *fast_scan_mode = false;
+            changed = true;
+        }
+        if fast_response.clicked() && !*fast_scan_mode {
+            *fast_scan_mode = true;
+            changed = true;
+        }
+    });
+    changed
+}
+
 impl VideoDupesApp {
     pub(super) fn cancel_scan(&mut self) {
         if let Some(progress) = &self.scan_progress {
@@ -76,6 +185,7 @@ impl VideoDupesApp {
         let extensions = self.config.extensions.clone();
         let min_bytes = min_size_bytes(self.config.min_size_mb);
         let include_hidden = self.config.include_hidden;
+        let fast_scan_mode = self.config.fast_scan_mode;
         let mode = self.config.mode;
         let threshold = self.config.similarity_threshold;
         let tolerance = self.config.duration_tolerance;
@@ -89,6 +199,7 @@ impl VideoDupesApp {
                 extensions,
                 min_bytes,
                 include_hidden,
+                fast_scan_mode,
                 mode,
                 threshold,
                 tolerance,
@@ -350,6 +461,10 @@ impl VideoDupesApp {
                     "ВИДЕО  //  ИСТОЧНИКИ · ФИЛЬТРЫ · АЛГОРИТМ",
                     "settings_scroll",
                     |ui| {
+                        if fast_scan_mode_selector(ui, &mut self.config.fast_scan_mode) {
+                            self.config_dirty = true;
+                            self.save_config_silently();
+                        }
                         config_card_icon(ui, Some(CardIcon::Sources), "ИСТОЧНИКИ", |ui| {
                             let drives = self.drives.clone();
                             if source_picker_block(
@@ -604,7 +719,7 @@ impl VideoDupesApp {
                 );
             });
         if scan_clicked {
-            self.start_scan(ctx);
+            self.request_scan(ctx, |app, ctx| app.start_scan(ctx));
         }
         if cancel_clicked {
             self.cancel_scan();
@@ -862,11 +977,18 @@ impl VideoDupesApp {
                     }
                     let chart_now = ui.input(|input| input.time);
                     let chart_animate = self.config.animations == AnimationMode::Full;
-                    if self.video_charts.factor(chart_now, chart_animate) > 0.002 {
-                        render_charts_empty_state(ui, "ВИДЕО");
-                        ui.add_space(8.0);
+                    let charts_visible = self.video_charts.factor(chart_now, chart_animate) > 0.002;
+                    reserve_idle_charts_slot(ui, charts_visible, "ВИДЕО");
+                    let custom_folders = custom_source_folders(&self.config.folders);
+                    if custom_folders.is_empty() {
+                        self.show_empty_state(ui, false, None);
+                    } else {
+                        render_selected_folders_showcase(
+                            ui,
+                            &custom_folders,
+                            &mut self.folder_showcase,
+                        );
                     }
-                    self.show_empty_state(ui, false, None);
                 });
             self.center_rect = Some(response.response.rect);
             return;
@@ -910,10 +1032,9 @@ impl VideoDupesApp {
                     );
                     let chart_now = ui.input(|input| input.time);
                     let chart_animate = self.config.animations == AnimationMode::Full;
-                    if self.video_charts.factor(chart_now, chart_animate) > 0.002 {
-                        render_charts_empty_state(ui, "ВИДЕО");
-                        ui.add_space(8.0);
-                    }
+                    let charts_visible =
+                        self.video_charts.factor(chart_now, chart_animate) > 0.002;
+                    reserve_idle_charts_slot(ui, charts_visible, "ВИДЕО");
                     self.show_empty_state(ui, true, model.notice.as_deref());
                     analysis_error_banner(
                         ui,
@@ -1474,18 +1595,7 @@ impl VideoDupesApp {
             return;
         }
 
-        let available_width = ui.available_width();
-        let narrow = available_width < 500.0;
-        let card_width = available_width.min(590.0);
-        let content_height = if narrow { 340.0 } else { 242.0 };
-        let top = ((ui.available_height() - content_height) * 0.44).clamp(22.0, 210.0);
-        let steps = [
-            "Выберите диски/папки слева",
-            "Настройте фильтры",
-            "Запустите сканирование",
-        ];
         ui.vertical_centered(|ui| {
-            ui.add_space(top);
             ui.label(
                 RichText::new("СКАНИРОВАНИЕ НЕ ЗАПУЩЕНО")
                     .size(25.0)
@@ -1501,78 +1611,11 @@ impl VideoDupesApp {
                 .color(MUTED),
             );
             ui.add_space(22.0);
-            Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(18, 18, 22, 238))
-                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::symmetric(16, 12))
-                .show(ui, |ui| {
-                    ui.set_width((card_width - 32.0).max(160.0));
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("ПОРЯДОК ДЕЙСТВИЙ")
-                                .size(12.0)
-                                .color(ACCENT_BRIGHT)
-                                .strong(),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new("3 ШАГА")
-                                    .size(11.5)
-                                    .color(MUTED),
-                            );
-                        });
-                    });
-                    ui.add_space(5.0);
-                    draw_hrule(ui);
-                    ui.add_space(9.0);
-                    if narrow {
-                        for (index, step) in steps.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                step_badge(ui, index + 1);
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(*step)
-                                        .size(13.5)
-                                        .color(TEXT),
-                                );
-                            });
-                            if index + 1 < steps.len() {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(6.0);
-                                    ui.label(RichText::new("↓").size(12.8).color(MUTED));
-                                });
-                            }
-                        }
-                    } else {
-                        let inner_width = (card_width - 32.0).max(300.0);
-                        let step_width = ((inner_width - 48.0) / 3.0).max(80.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
-                            for (index, step) in steps.iter().enumerate() {
-                                ui.vertical(|ui| {
-                                    ui.set_width(step_width);
-                                    step_badge(ui, index + 1);
-                                    ui.add_space(7.0);
-                                    ui.label(
-                                        RichText::new(*step)
-                                            .size(13.5)
-                                            .color(TEXT),
-                                    );
-                                });
-                                if index + 1 < steps.len() {
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new("→")
-                                            .size(15.0)
-                                            .color(ACCENT_BRIGHT),
-                                    );
-                                    ui.add_space(2.0);
-                                }
-                            }
-                        });
-                    }
-                });
+            render_steps_guide_card(
+                ui,
+                self.steps_guide_anim_start,
+                self.config.animations == AnimationMode::Full,
+            );
             ui.add_space(14.0);
             ui.label(
                 RichText::new("Ни один файл не удаляется без вашего подтверждения.")
@@ -1729,6 +1772,7 @@ fn run_scan_worker(
     extensions: Vec<String>,
     min_bytes: u64,
     include_hidden: bool,
+    fast_scan_mode: bool,
     mode: SearchMode,
     threshold: u32,
     tolerance: f64,
@@ -1744,45 +1788,10 @@ fn run_scan_worker(
     };
     let single_root = roots.len() == 1;
 
-    // Точный одиночный корень может сразу загрузить сохранённый результат.
-    if mode == SearchMode::Exact && single_root {
-        let root = &roots[0];
-        if let Some(state_path) = session::state_path_for_with_hidden(
-            root,
-            min_bytes,
-            &sorted_extensions,
-            &exclusions,
-            mode.as_cache_key(),
-            include_hidden,
-        ) {
-            if let Ok(Some(mut saved)) =
-                session::load(&state_path, root, min_bytes, &sorted_extensions)
-            {
-                for group in &mut saved.groups {
-                    group.files.retain(|file| validate_unchanged(file).is_ok());
-                }
-                saved.groups.retain(|group| group.files.len() >= 2);
-                if !saved.groups.is_empty() {
-                    // Снимок мог быть создан в прошлом запуске: заново наполняем
-                    // sidecar-кэш ссылок в фоне, чтобы бейджи работали без I/O
-                    // в потоке отрисовки.
-                    for group in &saved.groups {
-                        for file in &group.files {
-                            let _ = crate::scan::cached_hard_link_info(&file.path);
-                        }
-                    }
-                    return Ok(ScanModel::from_exact(
-                        saved.groups,
-                        saved.scan_stats,
-                        Some(
-                            "Загружен сохранённый результат прошлого сканирования — повторное сканирование не требуется."
-                                .into(),
-                        ),
-                    ));
-                }
-            }
-        }
-    }
+    // Каждый явный запуск сканирования в GUI обязан заново обойти папки:
+    // сохранённый снимок сессии мог устареть и не содержать новых файлов.
+    // Кэш метаданных/хешей отдельных неизменённых файлов при этом
+    // переиспользуется внутри обхода и хеширования.
 
     let mut all_files = Vec::new();
     let mut scan_stats = ScanStats::default();
@@ -1826,17 +1835,28 @@ fn run_scan_worker(
         ))
     };
 
-    if mode == SearchMode::Exact {
+    if fast_scan_mode || mode == SearchMode::Exact {
         let mut hash_stats = HashStats::default();
-        let groups = crate::duplicates::find_duplicate_groups_with_progress(
-            all_files,
-            &mut hash_stats,
-            progress,
-        );
+        let groups = if fast_scan_mode {
+            crate::duplicates::find_duplicate_groups_fast_with_progress(
+                all_files,
+                &mut hash_stats,
+                progress,
+            )
+        } else {
+            crate::duplicates::find_duplicate_groups_with_progress(
+                all_files,
+                &mut hash_stats,
+                progress,
+            )
+        };
         if progress.is_cancelled() {
             return Err("Операция отменена".into());
         }
-        if single_root && root_errors.is_empty() {
+        // Снимок .video_dupes_cache хранит результаты глубокого BLAKE3-поиска.
+        // Быстрые краевые группы туда не пишем, иначе следующий глубокий скан
+        // принял бы их за полный хеш.
+        if !fast_scan_mode && single_root && root_errors.is_empty() {
             let root = &roots[0];
             if let Some(state_path) = session::state_path_for_with_hidden(
                 root,

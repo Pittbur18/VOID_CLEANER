@@ -28,6 +28,8 @@ pub(super) struct CleanOutcome {
 
 pub(super) struct SystemTabState {
     pub locations: SystemLocations,
+    /// Открыта ли пятая подвкладка «ПРИЗРАКИ APPDATA» вместо «ОЧИСТКА МУСОРА».
+    pub(super) appdata_active: bool,
     pub(super) scan: Option<SystemScan>,
     pub selected: [bool; SystemCategory::COUNT],
     pub(super) expanded: [bool; SystemCategory::COUNT],
@@ -60,6 +62,25 @@ pub(super) struct SystemTabState {
     pub(super) outcome: Option<CleanOutcome>,
     pub(super) show_dashboard: bool,
     pub(super) charts: charts::ChartsState,
+    /// Результат безопасного сканирования «ПРИЗРАКОВ APPDATA».
+    pub(super) appdata_scan: Option<system::AppDataScan>,
+    /// Отмеченные пользователем папки. Всегда пусто после нового сканирования:
+    /// по умолчанию ни одна папка не выбрана.
+    pub(super) appdata_selected: HashSet<PathBuf>,
+    /// Папка, подробности которой показаны в правом Инспекторе.
+    pub(super) appdata_inspected: Option<PathBuf>,
+    pub(super) appdata_scanning: bool,
+    pub(super) appdata_moving: bool,
+    pub(super) appdata_undoing: bool,
+    pub(super) appdata_cancel: Option<Arc<AtomicBool>>,
+    pub(super) appdata_scope_local: bool,
+    pub(super) appdata_scope_roaming: bool,
+    pub(super) appdata_min_age_days: u64,
+    /// Прогресс фонового сканирования: (обработано, всего кандидатов).
+    pub(super) appdata_progress: (usize, usize),
+    pub(super) appdata_status: Option<(String, bool)>,
+    pub(super) appdata_undo_available: bool,
+    pub(super) appdata_charts: charts::ChartsState,
 }
 
 impl SystemTabState {
@@ -68,8 +89,14 @@ impl SystemTabState {
         for category in SystemCategory::ALL {
             selected[category.index()] = category.default_selected();
         }
+        // Корзину нельзя очищать случайно: после отправки дублей в корзину
+        // пользователь должен явно подтвердить её безвозвратную очистку.
+        selected[SystemCategory::RecycleBin.index()] = false;
+        let locations = SystemLocations::detect();
+        let appdata_undo_available = system::appdata_quarantine_available(&locations);
         Self {
-            locations: SystemLocations::detect(),
+            locations,
+            appdata_active: false,
             scan: None,
             selected,
             expanded: [false; SystemCategory::COUNT],
@@ -91,27 +118,59 @@ impl SystemTabState {
             outcome: None,
             show_dashboard: false,
             charts: charts::ChartsState::default(),
+            appdata_scan: None,
+            appdata_selected: HashSet::new(),
+            appdata_inspected: None,
+            appdata_scanning: false,
+            appdata_moving: false,
+            appdata_undoing: false,
+            appdata_cancel: None,
+            appdata_scope_local: true,
+            appdata_scope_roaming: true,
+            appdata_min_age_days: system::APPDATA_DEFAULT_MIN_AGE_DAYS,
+            appdata_progress: (0, 0),
+            appdata_status: None,
+            appdata_undo_available,
+            appdata_charts: charts::ChartsState::default(),
         }
     }
 
     pub fn is_busy(&self) -> bool {
-        self.scanning || self.cleaning
+        self.scanning
+            || self.cleaning
+            || self.appdata_scanning
+            || self.appdata_moving
+            || self.appdata_undoing
     }
 
     pub(super) fn is_cancelling(&self) -> bool {
         cancel_flag_set(&self.cancel)
+            || (self.is_appdata_busy() && cancel_flag_set(&self.appdata_cancel))
+    }
+
+    pub(super) fn is_appdata_busy(&self) -> bool {
+        self.appdata_scanning || self.appdata_moving || self.appdata_undoing
     }
 
     pub(super) fn cancel_work(&mut self) {
         if !self.is_busy() {
             return;
         }
-        if let Some(flag) = &self.cancel {
+        let flag = if self.is_appdata_busy() {
+            self.appdata_cancel.as_ref()
+        } else {
+            self.cancel.as_ref()
+        };
+        if let Some(flag) = flag {
             flag.store(true, Ordering::Relaxed);
         }
         self.status = Some((
             if self.cleaning {
                 "Остановка очистки…".to_string()
+            } else if self.appdata_moving {
+                "Остановка переноса в карантин…".to_string()
+            } else if self.appdata_undoing {
+                "Остановка восстановления…".to_string()
             } else {
                 "Остановка анализа…".to_string()
             },
@@ -228,6 +287,16 @@ struct SystemUiActions {
     relaunch_admin: bool,
     cancel_task: bool,
     launch_disk_cleanup: bool,
+}
+
+#[derive(Default)]
+struct AppDataUiActions {
+    start_scan: bool,
+    start_quarantine: bool,
+    start_undo: bool,
+    cancel_task: bool,
+    refresh_locations: bool,
+    open_selected: Option<PathBuf>,
 }
 
 pub(super) fn handle_scan_finished(app: &mut VideoDupesApp, scan: SystemScan) -> bool {
@@ -462,6 +531,1130 @@ fn start_system_clean(app: &mut VideoDupesApp, ctx: &egui::Context) {
         let _ = tx.send(UiMessage::SystemCleanFinished(Box::new(report)));
         ctx.request_repaint();
     });
+}
+
+pub(super) fn handle_appdata_scan_finished(
+    app: &mut VideoDupesApp,
+    scan: system::AppDataScan,
+) -> bool {
+    app.system.appdata_scanning = false;
+    let _ = app.system.appdata_cancel.take();
+    app.system.appdata_undo_available = system::appdata_quarantine_available(&app.system.locations);
+    if scan.cancelled {
+        app.system.appdata_status = Some(("Сканирование APPDATA отменено.".to_string(), false));
+        return false;
+    }
+    let found = scan.folders.len();
+    let skipped = scan
+        .skipped_protected
+        .saturating_add(scan.skipped_installed);
+    let errors = scan.errors;
+    let bytes = scan.total_bytes();
+    app.system.appdata_scan = Some(scan);
+    app.system.appdata_selected.clear();
+    app.system.appdata_inspected = None;
+    app.system.appdata_status = Some((
+        format!(
+            "Найдено папок: {found} · {}. Защищено белым списком и установленными программами: {skipped}; ошибок чтения: {errors}.",
+            format_size(bytes)
+        ),
+        errors > 0,
+    ));
+    app.play_sound(SoundEvent::ScanComplete);
+    true
+}
+
+pub(super) fn handle_appdata_quarantine_finished(
+    app: &mut VideoDupesApp,
+    report: system::AppDataQuarantineReport,
+    ctx: &egui::Context,
+) {
+    app.system.appdata_moving = false;
+    let _ = app.system.appdata_cancel.take();
+    app.system.appdata_undo_available = system::appdata_quarantine_available(&app.system.locations);
+    for path in &report.moved_paths {
+        app.system.appdata_selected.remove(path);
+        if app.system.appdata_inspected.as_ref() == Some(path) {
+            app.system.appdata_inspected = None;
+        }
+    }
+    if let Some(scan) = app.system.appdata_scan.as_mut() {
+        scan.folders
+            .retain(|folder| !report.moved_paths.contains(&folder.path));
+    }
+    let mut message = format!(
+        "В карантин перенесено папок: {} ({}); пропущено: {}.",
+        report.moved,
+        format_size(report.bytes),
+        report.skipped
+    );
+    if report.cancelled {
+        message.push_str(" Операция была остановлена.");
+    }
+    if let Some(first_error) = report.errors.first() {
+        message.push_str(&format!(" Первая причина пропуска: {first_error}"));
+    }
+    let warning = report.skipped > 0 || !report.errors.is_empty();
+    app.system.appdata_status = Some((message.clone(), warning));
+    app.set_status(message, warning);
+    app.play_sound(if warning {
+        SoundEvent::Warning
+    } else {
+        SoundEvent::ActionSuccess
+    });
+    ctx.request_repaint();
+}
+
+pub(super) fn handle_appdata_undo_finished(
+    app: &mut VideoDupesApp,
+    report: system::AppDataUndoReport,
+    ctx: &egui::Context,
+) {
+    app.system.appdata_undoing = false;
+    let _ = app.system.appdata_cancel.take();
+    app.system.appdata_undo_available = system::appdata_quarantine_available(&app.system.locations);
+    if report.restored > 0 {
+        app.system.appdata_scan = None;
+        app.system.appdata_selected.clear();
+        app.system.appdata_inspected = None;
+    }
+    let mut message = format!(
+        "Восстановлено папок: {} ({}); пропущено: {}; осталось в карантине: {}.",
+        report.restored,
+        format_size(report.restored_bytes),
+        report.skipped,
+        report.remaining
+    );
+    if let Some(first_error) = report.errors.first() {
+        message.push_str(&format!(" Первая причина пропуска: {first_error}"));
+    }
+    let warning = report.skipped > 0 || !report.errors.is_empty();
+    app.system.appdata_status = Some((message.clone(), warning));
+    app.set_status(message, warning);
+    app.play_sound(if warning {
+        SoundEvent::Warning
+    } else {
+        SoundEvent::ActionSuccess
+    });
+    ctx.request_repaint();
+}
+
+fn start_appdata_scan(app: &mut VideoDupesApp, ctx: &egui::Context) {
+    if app.system.is_busy() {
+        return;
+    }
+    if !app.system.appdata_scope_local && !app.system.appdata_scope_roaming {
+        app.system.appdata_status = Some((
+            "Выберите хотя бы одну область: %LOCALAPPDATA% или %APPDATA%.".to_string(),
+            true,
+        ));
+        app.play_sound(SoundEvent::Warning);
+        return;
+    }
+    app.system.appdata_scanning = true;
+    app.system.appdata_scan = None;
+    app.system.appdata_selected.clear();
+    app.system.appdata_inspected = None;
+    app.system.appdata_progress = (0, 0);
+    app.system.appdata_status = Some((
+        "Фоновое сканирование AppData: сверка с установленными программами…".to_string(),
+        false,
+    ));
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.system.appdata_cancel = Some(cancel.clone());
+    let locations = app.system.locations.clone();
+    let options = system::AppDataScanOptions {
+        include_local: app.system.appdata_scope_local,
+        include_roaming: app.system.appdata_scope_roaming,
+        min_age_days: app.system.appdata_min_age_days,
+    };
+    let tx = app.tx.clone();
+    let progress_tx = tx.clone();
+    let ctx = ctx.clone();
+    let progress_ctx = ctx.clone();
+    ctx.request_repaint();
+    std::thread::spawn(move || {
+        let mut progress = |done: usize, total: usize| {
+            let _ = progress_tx.send(UiMessage::AppDataScanProgress { done, total });
+            progress_ctx.request_repaint();
+        };
+        let scan = system::scan_appdata_orphans(&locations, &options, cancel, &mut progress);
+        let _ = tx.send(UiMessage::AppDataScanFinished(Box::new(scan)));
+        ctx.request_repaint();
+    });
+}
+
+fn start_appdata_quarantine(app: &mut VideoDupesApp, ctx: &egui::Context) {
+    if app.system.is_busy() {
+        return;
+    }
+    let requests: Vec<system::AppDataQuarantineRequest> = app
+        .system
+        .appdata_scan
+        .as_ref()
+        .map(|scan| {
+            scan.folders
+                .iter()
+                .filter(|folder| app.system.appdata_selected.contains(&folder.path))
+                .map(system::AppDataQuarantineRequest::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if requests.is_empty() {
+        app.system.appdata_status = Some((
+            "Отметьте хотя бы одну папку для переноса в карантин.".to_string(),
+            true,
+        ));
+        app.play_sound(SoundEvent::Warning);
+        return;
+    }
+    app.system.appdata_moving = true;
+    app.system.appdata_status = Some((
+        "Перенос отмеченных папок в _VOID_APPDATA_QUARANTINE…".to_string(),
+        false,
+    ));
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.system.appdata_cancel = Some(cancel.clone());
+    let locations = app.system.locations.clone();
+    let tx = app.tx.clone();
+    let ctx = ctx.clone();
+    ctx.request_repaint();
+    std::thread::spawn(move || {
+        let report = system::quarantine_appdata_folders(&locations, &requests, cancel);
+        let _ = tx.send(UiMessage::AppDataQuarantineFinished(Box::new(report)));
+        ctx.request_repaint();
+    });
+}
+
+fn start_appdata_undo(app: &mut VideoDupesApp, ctx: &egui::Context) {
+    if app.system.is_busy() {
+        return;
+    }
+    app.system.appdata_undoing = true;
+    app.system.appdata_status = Some((
+        "Восстановление последнего карантина на исходные места…".to_string(),
+        false,
+    ));
+    let locations = app.system.locations.clone();
+    let tx = app.tx.clone();
+    let ctx = ctx.clone();
+    ctx.request_repaint();
+    std::thread::spawn(move || {
+        let report = system::undo_last_appdata_quarantine(&locations);
+        let _ = tx.send(UiMessage::AppDataUndoFinished(Box::new(report)));
+        ctx.request_repaint();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// «ПРИЗРАКИ APPDATA»: сканирование, карантин и 1-click Undo
+// ---------------------------------------------------------------------------
+
+pub(super) fn show_appdata_workspace(app: &mut VideoDupesApp, ctx: &egui::Context) {
+    let mut actions = AppDataUiActions::default();
+    let now = ctx.input(|input| input.time);
+
+    egui::SidePanel::left("vd_appdata_settings")
+        .exact_width(LEFT_SIDEBAR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(BG)
+                .inner_margin(Margin::symmetric(14, 12)),
+        )
+        .show(ctx, |ui| {
+            show_appdata_sidebar(ui, app, &mut actions);
+        });
+
+    egui::SidePanel::right("vd_appdata_inspector")
+        .exact_width(RIGHT_INSPECTOR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(Frame::new().fill(BG).inner_margin(Margin {
+            left: 10,
+            right: 14,
+            top: 12,
+            bottom: 12,
+        }))
+        .show(ctx, |ui| {
+            show_appdata_inspector(ui, app, &mut actions);
+        });
+
+    egui::TopBottomPanel::bottom("vd_appdata_actions")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                .inner_margin(Margin::symmetric(18, 8)),
+        )
+        .show(ctx, |ui| {
+            show_appdata_action_bar(ui, app, &mut actions);
+        });
+
+    egui::CentralPanel::default()
+        .frame(
+            Frame::new()
+                .fill(BG)
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 0,
+                    bottom: 16,
+                }),
+        )
+        .show(ctx, |ui| {
+            render_center_subtab_bar(app, ui, ctx);
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(vec2(3.0, 34.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(1), ACCENT_BRIGHT);
+                ui.add_space(7.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                    ui.label(
+                        RichText::new("ПРИЗРАКИ APPDATA")
+                            .size(18.0)
+                            .color(WHITE)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new("ОСИРОТЕВШИЕ ДАННЫЕ ПРИЛОЖЕНИЙ  //  КАРАНТИН БЕЗ УДАЛЕНИЯ  //  ОТКАТ В ОДИН КЛИК")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if outline_button(ui, "ОБНОВИТЬ ПУТИ").clicked() {
+                        actions.refresh_locations = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            draw_hrule(ui);
+            ui.add_space(10.0);
+            show_appdata_charts(ui, app, now);
+
+            if app.system.appdata_scanning
+                || app.system.appdata_moving
+                || app.system.appdata_undoing
+            {
+                show_appdata_progress(ui, app, &mut actions);
+                ui.add_space(10.0);
+            }
+            let scanning = app.system.appdata_scanning;
+            if let Some(scan) = app.system.appdata_scan.clone() {
+                show_appdata_list(ui, app, &scan);
+            } else if !scanning && !app.system.appdata_moving && !app.system.appdata_undoing {
+                Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(16, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("СКАНИРОВАНИЕ APPDATA ЕЩЁ НЕ ВЫПОЛНЯЛОСЬ")
+                                .size(13.0)
+                                .color(TEXT)
+                                .strong(),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(
+                                "В левой панели выберите области, минимальную неактивность и нажмите «СКАНИРОВАТЬ APPDATA». Приложение сверит папки с установленными программами и покажет только давно неактивные кандидаты. По умолчанию ни одна папка не отмечена.",
+                            )
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                    });
+            }
+        });
+
+    if actions.refresh_locations {
+        let mut refreshed = SystemLocations::detect();
+        refreshed.dev_roots = std::mem::take(&mut app.system.locations.dev_roots);
+        app.system.locations = refreshed;
+        app.system.appdata_scan = None;
+        app.system.appdata_selected.clear();
+        app.system.appdata_inspected = None;
+        app.system.appdata_undo_available =
+            system::appdata_quarantine_available(&app.system.locations);
+        app.system.appdata_status = Some((
+            "Пути %LOCALAPPDATA% / %APPDATA% перечитаны из окружения.".to_string(),
+            false,
+        ));
+    }
+    if actions.cancel_task {
+        app.system.cancel_work();
+        if app.system.appdata_scanning {
+            app.system.appdata_status = Some(("Остановка сканирования…".to_string(), false));
+        } else if app.system.appdata_moving {
+            app.system.appdata_status = Some(("Остановка переноса…".to_string(), false));
+        }
+    }
+    if actions.start_scan {
+        start_appdata_scan(app, ctx);
+    }
+    if actions.start_quarantine {
+        start_appdata_quarantine(app, ctx);
+    }
+    if actions.start_undo {
+        start_appdata_undo(app, ctx);
+    }
+    if let Some(path) = actions.open_selected.take() {
+        if let Err(error) = system::reveal_in_explorer(&path) {
+            app.system.appdata_status = Some((error, true));
+        }
+    }
+}
+
+fn appdata_config_heading(ui: &mut Ui, title: &str) {
+    ui.horizontal(|ui| {
+        let (bar, _) = ui.allocate_exact_size(vec2(3.0, 18.0), Sense::hover());
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), ACCENT_BRIGHT);
+        ui.add_space(6.0);
+        ui.label(RichText::new(title).size(13.5).color(WHITE).strong());
+    });
+}
+
+fn show_appdata_sidebar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut AppDataUiActions) {
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    style_thin_scroll(ui);
+    egui::ScrollArea::vertical()
+        .id_salt("vd_appdata_sidebar_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            restore_content_visuals(ui);
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let busy = app.system.is_busy();
+            let mut changed = false;
+
+            appdata_config_heading(ui, "КОНФИГУРАЦИЯ");
+            ui.add_space(8.0);
+            config_card(ui, "ОБЛАСТЬ СКАНИРОВАНИЯ", |ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+                ui.add_enabled_ui(!busy, |ui| {
+                    if tactical_checkbox(
+                        ui,
+                        &mut app.system.appdata_scope_local,
+                        "%LOCALAPPDATA%",
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                    if tactical_checkbox(ui, &mut app.system.appdata_scope_roaming, "%APPDATA%")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.label(
+                    RichText::new("Локальные и роуминг-данные приложений и игр.")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            });
+            ui.add_space(8.0);
+            config_card(ui, "МИНИМАЛЬНАЯ НЕАКТИВНОСТЬ", |ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+                ui.horizontal(|ui| {
+                    for (days, label) in [(14_u64, "14 дн."), (30, "30 дн."), (90, "90 дн.")] {
+                        if preset_chip(ui, label, app.system.appdata_min_age_days == days).clicked()
+                            && !busy
+                            && app.system.appdata_min_age_days != days
+                        {
+                            app.system.appdata_min_age_days = days;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new("Папки моложе порога не попадают в список.")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            });
+            if changed {
+                app.system.appdata_scan = None;
+                app.system.appdata_selected.clear();
+                app.system.appdata_inspected = None;
+                app.system.appdata_status = Some((
+                    "Параметры сканирования изменены. Запустите сканирование заново."
+                        .to_string(),
+                    false,
+                ));
+            }
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(10, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("СТРОГИЙ БЕЛЫЙ СПИСОК")
+                            .size(10.5)
+                            .color(ACCENT_BRIGHT)
+                            .strong(),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("Никогда не попадают: Microsoft, Windows, Packages, Temp, ConnectedDevicesPlatform, D3DSCache, Publishers, NVIDIA, AMD, Intel; браузеры, мессенджеры и лаунчеры (Google, Mozilla, Yandex, Brave, Opera, Telegram, Discord, Steam, Epic Games, GOG, Battle.net), а также папки, совпадающие с установленными программами из Program Files и реестра Uninstall.")
+                            .size(11.0)
+                            .color(Color32::from_rgb(214, 170, 140)),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("Ничего не удаляется безвозвратно: только перенос в _VOID_APPDATA_QUARANTINE с откатом.")
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                });
+            ui.add_space(10.0);
+
+            let can_scan = !busy
+                && (app.system.appdata_scope_local || app.system.appdata_scope_roaming);
+            if cut_button_full(
+                ui,
+                "СКАНИРОВАТЬ APPDATA",
+                Color32::from_rgb(168, 24, 32),
+                WHITE,
+                true,
+                can_scan,
+            )
+            .clicked()
+            {
+                actions.start_scan = true;
+            }
+            ui.add_space(7.0);
+            if app.system.appdata_scanning {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("ИДЁТ ФОНОВОЕ СКАНИРОВАНИЕ…")
+                            .size(11.5)
+                            .color(ACCENT_BRIGHT)
+                            .strong(),
+                    );
+                });
+            } else if app.system.appdata_moving {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("ИДЁТ ПЕРЕНОС В КАРАНТИН…")
+                            .size(11.5)
+                            .color(ACCENT_BRIGHT)
+                            .strong(),
+                    );
+                });
+            } else if app.system.appdata_undoing {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("ИДЁТ ВОССТАНОВЛЕНИЕ…")
+                            .size(11.5)
+                            .color(ACCENT_BRIGHT)
+                            .strong(),
+                    );
+                });
+            }
+            if let Some((text, error)) = app.system.appdata_status.as_ref() {
+                ui.add_space(5.0);
+                ui.label(
+                    RichText::new(text).size(11.5).color(if *error {
+                        Color32::from_rgb(222, 150, 130)
+                    } else {
+                        TEXT
+                    }),
+                );
+            }
+            if app.system.appdata_undo_available {
+                ui.add_space(5.0);
+                ui.label(
+                    RichText::new("↩ Доступен откат последнего карантина.")
+                        .size(11.5)
+                        .color(Color32::from_rgb(128, 208, 160)),
+                );
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Сканирование выполняется в фоновом потоке и не блокирует интерфейс. Ссылки и точки повторной обработки не обходятся.")
+                    .size(11.0)
+                    .color(Color32::from_rgb(100, 100, 112)),
+            );
+        });
+}
+
+fn show_appdata_progress(ui: &mut Ui, app: &VideoDupesApp, actions: &mut AppDataUiActions) {
+    let cancelling = app.system.is_cancelling();
+    let (done, total) = app.system.appdata_progress;
+    let title = if app.system.appdata_moving {
+        "ПЕРЕНОС В КАРАНТИН"
+    } else if app.system.appdata_undoing {
+        "ВОССТАНОВЛЕНИЕ ИЗ КАРАНТИНА"
+    } else {
+        "ФОНОВОЕ СКАНИРОВАНИЕ APPDATA"
+    };
+    let subtitle = if app.system.appdata_scanning {
+        if total > 0 {
+            format!(
+                "Проверено папок: {done} из {total}. Поиск идёт только по верхнему уровню AppData."
+            )
+        } else {
+            "Сверка с установленными программами и чтение верхнего уровня AppData…".to_string()
+        }
+    } else if app.system.appdata_moving {
+        "Повторная проверка снимка и безопасный перенос выбранных папок.".to_string()
+    } else {
+        "Возврат последнего пакета на исходные места без перезаписи.".to_string()
+    };
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(16.0));
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                    ui.label(RichText::new(title).size(14.0).color(WHITE).strong());
+                    ui.label(RichText::new(subtitle).size(11.5).color(MUTED));
+                });
+                if !app.system.appdata_undoing {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if cancelling {
+                            "ОСТАНОВКА…"
+                        } else {
+                            "■ ОСТАНОВИТЬ"
+                        };
+                        if cut_button_sized(
+                            ui,
+                            label,
+                            Some(170.0_f32.min(ui.available_width())),
+                            ACCENT,
+                            WHITE,
+                            true,
+                            !cancelling,
+                        )
+                        .clicked()
+                        {
+                            actions.cancel_task = true;
+                        }
+                    });
+                }
+            });
+            if app.system.appdata_scanning {
+                ui.add_space(6.0);
+                let fraction = if total > 0 {
+                    (done as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (track, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
+                let line = Rect::from_min_max(
+                    pos2(track.left(), track.center().y - 2.5),
+                    pos2(track.right(), track.center().y + 2.5),
+                );
+                ui.painter()
+                    .rect_filled(line, CornerRadius::ZERO, Color32::from_rgb(30, 30, 38));
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        line.min,
+                        pos2(line.left() + line.width() * fraction, line.max.y),
+                    ),
+                    CornerRadius::ZERO,
+                    ACCENT_BRIGHT,
+                );
+            }
+        });
+}
+
+fn show_appdata_charts(ui: &mut Ui, app: &mut VideoDupesApp, now: f64) {
+    let animate = app.config.animations == AnimationMode::Full;
+    let visible = app.system.appdata_charts.factor(now, animate) > 0.002;
+    let scan = app.system.appdata_scan.clone();
+    if scan.is_none() {
+        if visible {
+            render_charts_empty_state(ui, "ПРИЗРАКИ APPDATA");
+            ui.add_space(9.0);
+        }
+        return;
+    }
+    let Some(scan) = scan else {
+        return;
+    };
+    let selected = app.system.appdata_selected.clone();
+    let height = 226.0;
+    let result = charts::panel(
+        ui,
+        &app.system.appdata_charts,
+        now,
+        animate,
+        height,
+        |ui, grow| {
+            let mut clicked = None;
+            charts::card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                charts::caption(ui, "КАНДИДАТЫ В КАРАНТИН // КЛИК ПО СТОЛБЦУ ОТМЕЧАЕТ ПАПКУ");
+                let data: Vec<charts::BarDatum> = scan
+                    .folders
+                    .iter()
+                    .take(15)
+                    .map(|folder| charts::BarDatum {
+                        label: folder
+                            .path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        value: folder.bytes as f64,
+                        value_text: format_size(folder.bytes),
+                        details: vec![
+                            format!("Область: {}", folder.scope.label()),
+                            format!("Неактивность: {} дн.", folder.age_days),
+                            format!("Файлов: {}", group_digits(folder.files)),
+                        ],
+                        active: selected.contains(&folder.path),
+                    })
+                    .collect();
+                if let Some(index) = charts::bars(ui, "appdata_folders", &data, 112.0, grow) {
+                    clicked = Some(index);
+                }
+                ui.add_space(2.0);
+                charts::caption(
+                    ui,
+                    &format!(
+                        "НАЙДЕНО ПАПОК: {}  //  ОБЩИЙ ОБЪЁМ: {}  //  ВЫБРАНО: {}",
+                        scan.folders.len(),
+                        format_size(scan.total_bytes()),
+                        selected.len()
+                    ),
+                );
+            });
+            clicked
+        },
+    );
+    if let Some(Some(index)) = result {
+        if let Some(folder) = scan.folders.get(index) {
+            if app.system.appdata_selected.contains(&folder.path) {
+                app.system.appdata_selected.remove(&folder.path);
+            } else {
+                app.system.appdata_selected.insert(folder.path.clone());
+            }
+            app.system.appdata_inspected = Some(folder.path.clone());
+        }
+    }
+    if visible {
+        ui.add_space(9.0);
+    }
+}
+
+fn show_appdata_list(ui: &mut Ui, app: &mut VideoDupesApp, scan: &system::AppDataScan) {
+    let busy = app.system.is_busy();
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("НАЙДЕНО ПАПОК: {}", scan.folders.len()))
+                        .size(11.5)
+                        .color(TEXT)
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  {} ФАЙЛОВ",
+                            format_size(scan.total_bytes()),
+                            group_digits(scan.folders.iter().map(|f| f.files).sum())
+                        ))
+                        .size(11.5)
+                        .color(ACCENT_BRIGHT)
+                        .strong(),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+            if scan.folders.is_empty() {
+                ui.label(
+                    RichText::new("Подходящих папок нет: всё защищено белым списком, установленными программами или свежей активностью. Уменьшите порог неактивности и повторите сканирование.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(26.0);
+                ui.label(
+                    RichText::new("ПАПКА")
+                        .size(10.5)
+                        .color(INSPECTOR_LABEL)
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("РАЗМЕР")
+                            .size(10.5)
+                            .color(INSPECTOR_LABEL)
+                            .strong(),
+                    );
+                    ui.add_space(58.0);
+                    ui.label(
+                        RichText::new("НЕАКТИВНОСТЬ")
+                            .size(10.5)
+                            .color(INSPECTOR_LABEL)
+                            .strong(),
+                    );
+                    ui.add_space(58.0);
+                    ui.label(
+                        RichText::new("ОБЛАСТЬ")
+                            .size(10.5)
+                            .color(INSPECTOR_LABEL)
+                            .strong(),
+                    );
+                });
+            });
+            ui.add_space(2.0);
+            style_thin_scroll(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("vd_appdata_results")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    restore_content_visuals(ui);
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+                    for folder in &scan.folders {
+                        let path = folder.path.clone();
+                        let inspected = app.system.appdata_inspected.as_ref() == Some(&path);
+                        let mut checked = app.system.appdata_selected.contains(&path);
+                        let row_fill = if inspected {
+                            Color32::from_rgb(36, 16, 22)
+                        } else {
+                            Color32::from_rgb(20, 20, 25)
+                        };
+                        let row_stroke = if inspected {
+                            Stroke::new(1.0_f32, ACCENT)
+                        } else {
+                            Stroke::new(1.0_f32, CARD_BORDER)
+                        };
+                        Frame::new()
+                            .fill(row_fill)
+                            .stroke(row_stroke)
+                            .corner_radius(CornerRadius::same(2))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let checkbox = ui.add_enabled(
+                                        !busy,
+                                        egui::Checkbox::new(&mut checked, ""),
+                                    );
+                                    if checkbox.changed() {
+                                        if checked {
+                                            app.system.appdata_selected.insert(path.clone());
+                                        } else {
+                                            app.system.appdata_selected.remove(&path);
+                                        }
+                                    }
+                                    let name = path
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    let name_width = (ui.available_width() - 218.0).max(90.0);
+                                    let name_response = ui.add_sized(
+                                        [name_width, 20.0],
+                                        egui::Label::new(
+                                            RichText::new(name.clone())
+                                                .size(12.5)
+                                                .color(if inspected { WHITE } else { TEXT })
+                                                .strong(),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    );
+                                    if name_response.clicked() {
+                                        app.system.appdata_inspected = Some(path.clone());
+                                    }
+                                    if name_response.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    let (scope_color, scope_fill) = match folder.scope {
+                                        system::AppDataScope::Local => (
+                                            Color32::from_rgb(232, 150, 90),
+                                            Color32::from_rgb(46, 28, 18),
+                                        ),
+                                        system::AppDataScope::Roaming => (
+                                            Color32::from_rgb(160, 180, 232),
+                                            Color32::from_rgb(24, 30, 48),
+                                        ),
+                                    };
+                                    ui.allocate_ui_with_layout(
+                                        vec2(58.0, 20.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            Frame::new()
+                                                .fill(scope_fill)
+                                                .corner_radius(CornerRadius::same(2))
+                                                .inner_margin(Margin::symmetric(5, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(folder.scope.label())
+                                                            .size(10.5)
+                                                            .color(scope_color)
+                                                            .strong(),
+                                                    );
+                                                });
+                                        },
+                                    );
+                                    ui.add_sized(
+                                        [56.0, 20.0],
+                                        egui::Label::new(
+                                            RichText::new(format!("{} дн.", folder.age_days))
+                                                .size(11.5)
+                                                .color(MUTED),
+                                        ),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format_size(folder.bytes))
+                                                .size(12.5)
+                                                .color(ACCENT_BRIGHT)
+                                                .strong(),
+                                        );
+                                    });
+                                });
+                            })
+                            .response
+                            .on_hover_text(folder.reason.clone());
+                    }
+                });
+        });
+}
+
+fn show_appdata_action_bar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut AppDataUiActions) {
+    let busy = app.system.is_busy();
+    let selected_count = app.system.appdata_selected.len();
+    let selected_bytes = app
+        .system
+        .appdata_scan
+        .as_ref()
+        .map(|scan| {
+            scan.folders
+                .iter()
+                .filter(|folder| app.system.appdata_selected.contains(&folder.path))
+                .map(|folder| folder.bytes)
+                .fold(0_u64, u64::saturating_add)
+        })
+        .unwrap_or(0);
+    ui.set_min_height(38.0);
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+            ui.label(
+                RichText::new(format!("ВЫБРАНО: {selected_count}"))
+                    .size(12.0)
+                    .color(if selected_count > 0 { WHITE } else { MUTED })
+                    .strong(),
+            );
+            ui.label(
+                RichText::new(format_size(selected_bytes))
+                    .size(11.5)
+                    .color(ACCENT_BRIGHT),
+            );
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let quarantine_label = format!("В КАРАНТИН ({selected_count})");
+            if cut_button_sized(
+                ui,
+                &quarantine_label,
+                Some(160.0),
+                Color32::from_rgb(168, 24, 32),
+                WHITE,
+                true,
+                selected_count > 0 && !busy,
+            )
+            .clicked()
+            {
+                actions.start_quarantine = true;
+            }
+            if app.system.appdata_undo_available {
+                ui.add_space(4.0);
+                if cut_button_sized(
+                    ui,
+                    "ОТМЕНИТЬ ПОСЛЕДНИЙ КАРАНТИН (UNDO)",
+                    Some(280.0),
+                    Color32::from_rgb(48, 20, 26),
+                    WHITE,
+                    false,
+                    !busy,
+                )
+                .clicked()
+                {
+                    actions.start_undo = true;
+                }
+            }
+        });
+    });
+}
+
+fn appdata_inspector_row(ui: &mut Ui, label: &str, value: &str) {
+    ui.label(
+        RichText::new(label)
+            .size(10.5)
+            .color(ACCENT_BRIGHT)
+            .strong(),
+    );
+    ui.add(egui::Label::new(RichText::new(value).size(11.5).color(TEXT)).wrap());
+    ui.add_space(2.0);
+}
+
+fn show_appdata_inspector(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut AppDataUiActions) {
+    style_thin_scroll(ui);
+    let selected = app
+        .system
+        .appdata_inspected
+        .as_ref()
+        .and_then(|path| {
+            app.system
+                .appdata_scan
+                .as_ref()
+                .and_then(|scan| scan.folders.iter().find(|folder| &folder.path == path))
+        })
+        .cloned();
+    let found = app
+        .system
+        .appdata_scan
+        .as_ref()
+        .map_or(0, |scan| scan.folders.len());
+    let total_bytes = app
+        .system
+        .appdata_scan
+        .as_ref()
+        .map_or(0, |scan| scan.total_bytes());
+    let is_scanning = app.system.appdata_scanning || app.system.appdata_moving;
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(10, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
+            egui::ScrollArea::vertical()
+                .id_salt("vd_appdata_inspector_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    restore_content_visuals(ui);
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
+                    let radar = selected
+                        .is_none()
+                        .then_some(("APPDATA / КАРАНТИН", app.system.appdata_undo_available, is_scanning));
+                    render_inspector_top_radar(
+                        ui,
+                        if selected.is_some() {
+                            "● ПАПКА ВЫБРАНА"
+                        } else {
+                            "○ ПАПКА НЕ ВЫБРАНА"
+                        },
+                        selected.is_some(),
+                        radar,
+                    );
+                    if let Some(folder) = &selected {
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    folder
+                                        .path
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().to_string())
+                                        .unwrap_or_default(),
+                                )
+                                .size(13.0)
+                                .color(WHITE)
+                                .strong(),
+                            )
+                            .truncate(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "ОБЛАСТЬ: {}",
+                                folder.scope.label().to_uppercase()
+                            ))
+                            .size(10.5)
+                            .color(ACCENT_BRIGHT)
+                            .strong(),
+                        );
+                        ui.add_space(2.0);
+                        appdata_inspector_row(
+                            ui,
+                            "ПОЛНЫЙ ПУТЬ",
+                            &folder.path.display().to_string(),
+                        );
+                        appdata_inspector_row(ui, "ФАЙЛОВ", &group_digits(folder.files));
+                        appdata_inspector_row(
+                            ui,
+                            "ПОСЛЕДНЕЕ ИЗМЕНЕНИЕ",
+                            &format_activity(folder.last_activity),
+                        );
+                        appdata_inspector_row(
+                            ui,
+                            "НЕАКТИВНОСТЬ",
+                            &format!("{} дн.", folder.age_days),
+                        );
+                        appdata_inspector_row(ui, "РАЗМЕР", &format_size(folder.bytes));
+                        if outline_button_full(ui, "ОТКРЫТЬ В ПРОВОДНИКЕ").clicked() {
+                            actions.open_selected = Some(folder.path.clone());
+                        }
+                    } else {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Кликните по имени папки в списке — здесь появятся полный путь, число файлов, дата последнего изменения и кнопка «Открыть в Проводнике».")
+                                .size(11.5)
+                                .color(INSPECTOR_LABEL),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    config_card(ui, "ТЕЛЕМЕТРИЯ APPDATA", |ui| {
+                        telemetry_row(ui, "НАЙДЕНО ПАПОК", &found.to_string(), found > 0);
+                        telemetry_row(ui, "ОБЩИЙ ОБЪЁМ", &format_size(total_bytes), false);
+                        telemetry_row(
+                            ui,
+                            "КАРАНТИН",
+                            if app.system.appdata_undo_available {
+                                "ДОСТУПЕН ОТКАТ"
+                            } else {
+                                "ПУСТ"
+                            },
+                            app.system.appdata_undo_available,
+                        );
+                        telemetry_row(
+                            ui,
+                            "МИН. НЕАКТИВНОСТЬ",
+                            &format!("{} дн.", app.system.appdata_min_age_days),
+                            false,
+                        );
+                    });
+                });
+        });
 }
 
 pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context) {
@@ -777,7 +1970,13 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
             }
             if chosen.iter().any(|(category, _, _)| *category == SystemCategory::RecycleBin) {
                 ui.label(
-                    RichText::new("Корзина: файлы будут удалены безвозвратно, минуя корзину Windows.")
+                    RichText::new("Очистить корзину без возможности восстановления")
+                        .size(12.5)
+                        .color(Color32::from_rgb(242, 150, 130))
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new("Файлы будут удалены безвозвратно, минуя корзину Windows.")
                         .size(12.0)
                         .color(Color32::from_rgb(210, 150, 120)),
                 );
@@ -3125,17 +4324,60 @@ mod tests {
     }
 
     #[test]
-    fn system_tab_defaults_enable_safe_categories_and_disable_dev_caches() {
+    fn appdata_workspace_renders_results_inspector_and_undo() {
+        let ctx = egui::Context::default();
+        let mut app = crate::gui::tests::empty_test_app();
+        app.active_tab = AppTab::System;
+        app.system.appdata_active = true;
+        let path = PathBuf::from(r"C:\Users\User\AppData\Local\OldVendorData");
+        let mut scan = system::AppDataScan {
+            scanned_dirs: 3,
+            skipped_protected: 2,
+            skipped_installed: 1,
+            ..system::AppDataScan::default()
+        };
+        scan.folders.push(system::OrphanFolder {
+            path: path.clone(),
+            scope: system::AppDataScope::Local,
+            bytes: 2_000_000_000,
+            files: 500,
+            last_activity: Some(SystemTime::now() - std::time::Duration::from_secs(300 * 86_400)),
+            age_days: 300,
+            reason: "Кандидат в карантин (без удаления).".to_string(),
+        });
+        app.system.appdata_scan = Some(scan);
+        app.system.appdata_selected.insert(path.clone());
+        app.system.appdata_inspected = Some(path);
+        app.system.appdata_undo_available = true;
+
+        for time in [0.05, 0.4, 0.9] {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1700.0, 1200.0))),
+                time: Some(time),
+                ..egui::RawInput::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                app.show_header(ctx);
+                system_gui::show_appdata_workspace(&mut app, ctx);
+            });
+        }
+        assert!(!app.system.is_busy());
+        assert_eq!(app.system.appdata_selected.len(), 1);
+    }
+
+    #[test]
+    fn system_tab_defaults_require_explicit_confirmation_for_risky_categories() {
         let state = SystemTabState::new();
         assert_eq!(state.selected.len(), SystemCategory::ALL.len());
         assert_eq!(state.expanded.len(), SystemCategory::ALL.len());
         assert!(!state.selected[SystemCategory::DevCaches.index()]);
+        assert!(!state.selected[SystemCategory::GpuInstallers.index()]);
+        assert!(!state.selected[SystemCategory::RecycleBin.index()]);
         for category in [
             SystemCategory::Temp,
             SystemCategory::GpuCache,
             SystemCategory::Thumbnails,
             SystemCategory::ErrorDumps,
-            SystemCategory::RecycleBin,
             SystemCategory::WerReports,
             SystemCategory::DeliveryOptimization,
             SystemCategory::OldWindowsLogs,
@@ -3174,6 +4416,7 @@ mod tests {
         });
         scan.orphan_preview.push(system::OrphanFolder {
             path: PathBuf::from(r"C:\Users\User\AppData\Local\OldVendorData"),
+            scope: system::AppDataScope::Local,
             bytes: 2_000_000_000,
             files: 500,
             last_activity: Some(SystemTime::now() - std::time::Duration::from_secs(300 * 86_400)),

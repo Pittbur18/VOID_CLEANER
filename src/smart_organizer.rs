@@ -278,6 +278,49 @@ fn move_file_no_overwrite(source: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
+/// Перенос каталога без перезаписи. Основной путь — атомарный `rename`;
+/// если каталог на другом томе, дерево копируется и исходник удаляется.
+fn move_directory_no_overwrite(source: &Path, destination: &Path) -> io::Result<()> {
+    clear_readonly_for_removal(source)?;
+    match fs::rename(source, destination) {
+        Ok(()) => Ok(()),
+        Err(rename_error) => {
+            if destination.exists() {
+                return Err(rename_error);
+            }
+            let copied = (|| -> io::Result<()> {
+                fs::create_dir_all(destination)?;
+                for entry in WalkDir::new(source).min_depth(1).follow_links(false) {
+                    let entry = entry.map_err(io::Error::other)?;
+                    let relative = entry.path().strip_prefix(source).map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+                    })?;
+                    let target = destination.join(relative);
+                    if entry.file_type().is_dir() {
+                        fs::create_dir_all(&target)?;
+                    } else if entry.file_type().is_file() {
+                        if let Some(parent) = target.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        clear_readonly_for_removal(entry.path())?;
+                        fs::copy(entry.path(), &target)?;
+                        clear_readonly_for_removal(&target)?;
+                    }
+                }
+                fs::remove_dir_all(source)?;
+                Ok(())
+            })();
+            match copied {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = fs::remove_dir_all(destination);
+                    Err(error)
+                }
+            }
+        }
+    }
+}
+
 fn suffixed_name(original: &str, index: u32) -> String {
     if index == 0 {
         return original.to_string();
@@ -318,12 +361,20 @@ fn create_dir_all_tracked(directory: &Path, created: &mut Vec<PathBuf>) -> io::R
     Ok(())
 }
 
-/// Возвращает перенесённые файлы обратно на исходные места (в обратном
-/// порядке). Если исходное место занято, файл не перезаписывается.
+/// Возвращает перенесённые файлы и каталоги-спутники обратно на исходные
+/// места (в обратном порядке). Если исходное место занято, ничего не
+/// перезаписывается.
 pub fn undo_moves(records: &[MoveRecord]) -> UndoOutcome {
     let mut outcome = UndoOutcome::default();
     for record in records.iter().rev() {
-        if !record.destination.is_file() {
+        let Ok(metadata) = fs::symlink_metadata(&record.destination) else {
+            outcome
+                .errors
+                .push(format!("нет файла: {}", record.destination.display()));
+            outcome.failed_records.push(record.clone());
+            continue;
+        };
+        if !metadata.is_file() && !metadata.is_dir() {
             outcome
                 .errors
                 .push(format!("нет файла: {}", record.destination.display()));
@@ -347,7 +398,12 @@ pub fn undo_moves(records: &[MoveRecord]) -> UndoOutcome {
                 continue;
             }
         }
-        match move_file_no_overwrite(&record.destination, &record.source) {
+        let moved = if metadata.is_dir() {
+            move_directory_no_overwrite(&record.destination, &record.source)
+        } else {
+            move_file_no_overwrite(&record.destination, &record.source)
+        };
+        match moved {
             Ok(()) => outcome.restored += 1,
             Err(error) => {
                 outcome
@@ -564,17 +620,29 @@ pub fn is_protected_dir(path: &Path) -> bool {
         || looks_like_program_directory(path)
 }
 
-/// Папка-спутник HTML-сохранения `<имя>_files` с соседним `<имя>.html`.
+/// Имя каталога-спутника HTML-сохранения: `page_files` или `page.files`.
+fn html_companion_stem(name: &str) -> Option<&str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with("_files") {
+        Some(&name[..name.len() - "_files".len()])
+    } else if lower.ends_with(".files") {
+        Some(&name[..name.len() - ".files".len()])
+    } else {
+        None
+    }
+}
+
+/// Папка-спутник HTML-сохранения `<имя>_files` / `<имя>.files` с соседним
+/// `<имя>.html` или `<имя>.htm`.
 fn is_html_companion_dir(path: &Path) -> bool {
     let name = name_lower(path);
-    let Some(stem) = name.strip_suffix("_files") else {
+    let Some(stem) = html_companion_stem(&name) else {
         return false;
     };
     let Some(parent) = path.parent() else {
         return false;
     };
-    let html = parent.join(format!("{stem}.html"));
-    html.is_file()
+    parent.join(format!("{stem}.html")).is_file() || parent.join(format!("{stem}.htm")).is_file()
 }
 
 /// Уже отсортированная папка-категория (чтобы повторный проход её не трогал).
@@ -1313,11 +1381,13 @@ fn plan_root(
         if scope_files.is_empty() {
             continue;
         }
-        let names = dir_name_map(scope);
         let mut consumed: HashSet<String> = HashSet::new();
         let lower_name = |path: &Path| name_lower(path);
+        // Ключ — полный путь, а не только имя: в «Пылесосе» одноимённые
+        // файлы из разных подпапок должны обрабатываться независимо.
+        let path_key = |path: &Path| path.to_string_lossy().to_ascii_lowercase();
 
-        // 1) HTML + <имя>_files.
+        // 1) HTML + <имя>_files / <имя>.files.
         for file in &scope_files {
             if scan_cancelled(cancel) {
                 return;
@@ -1329,19 +1399,24 @@ fn plan_root(
             else {
                 continue;
             };
-            let companion_key = format!("{file_stem}_files");
-            if !names.contains_key(&companion_key)
-                || !scope.join(&companion_key).is_dir()
-                || consumed.contains(&lower)
-            {
+            // В «Пылесосе» файлы собираются из вложенных папок, поэтому
+            // спутник ищем рядом с конкретным HTML-файлом, а не в корне.
+            let file_parent = file.parent().unwrap_or(scope);
+            let names = dir_name_map(file_parent);
+            let companion = ["_files", ".files"].into_iter().find_map(|suffix| {
+                let key = format!("{file_stem}{suffix}");
+                names
+                    .get(&key)
+                    .cloned()
+                    .filter(|actual| file_parent.join(actual).is_dir())
+            });
+            let Some(actual_dir) = companion else {
                 continue;
-            }
-            let actual_file = lower.clone();
-            let actual_dir = names
-                .get(&companion_key)
-                .cloned()
-                .unwrap_or(companion_key.clone());
-            if consumed.contains(&actual_dir) {
+            };
+            let file_key = path_key(file);
+            let directory = file_parent.join(&actual_dir);
+            let directory_key = path_key(&directory);
+            if consumed.contains(&file_key) || consumed.contains(&directory_key) {
                 continue;
             }
             let base = file
@@ -1352,8 +1427,8 @@ fn plan_root(
                 continue;
             };
             let ext = extension_lower(file);
-            consumed.insert(actual_file);
-            consumed.insert(actual_dir.clone());
+            consumed.insert(file_key);
+            consumed.insert(directory_key);
             let bundle = *next_bundle;
             *next_bundle += 1;
             plan.scanned += 1;
@@ -1369,7 +1444,6 @@ fn plan_root(
                 kind: RawKind::Html,
                 bundle: Some(bundle),
             });
-            let directory = scope.join(&actual_dir);
             raw.push(RawItem {
                 source: directory.clone(),
                 scope: scope.clone(),
@@ -1388,8 +1462,7 @@ fn plan_root(
             if scan_cancelled(cancel) {
                 return;
             }
-            let lower = lower_name(file);
-            if consumed.contains(&lower) {
+            if consumed.contains(&path_key(file)) {
                 continue;
             }
             let ext = extension_lower(file);
@@ -1406,8 +1479,10 @@ fn plan_root(
                 if scan_cancelled(cancel) {
                     return;
                 }
-                let candidate_lower = lower_name(candidate);
-                if consumed.contains(&candidate_lower) {
+                if consumed.contains(&path_key(candidate)) {
+                    continue;
+                }
+                if candidate.parent() != file.parent() {
                     continue;
                 }
                 let candidate_ext = extension_lower(candidate);
@@ -1433,7 +1508,7 @@ fn plan_root(
                 *next_bundle += 1;
                 Some(id)
             };
-            consumed.insert(lower.clone());
+            consumed.insert(path_key(file));
             plan.scanned += 1;
             let category = category_for_extension(&ext, mode);
             raw.push(RawItem {
@@ -1458,7 +1533,7 @@ fn plan_root(
                 let Ok(meta) = fs::metadata(&subtitle) else {
                     continue;
                 };
-                consumed.insert(lower_name(&subtitle));
+                consumed.insert(path_key(&subtitle));
                 plan.scanned += 1;
                 raw.push(RawItem {
                     source: subtitle,
@@ -1479,14 +1554,14 @@ fn plan_root(
             if scan_cancelled(cancel) {
                 return;
             }
-            let lower = lower_name(file);
-            if consumed.contains(&lower) {
+            let key = path_key(file);
+            if consumed.contains(&key) {
                 continue;
             }
             let Ok(meta) = fs::metadata(file) else {
                 continue;
             };
-            consumed.insert(lower);
+            consumed.insert(key);
             plan.scanned += 1;
             let ext = extension_lower(file);
             let stem = file
@@ -1581,7 +1656,19 @@ fn plan_root(
                         suffix,
                     ),
                     RawKind::Html => format!("{}{}.html", base_stem, suffix_tag(suffix)),
-                    RawKind::HtmlFiles => format!("{}{}_files", base_stem, suffix_tag(suffix)),
+                    RawKind::HtmlFiles => {
+                        let dot_style = item.source.file_name().is_some_and(|name| {
+                            name.to_string_lossy()
+                                .to_ascii_lowercase()
+                                .ends_with(".files")
+                        });
+                        let tag = suffix_tag(suffix);
+                        if dot_style {
+                            format!("{base_stem}{tag}.files")
+                        } else {
+                            format!("{base_stem}{tag}_files")
+                        }
+                    }
                     RawKind::Video | RawKind::Subtitle => {
                         format!("{}{}.{}", base_stem, suffix_tag(suffix), item.extension)
                     }
@@ -2202,6 +2289,11 @@ pub struct AutoSortReport {
     pub duplicates: usize,
     pub protected: u64,
     pub errors: Vec<String>,
+    /// Запуск был пробным: на диске ничего не менялось.
+    pub dry_run: bool,
+    /// Сколько переносов и каталогов запланировал Dry-Run.
+    pub planned_moves: usize,
+    pub planned_dirs: usize,
 }
 
 /// Тихая автосортировка «Разбора свалки» по сохранённому профилю.
@@ -2210,6 +2302,17 @@ pub struct AutoSortReport {
 pub fn run_auto_sort_from_config(
     config: &SmartOrganizerConfig,
     silent: bool,
+) -> Result<AutoSortReport, String> {
+    run_auto_sort_from_config_with_dry_run(config, silent, false)
+}
+
+/// Автосортировка с поддержкой пробного режима. При `dry_run` строится и
+/// печатается план, но каталоги не создаются, файлы не переносятся и
+/// Undo-журнал не пополняется.
+pub fn run_auto_sort_from_config_with_dry_run(
+    config: &SmartOrganizerConfig,
+    silent: bool,
+    dry_run: bool,
 ) -> Result<AutoSortReport, String> {
     if config.depth == ScanDepth::Vacuum {
         return Err(
@@ -2238,6 +2341,26 @@ pub fn run_auto_sort_from_config(
     );
     report.protected = plan.skipped_protected;
     report.errors.extend(plan.errors.iter().cloned());
+    report.planned_moves = plan.selected_move_count();
+    report.planned_dirs = plan.planned_directories().len();
+    if dry_run {
+        report.dry_run = true;
+        report.duplicates = usize::try_from(plan.skipped_duplicates).unwrap_or(usize::MAX);
+        if !silent {
+            println!(
+                "Автосортировка (dry-run): будет перенесено {}; будет создано папок {}; дублей {}; защищено папок {}; ошибок {}.",
+                report.planned_moves,
+                report.planned_dirs,
+                report.duplicates,
+                report.protected,
+                report.errors.len()
+            );
+            for error in report.errors.iter().take(10) {
+                eprintln!("  ⚠ {error}");
+            }
+        }
+        return Ok(report);
+    }
     let outcome = execute_smart_plan(&plan);
     report.moved += outcome.moved;
     report.created_dirs += outcome.transaction.created_dirs.len();
@@ -2267,8 +2390,13 @@ pub fn run_auto_sort_from_config(
 
 /// Автосортировка по текущему сохранённому `config.json` (для `--auto-sort`).
 pub fn run_auto_sort(silent: bool) -> Result<AutoSortReport, String> {
+    run_auto_sort_with_dry_run(silent, false)
+}
+
+/// То же, что [`run_auto_sort`], но с явным пробным режимом.
+pub fn run_auto_sort_with_dry_run(silent: bool, dry_run: bool) -> Result<AutoSortReport, String> {
     let config = crate::config::load();
-    run_auto_sort_from_config(&config.smart_organizer, silent)
+    run_auto_sort_from_config_with_dry_run(&config.smart_organizer, silent, dry_run)
 }
 
 /// Файл состояния расписания (`last_run_date` в формате YYYY-MM-DD).
@@ -3182,6 +3310,134 @@ mod tests {
     }
 
     #[test]
+    fn vacuum_keeps_distinct_same_named_files_with_suffixes() {
+        let root = smart_test_root("vacuum_collision");
+        let source = root.join("in");
+        write_file(
+            &source.join("January").join("report.pdf"),
+            b"january-report",
+        );
+        write_file(
+            &source.join("February").join("report.pdf"),
+            b"february-report",
+        );
+
+        let plan = smart_sort_plan(
+            std::slice::from_ref(&source),
+            smart_layout(SmartMode::SemanticCategories, ScanDepth::Vacuum),
+            smart_options(ScanDepth::Vacuum),
+            None,
+        );
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.items.len(), 2, "{:?}", plan.items);
+        let destinations: HashSet<PathBuf> = plan
+            .items
+            .iter()
+            .map(|item| item.destination.clone())
+            .collect();
+        assert_eq!(
+            destinations,
+            HashSet::from([
+                source.join("Документы").join("report.pdf"),
+                source.join("Документы").join("report (1).pdf"),
+            ])
+        );
+
+        let outcome = execute_smart_plan(&plan);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(outcome.moved, 2);
+        let mut contents = vec![
+            fs::read(source.join("Документы").join("report.pdf")).unwrap(),
+            fs::read(source.join("Документы").join("report (1).pdf")).unwrap(),
+        ];
+        contents.sort();
+        assert_eq!(
+            contents,
+            vec![b"february-report".to_vec(), b"january-report".to_vec()]
+        );
+
+        let undo = undo_transaction(&outcome.transaction);
+        assert!(undo.errors.is_empty(), "{:?}", undo.errors);
+        assert_eq!(
+            fs::read(source.join("January").join("report.pdf")).unwrap(),
+            b"january-report"
+        );
+        assert_eq!(
+            fs::read(source.join("February").join("report.pdf")).unwrap(),
+            b"february-report"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_restores_html_companion_directory_from_journal() {
+        let root = smart_test_root("html_companion_undo");
+        let source = root.join("in");
+        write_file(&source.join("page.html"), b"<html>page</html>");
+        write_file(&source.join("page.files").join("style.css"), b"body{}");
+        write_file(
+            &source.join("page.files").join("nested").join("image.png"),
+            b"png-bytes",
+        );
+
+        let plan = smart_sort_plan(
+            std::slice::from_ref(&source),
+            smart_layout(SmartMode::SemanticCategories, ScanDepth::TopLevel),
+            smart_options(ScanDepth::TopLevel),
+            None,
+        );
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.items.len(), 2, "{:?}", plan.items);
+        let html = plan
+            .items
+            .iter()
+            .find(|item| item.source.ends_with("page.html"))
+            .expect("html в плане");
+        let companion = plan
+            .items
+            .iter()
+            .find(|item| item.source.ends_with("page.files"))
+            .expect("каталог .files в плане");
+        assert!(companion.is_dir);
+        assert_eq!(html.bundle, companion.bundle);
+        assert!(html.bundle.is_some());
+
+        let outcome = execute_smart_plan(&plan);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(source.join("Документы").join("page.html").is_file());
+        assert!(
+            source
+                .join("Документы")
+                .join("page.files")
+                .join("nested")
+                .join("image.png")
+                .is_file()
+        );
+
+        let journal = root.join("void_cleaner_data").join("undo_journal.json");
+        record_undo_transaction_at(&journal, &outcome.transaction).unwrap();
+        let undone = undo_last_transaction_at(&journal);
+        assert!(undone.had_transaction);
+        assert!(
+            undone.outcome.errors.is_empty(),
+            "{:?}",
+            undone.outcome.errors
+        );
+        assert!(source.join("page.html").is_file());
+        assert!(source.join("page.files").join("style.css").is_file());
+        assert!(
+            source
+                .join("page.files")
+                .join("nested")
+                .join("image.png")
+                .is_file()
+        );
+        assert!(!source.join("Документы").join("page.files").exists());
+        assert!(!source.join("Документы").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn vacuum_journal_roundtrip_restores_files_and_empty_dirs() {
         let root = smart_test_root("vacuum_undo");
         let source = root.join("in");
@@ -3270,6 +3526,35 @@ mod tests {
         // ПК спал: вчерашний запуск пропущен, после пробуждения пора запускать.
         assert!(auto_sort_due(afternoon, "2026-12-24"));
         assert!(!auto_sort_due(afternoon, "2026-12-25"));
+    }
+
+    #[test]
+    fn auto_sort_dry_run_reports_plan_without_touching_disk() {
+        let root = smart_test_root("auto_sort_dry_run");
+        let source = root.join("in");
+        write_file(&source.join("report.pdf"), b"dry-run-report");
+        let config = SmartOrganizerConfig {
+            sources: vec![source.clone()],
+            mode: SmartMode::SemanticCategories,
+            depth: ScanDepth::TopLevel,
+            min_files_threshold: 1,
+            cooldown_minutes: 0,
+            ..SmartOrganizerConfig::default()
+        };
+
+        let report = run_auto_sort_from_config_with_dry_run(&config, true, true).unwrap();
+        assert!(report.dry_run);
+        assert_eq!(report.moved, 0, "в пробном режиме ничего не переносится");
+        assert_eq!(report.planned_moves, 1);
+        assert_eq!(report.planned_dirs, 1);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(source.join("report.pdf").is_file());
+        assert!(!source.join("Документы").exists(), "папки не создаются");
+        assert!(
+            !source.join("Документы").join("report.pdf").exists(),
+            "файл остаётся на месте"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -115,7 +115,7 @@ impl VideoDupesApp {
                                 .filter(|(index, _)| {
                                     !model.groups[group_index].selected.contains(index)
                                 })
-                                .map(|(_, file)| file_name(&file.info.path))
+                                .map(|(_, file)| file.info.path.display().to_string())
                                 .take(3)
                                 .collect();
                             let remaining_text = if remaining_names.is_empty() {

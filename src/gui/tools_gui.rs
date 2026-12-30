@@ -164,6 +164,33 @@ impl ToolsState {
         }
     }
 
+    /// Папка, брошенная в окно, становится единственным источником
+    /// «Анализа места»; прежние результаты устарели и сбрасываются.
+    pub(super) fn adopt_space_dropped_folder(&mut self, folder: PathBuf) {
+        self.space_root = Some(folder);
+        self.space.result = None;
+        self.space.selected.clear();
+        self.space.inspected = None;
+        self.space.age_filter = None;
+        self.space.status = Some((
+            "Папка добавлена перетаскиванием. Запустите анализ места.".to_string(),
+            false,
+        ));
+    }
+
+    /// Папка, брошенная в окно, становится единственным источником
+    /// «Уборки хвостов»; прежние результаты устарели и сбрасываются.
+    pub(super) fn adopt_tails_dropped_folder(&mut self, folder: PathBuf) {
+        self.tails_root = Some(folder);
+        self.tails.result = None;
+        self.tails.selected.clear();
+        self.tails.inspected = None;
+        self.tails.status = Some((
+            "Папка добавлена перетаскиванием. Запустите уборку хвостов.".to_string(),
+            false,
+        ));
+    }
+
     pub(super) fn is_busy(&self) -> bool {
         self.space.scanning || self.space.deleting || self.tails.scanning || self.tails.deleting
     }
@@ -819,6 +846,13 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
     let mut new_root: Option<PathBuf> = None;
     let mut clicked_drive: Option<PathBuf> = None;
     let drives = app.drives.clone();
+    let custom_space_roots: Vec<PathBuf> = app
+        .tools
+        .space_root
+        .clone()
+        .filter(|root| !config::is_drive_root(root))
+        .into_iter()
+        .collect();
 
     // Левая панель — конфигурация анализа, по ширине как в «Дубликатах».
     egui::SidePanel::left("vd_space_settings")
@@ -1220,23 +1254,32 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
 
             let Some(scan) = scan_opt.as_ref().filter(|_| !scanning) else {
                 if !scanning {
-                    ui.add_space(34.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("АНАЛИЗ МЕСТА ЕЩЁ НЕ ВЫПОЛНЯЛСЯ")
-                                .size(17.0)
-                                .color(TEXT)
-                                .strong(),
+                    if custom_space_roots.is_empty() {
+                        ui.add_space(34.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("АНАЛИЗ МЕСТА ЕЩЁ НЕ ВЫПОЛНЯЛСЯ")
+                                    .size(17.0)
+                                    .color(TEXT)
+                                    .strong(),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "Выберите диск или папку слева и нажмите «ЗАПУСТИТЬ АНАЛИЗ».\nПокажем тяжёлые папки и топ-100 самых крупных файлов с форматом и возрастом.",
+                                )
+                                .size(11.5)
+                                .color(MUTED),
+                            );
+                        });
+                    } else {
+                        ui.add_space(8.0);
+                        render_selected_folders_showcase(
+                            ui,
+                            &custom_space_roots,
+                            &mut app.folder_showcase,
                         );
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(
-                                "Выберите диск или папку слева и нажмите «ЗАПУСТИТЬ АНАЛИЗ».\nПокажем тяжёлые папки и топ-100 самых крупных файлов с форматом и возрастом.",
-                            )
-                            .size(11.5)
-                            .color(MUTED),
-                        );
-                    });
+                    }
                 }
                 return;
             };
@@ -1993,6 +2036,13 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
     let scanning = app.tools.tails.scanning;
     let cancelling = cancel_flag_set(&app.tools.tails.cancel);
     let drives = app.drives.clone();
+    let custom_tails_roots: Vec<PathBuf> = app
+        .tools
+        .tails_root
+        .clone()
+        .filter(|root| !config::is_drive_root(root))
+        .into_iter()
+        .collect();
 
     // Левая панель: конфигурация уборки, источники, категории и кнопка запуска.
     egui::SidePanel::left("vd_tails_settings")
@@ -2343,7 +2393,16 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                     show_tails_progress(ui, cancelling, &mut cancel_clicked);
                     ui.add_space(8.0);
                 }
-                show_tails_intro(ui);
+                if !scanning && !custom_tails_roots.is_empty() {
+                    ui.add_space(8.0);
+                    render_selected_folders_showcase(
+                        ui,
+                        &custom_tails_roots,
+                        &mut app.folder_showcase,
+                    );
+                } else {
+                    show_tails_intro(ui);
+                }
             }
         });
 

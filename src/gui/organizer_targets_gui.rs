@@ -947,15 +947,17 @@ pub(super) fn show_organizer_workspace(app: &mut VideoDupesApp, ctx: &egui::Cont
             app.config_dirty = true;
         }
     }
-    if remove_target.is_some() {
-        app.config_dirty = true;
-    }
     if let Some(index) = remove_target.filter(|_| editing_targets_allowed) {
         app.organizer.remove_target(index);
+        // Сразу синхронизируем конфигурацию с рабочим состоянием и сохраняем
+        // её, чтобы удалённая целевая папка не вернулась после перезапуска.
+        app.config.organizer = app.organizer.to_config();
+        app.config_dirty = true;
+        app.save_config_silently();
     }
     if start_scan_clicked {
         app.config_dirty = true;
-        start_scan(app, ctx);
+        app.request_scan(ctx, start_scan);
     }
     if cancel_clicked {
         app.organizer.cancel_scan();
@@ -1522,13 +1524,7 @@ fn show_targets_center_card(
                 *add_target = true;
             }
             if app.organizer.targets.is_empty() {
-                ui.label(
-                    RichText::new(
-                        "Добавьте папку — программа сама возьмёт её имя и сгенерирует склонения, уменьшительные формы и транслитерацию.",
-                    )
-                    .size(11.5)
-                    .color(MUTED),
-                );
+                show_empty_targets_onboarding(ui);
             }
             let target_count = app.organizer.targets.len();
             let card_width = (ui.available_width() - 2.0).max(100.0);
@@ -1549,6 +1545,80 @@ fn show_targets_center_card(
             }
         },
     );
+}
+
+/// Понятная стартовая карточка, пока не выбрана ни одна целевая папка.
+fn show_empty_targets_onboarding(ui: &mut Ui) {
+    ui.add_space(8.0);
+    let card = Frame::new()
+        .fill(Color32::from_rgb(18, 22, 31))
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin {
+            left: 16,
+            right: 14,
+            top: 12,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
+            ui.label(
+                RichText::new("ЦЕЛЕВЫЕ ПАПКИ НЕ ВЫБРАНЫ // КАК ЭТО РАБОТАЕТ")
+                    .size(12.0)
+                    .color(WHITE)
+                    .strong(),
+            );
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Нажмите «+ ВЫБРАТЬ ЦЕЛЕВУЮ ПАПКУ» выше и укажите папки, куда нужно разложить файлы (например: «Учеба», «Музыка», «Документы», «Работа»). Программа сама построит падежи, склонения и транслитерацию имени папки и найдёт подходящие файлы на выбранных дисках.",
+                    )
+                    .size(11.8)
+                    .color(TEXT),
+                )
+                .wrap(),
+            );
+            ui.add_space(3.0);
+            onboarding_example_row(
+                ui,
+                "Пример 1: Папка «Отпуск» → найдёт «отпуск_2025.mp4», «Фото_из_отпуска.jpg», «otpusk_bilet.pdf»",
+                TEXT,
+            );
+            onboarding_example_row(
+                ui,
+                "Пример 2: Папка «Курсовая» → найдёт «курсовая_финал.docx», «kursovaya_pravki.pdf»",
+                TEXT,
+            );
+            onboarding_example_row(
+                ui,
+                "Совет: в карточку добавленной папки можно вписать свои слова-синонимы через запятую.",
+                MUTED,
+            );
+        });
+    // Вертикальная crimson-полоса слева, как маркер секции.
+    let rect = card.response.rect;
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            pos2(rect.left() + 1.0, rect.top() + 1.0),
+            pos2(rect.left() + 4.0, rect.bottom() - 1.0),
+        ),
+        CornerRadius::same(1),
+        ACCENT_BRIGHT,
+    );
+}
+
+fn onboarding_example_row(ui: &mut Ui, text: &str, color: Color32) {
+    Frame::new()
+        .fill(Color32::from_rgb(23, 27, 38))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 43, 57)))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(text).size(11.2).color(color)).wrap());
+        });
 }
 
 /// Закреплённая нижняя панель центра: перенос одобренных и Undo.
@@ -1782,7 +1852,13 @@ fn show_targets_results(
     }
 
     if count == 0 {
-        show_targets_intro(ui);
+        let custom_sources = custom_source_folders(&app.organizer.sources);
+        if !scanning && !has_scanned && !custom_sources.is_empty() {
+            ui.add_space(8.0);
+            render_selected_folders_showcase(ui, &custom_sources, &mut app.folder_showcase);
+        } else {
+            show_targets_intro(ui);
+        }
         return;
     }
     let visible_count = app

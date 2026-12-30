@@ -34,6 +34,49 @@ pub enum AnimationMode {
     Off,
 }
 
+/// Режим декоративной подсветки внешней рамки окна.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowBorderMode {
+    /// Плавная тёмно-багровая пульсация (по умолчанию).
+    #[default]
+    Pulse,
+    /// Бегающий по периметру светящийся сегмент.
+    Orbit,
+    /// Два противоположных бегающих сегмента.
+    DualOrbit,
+    /// Тактические угловые скобки.
+    Corners,
+    /// Спокойное ожидание и яркий пульс при активной фоновой работе.
+    ScannerEcho,
+    /// Статичная тонкая линия без анимации.
+    Off,
+}
+
+impl WindowBorderMode {
+    /// Все режимы в порядке отображения в селекторе.
+    pub const ALL: [Self; 6] = [
+        Self::Pulse,
+        Self::Orbit,
+        Self::DualOrbit,
+        Self::Corners,
+        Self::ScannerEcho,
+        Self::Off,
+    ];
+
+    /// Название режима для интерфейса.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pulse => "Пульсация",
+            Self::Orbit => "Бегающая полоска",
+            Self::DualOrbit => "Двойной импульс",
+            Self::Corners => "Тактические углы",
+            Self::ScannerEcho => "Эхо сканера",
+            Self::Off => "Выкл",
+        }
+    }
+}
+
 /// Режим поиска дубликатов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -143,6 +186,16 @@ fn default_sound_volume() -> f32 {
     crate::sound::DEFAULT_SOUND_VOLUME
 }
 
+/// Фоновая музыка включена по умолчанию при первом запуске.
+fn default_bg_music_enabled() -> bool {
+    true
+}
+
+/// Начальная громкость фоновой музыки — 100% (полная амплитуда WAV).
+fn default_bg_music_volume() -> u8 {
+    100
+}
+
 /// Скрытые и read-only пользовательские файлы включаются по умолчанию.
 fn default_include_hidden() -> bool {
     true
@@ -209,9 +262,25 @@ pub struct AppConfig {
     /// Громкость синтезированных эффектов в диапазоне `0.1..=1.0`.
     #[serde(default = "default_sound_volume")]
     pub sound_volume: f32,
+    /// Фоновая музыка: встроенный зацикленный WAV-трек.
+    #[serde(default = "default_bg_music_enabled")]
+    pub bg_music_enabled: bool,
+    /// Громкость фоновой музыки в процентах, `0..=100`.
+    #[serde(default = "default_bg_music_volume")]
+    pub bg_music_volume: u8,
     /// Искать скрытые файлы и папки (кроме корзины и системных каталогов).
     #[serde(default = "default_include_hidden")]
     pub include_hidden: bool,
+    /// Быстрый щадящий режим поиска дубликатов: точный размер + краевой
+    /// BLAKE3-отпечаток (64 КБ + 64 КБ), без полного чтения и dHash-анализа.
+    /// `false` — глубокий точный поиск. Старые `config.json` получают `false`.
+    #[serde(default)]
+    pub fast_scan_mode: bool,
+    /// Пользователь уже подтвердил предупреждение о сканировании скрытых и
+    /// защищённых от записи файлов. `false` у старых `config.json` включает
+    /// однократный показ предупреждения перед первым сканированием.
+    #[serde(default)]
+    pub hidden_files_notice_acknowledged: bool,
     /// Настройки вкладки «ФОТО» (отдельные цели, фильтры, режим и кэш в GUI).
     #[serde(default = "default_photo_config")]
     pub photo: TabConfig,
@@ -226,6 +295,10 @@ pub struct AppConfig {
     pub portable: bool,
     /// Декоративные анимации интерфейса.
     pub animations: AnimationMode,
+    /// Режим подсветки внешней рамки окна. Старые `config.json` получают
+    /// «Пульсация».
+    #[serde(default)]
+    pub window_border_mode: WindowBorderMode,
     /// Короткое затухающее дрожание рабочей области при смене вкладки.
     #[serde(default = "default_true")]
     pub screen_shake_enabled: bool,
@@ -239,6 +312,10 @@ pub struct AppConfig {
     /// Настройки вкладки «ОЧИСТКА МУСОРА»: возраст и исключения.
     #[serde(default)]
     pub system_cleanup: SystemCleanupConfig,
+    /// Масштаб интерфейса в процентах: `0` — «Авто (умный)», а явные
+    /// значения `90`, `100`, `110`, `120` задают точный ручной масштаб.
+    #[serde(default)]
+    pub ui_scale_percent: u16,
 }
 
 impl Default for AppConfig {
@@ -255,17 +332,23 @@ impl Default for AppConfig {
             sound_enabled: false,
             sound_tab_slash: false,
             sound_volume: crate::sound::DEFAULT_SOUND_VOLUME,
+            bg_music_enabled: default_bg_music_enabled(),
+            bg_music_volume: default_bg_music_volume(),
             include_hidden: true,
+            fast_scan_mode: false,
+            hidden_files_notice_acknowledged: false,
             photo: TabConfig::photo_defaults(),
             music: TabConfig::music_defaults(),
             documents: TabConfig::documents_defaults(),
             portable: false,
             animations: AnimationMode::Full,
+            window_border_mode: WindowBorderMode::Pulse,
             screen_shake_enabled: true,
             organizer: OrganizerConfig::default(),
             smart_organizer: SmartOrganizerConfig::default(),
             tools: ToolsConfig::default(),
             system_cleanup: SystemCleanupConfig::default(),
+            ui_scale_percent: 0,
         }
     }
 }
@@ -534,6 +617,7 @@ pub fn load() -> AppConfig {
     }
     config.portable = portable_mode();
     config.sound_volume = crate::sound::clamp_volume(config.sound_volume);
+    config.bg_music_volume = config.bg_music_volume.min(100);
     config
 }
 
@@ -793,6 +877,287 @@ pub fn path_display(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// Интеграция с контекстным меню Проводника Windows.
+///
+/// Все разделы создаются под `HKEY_CURRENT_USER`, поэтому права администратора
+/// не требуются. Используются только системные функции `advapi32.dll`, без
+/// дополнительных зависимостей.
+#[cfg(windows)]
+mod explorer_context_menu {
+    use std::env;
+    use std::ffi::c_void;
+    use std::ptr;
+
+    type Hkey = *mut c_void;
+
+    const KEY_READ: u32 = 0x20019;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    const MENU_TITLE: &str = "Проверить в VOID_CLEANER";
+    /// `(раздел реестра, подстановка пути)` для папки и для фона папки.
+    const MENU_KEYS: [(&str, &str); 2] = [
+        (r"Software\Classes\Directory\shell\VOID_CLEANER", "%1"),
+        (
+            r"Software\Classes\Directory\Background\shell\VOID_CLEANER",
+            "%V",
+        ),
+    ];
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegCreateKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *mut u16,
+            options: u32,
+            desired: u32,
+            security_attributes: *const c_void,
+            result: *mut Hkey,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: u32,
+            value_type: u32,
+            data: *const u8,
+            data_size: u32,
+        ) -> i32;
+        fn RegDeleteTreeW(hkey: Hkey, sub_key: *const u16) -> i32;
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            options: u32,
+            desired: u32,
+            result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_size: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+
+    fn hkcu() -> Hkey {
+        0x8000_0001usize as Hkey
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn set_string_value(key: Hkey, name: Option<&str>, value: &str) -> i32 {
+        let name_wide = name.map(wide);
+        let data = wide(value);
+        let name_ptr = name_wide.as_ref().map_or(ptr::null(), |text| text.as_ptr());
+        // SAFETY: `key` — корректный открытый HKEY, строки живут до конца
+        // вызова и завершаются нулём, размер передан в байтах.
+        unsafe {
+            RegSetValueExW(
+                key,
+                name_ptr,
+                0,
+                REG_SZ,
+                data.as_ptr().cast::<u8>(),
+                (data.len() * std::mem::size_of::<u16>()) as u32,
+            )
+        }
+    }
+
+    fn default_string_value(key: Hkey) -> Option<String> {
+        let mut value_type = 0u32;
+        let mut size = 0u32;
+        // SAFETY: запрашиваем только размер и тип значения (data = null).
+        let status = unsafe {
+            RegQueryValueExW(
+                key,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut value_type,
+                ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if status != ERROR_SUCCESS || value_type != REG_SZ || size == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+        let mut read_size = size;
+        // SAFETY: буфер достаточен для `size` байт, размер передаётся обратно.
+        let status = unsafe {
+            RegQueryValueExW(
+                key,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut value_type,
+                buffer.as_mut_ptr().cast::<u8>(),
+                &mut read_size,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let length = buffer
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(buffer.len());
+        Some(String::from_utf16_lossy(&buffer[..length]))
+    }
+
+    /// Удаляет оба пользовательских пункта меню; возвращает первую ошибку.
+    fn delete_all() -> Result<(), i32> {
+        let mut first_error: Option<i32> = None;
+        for (key_path, _) in MENU_KEYS {
+            let path = wide(key_path);
+            // SAFETY: указатель на нуль-терминированную строку валиден на время вызова.
+            let status = unsafe { RegDeleteTreeW(hkcu(), path.as_ptr()) };
+            if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND && first_error.is_none() {
+                first_error = Some(status);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn is_enabled() -> bool {
+        let Ok(executable) = env::current_exe() else {
+            return false;
+        };
+        let executable = executable.display().to_string();
+        for (key_path, placeholder) in MENU_KEYS {
+            let command_path = format!("{key_path}\\command");
+            let expected = format!("\"{executable}\" \"{placeholder}\"");
+            let path = wide(&command_path);
+            let mut key: Hkey = ptr::null_mut();
+            // SAFETY: путь валиден, `key` получает открытый дескриптор при успехе.
+            let status = unsafe { RegOpenKeyExW(hkcu(), path.as_ptr(), 0, KEY_READ, &mut key) };
+            if status != ERROR_SUCCESS {
+                return false;
+            }
+            let current = default_string_value(key);
+            // SAFETY: `key` был успешно открыт выше.
+            unsafe {
+                RegCloseKey(key);
+            }
+            if current.as_deref() != Some(expected.as_str()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn set_enabled(enabled: bool) -> Result<(), String> {
+        if !enabled {
+            return delete_all()
+                .map_err(|status| format!("не удалось удалить пункт меню (код {status})"));
+        }
+        let executable = env::current_exe()
+            .map(|path| path.display().to_string())
+            .map_err(|error| format!("не удалось определить путь к программе: {error}"))?;
+        let icon = format!("\"{executable}\",0");
+        for (key_path, placeholder) in MENU_KEYS {
+            let command_path = format!("{key_path}\\command");
+            let command = format!("\"{executable}\" \"{placeholder}\"");
+            let key_wide = wide(key_path);
+            let command_wide = wide(&command_path);
+            let mut key: Hkey = ptr::null_mut();
+            let mut command_key: Hkey = ptr::null_mut();
+            // SAFETY: передаём валидную строку и получаем открытый ключ.
+            let status = unsafe {
+                RegCreateKeyExW(
+                    hkcu(),
+                    key_wide.as_ptr(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    KEY_WRITE,
+                    ptr::null(),
+                    &mut key,
+                    ptr::null_mut(),
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return Err(format!(
+                    "не удалось открыть раздел реестра {key_path} (код {status})"
+                ));
+            }
+            let mut status = set_string_value(key, None, MENU_TITLE);
+            if status == ERROR_SUCCESS {
+                status = set_string_value(key, Some("Icon"), &icon);
+            }
+            if status == ERROR_SUCCESS {
+                // SAFETY: раздел команды создаётся внутри уже открытого ключа.
+                status = unsafe {
+                    RegCreateKeyExW(
+                        hkcu(),
+                        command_wide.as_ptr(),
+                        0,
+                        ptr::null_mut(),
+                        0,
+                        KEY_WRITE,
+                        ptr::null(),
+                        &mut command_key,
+                        ptr::null_mut(),
+                    )
+                };
+            }
+            if status == ERROR_SUCCESS {
+                status = set_string_value(command_key, None, &command);
+            }
+            // SAFETY: закрываем только реально открытые ключи.
+            unsafe {
+                if !command_key.is_null() {
+                    RegCloseKey(command_key);
+                }
+                if !key.is_null() {
+                    RegCloseKey(key);
+                }
+            }
+            if status != ERROR_SUCCESS {
+                // Откатываем частично созданные пункты, чтобы состояние было
+                // согласованным (либо оба пункта, либо ни одного).
+                let _ = delete_all();
+                return Err(format!(
+                    "не удалось записать пункт меню {key_path} (код {status})"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Включён ли пункт «Проверить в VOID_CLEANER» в контекстном меню Проводника.
+/// Состояние читается из реестра при каждом вызове, а не из конфигурации.
+#[cfg(windows)]
+pub fn is_explorer_context_menu_enabled() -> bool {
+    explorer_context_menu::is_enabled()
+}
+
+/// Включён ли пункт контекстного меню Проводника (вне Windows всегда `false`).
+#[cfg(not(windows))]
+pub fn is_explorer_context_menu_enabled() -> bool {
+    false
+}
+
+/// Добавляет или удаляет пользовательские ключи контекстного меню Проводника.
+#[cfg(windows)]
+pub fn set_explorer_context_menu_enabled(enabled: bool) -> Result<(), String> {
+    explorer_context_menu::set_enabled(enabled)
+}
+
+/// Вне Windows интеграция с Проводником недоступна.
+#[cfg(not(windows))]
+pub fn set_explorer_context_menu_enabled(_enabled: bool) -> Result<(), String> {
+    Err("интеграция с контекстным меню Проводника доступна только в Windows".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,6 +1205,41 @@ mod tests {
     }
 
     #[test]
+    fn fresh_configs_include_hidden_files_in_every_section() {
+        let config = AppConfig::default();
+        assert!(config.include_hidden, "видео и общие разделы");
+        assert!(config.photo.include_hidden, "фото");
+        assert!(config.music.include_hidden, "музыка");
+        assert!(config.documents.include_hidden, "документы");
+        assert!(!config.hidden_files_notice_acknowledged);
+
+        let minimal: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(minimal.include_hidden);
+        assert!(minimal.photo.include_hidden);
+        assert!(minimal.music.include_hidden);
+        assert!(minimal.documents.include_hidden);
+        assert!(!minimal.hidden_files_notice_acknowledged);
+
+        // Явно выключенный пользователем фильтр и уже данное согласие
+        // сохраняются при повторной загрузке.
+        let explicit: AppConfig = serde_json::from_str(
+            r#"{
+                "include_hidden": false,
+                "hidden_files_notice_acknowledged": true,
+                "photo": {"include_hidden": false},
+                "music": {"include_hidden": false},
+                "documents": {"include_hidden": false}
+            }"#,
+        )
+        .unwrap();
+        assert!(!explicit.include_hidden);
+        assert!(!explicit.photo.include_hidden);
+        assert!(!explicit.music.include_hidden);
+        assert!(!explicit.documents.include_hidden);
+        assert!(explicit.hidden_files_notice_acknowledged);
+    }
+
+    #[test]
     fn existing_explicit_size_thresholds_are_preserved() {
         let legacy = r#"{
             "min_size_mb": 50.0,
@@ -866,6 +1266,57 @@ mod tests {
         assert_eq!(restored.animations, AnimationMode::BackgroundOnly);
         assert!(restored.portable);
         assert!(restored.screen_shake_enabled);
+    }
+
+    #[test]
+    fn window_border_mode_defaults_to_pulse_and_roundtrips() {
+        assert_eq!(
+            AppConfig::default().window_border_mode,
+            WindowBorderMode::Pulse
+        );
+
+        // Старый config.json без поля получает режим по умолчанию.
+        let legacy: AppConfig = serde_json::from_str(r#"{"animations":"full"}"#).unwrap();
+        assert_eq!(legacy.window_border_mode, WindowBorderMode::Pulse);
+
+        for (mode, key) in [
+            (WindowBorderMode::Pulse, "pulse"),
+            (WindowBorderMode::Orbit, "orbit"),
+            (WindowBorderMode::DualOrbit, "dual_orbit"),
+            (WindowBorderMode::Corners, "corners"),
+            (WindowBorderMode::ScannerEcho, "scanner_echo"),
+            (WindowBorderMode::Off, "off"),
+        ] {
+            let config = AppConfig {
+                window_border_mode: mode,
+                ..AppConfig::default()
+            };
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(
+                saved.contains(&format!("\"window_border_mode\":\"{key}\"")),
+                "режим {mode:?} должен сохраняться как {key}"
+            );
+            let restored: AppConfig = serde_json::from_str(&saved).unwrap();
+            assert_eq!(restored.window_border_mode, mode);
+        }
+    }
+
+    #[test]
+    fn ui_scale_defaults_to_smart_auto_and_roundtrips() {
+        assert_eq!(AppConfig::default().ui_scale_percent, 0);
+
+        // Старые config.json без поля получают «Авто (умный)».
+        let legacy: AppConfig = serde_json::from_str(r#"{"animations":"full"}"#).unwrap();
+        assert_eq!(legacy.ui_scale_percent, 0);
+
+        // Явно выбранный ручной масштаб сохраняется без изменений.
+        let manual = AppConfig {
+            ui_scale_percent: 110,
+            ..AppConfig::default()
+        };
+        let restored: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&manual).unwrap()).unwrap();
+        assert_eq!(restored.ui_scale_percent, 110);
     }
 
     #[test]
@@ -921,6 +1372,29 @@ mod tests {
         assert!(restored.sound_enabled);
         assert!(restored.sound_tab_slash);
         assert!((restored.sound_volume - 0.75).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn background_music_defaults_to_on_100_percent_and_roundtrips() {
+        let defaults = AppConfig::default();
+        assert!(defaults.bg_music_enabled);
+        assert_eq!(defaults.bg_music_volume, 100);
+
+        // Старые config.json без полей фоновой музыки получают новые дефолты.
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.bg_music_enabled);
+        assert_eq!(legacy.bg_music_volume, 100);
+
+        // Явно выключенная музыка и громкость сохраняются без изменений.
+        let muted = AppConfig {
+            bg_music_enabled: false,
+            bg_music_volume: 0,
+            ..AppConfig::default()
+        };
+        let restored: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&muted).unwrap()).unwrap();
+        assert!(!restored.bg_music_enabled);
+        assert_eq!(restored.bg_music_volume, 0);
     }
 
     #[test]

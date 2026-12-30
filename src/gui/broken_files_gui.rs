@@ -730,7 +730,6 @@ fn cancel_current(app: &mut VideoDupesApp, ctx: &egui::Context) {
 pub(super) fn show_broken_files_workspace(app: &mut VideoDupesApp, ctx: &egui::Context) {
     let mut actions = BrokenUiActions::default();
     let drives = app.drives.clone();
-    let animated = app.config.animations != AnimationMode::Off;
 
     // Левая панель — та же геометрия, что у «УБОРКИ ХВОСТОВ» и «ОЧИСТКИ МУСОРА».
     egui::SidePanel::left("vd_broken_settings_panel")
@@ -950,11 +949,14 @@ pub(super) fn show_broken_files_workspace(app: &mut VideoDupesApp, ctx: &egui::C
             ui.add_space(8.0);
             draw_hrule(ui);
             ui.add_space(10.0);
-            show_main(ui, &mut app.broken_files, &mut actions);
+            show_main(
+                ui,
+                &mut app.broken_files,
+                &mut app.folder_showcase,
+                &mut actions,
+            );
             if app.broken_files.is_busy() {
                 ctx.request_repaint_after(Duration::from_millis(100));
-            } else if animated {
-                ctx.request_repaint_after(Duration::from_millis(40));
             }
         });
 
@@ -962,7 +964,7 @@ pub(super) fn show_broken_files_workspace(app: &mut VideoDupesApp, ctx: &egui::C
         app.broken_files.inspected = Some(index);
     }
     if actions.start_scan {
-        start_scan(app, ctx);
+        app.request_scan(ctx, start_scan);
     }
     if actions.cancel {
         cancel_current(app, ctx);
@@ -1441,7 +1443,12 @@ fn show_sidebar_sections(
     });
 }
 
-fn show_main(ui: &mut Ui, state: &mut BrokenFilesState, actions: &mut BrokenUiActions) {
+fn show_main(
+    ui: &mut Ui,
+    state: &mut BrokenFilesState,
+    folder_showcase: &mut FolderShowcaseState,
+    actions: &mut BrokenUiActions,
+) {
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     // Нижняя полоса резервируется ДО таблицы, чтобы результаты всегда
     // получали оставшуюся высоту и не сворачивались в пустую область.
@@ -1468,7 +1475,7 @@ fn show_main(ui: &mut Ui, state: &mut BrokenFilesState, actions: &mut BrokenUiAc
         ui.add_space(8.0);
     }
     let table_h = ui.available_height().max(220.0);
-    show_results_area(ui, state, table_h, actions);
+    show_results_area(ui, state, folder_showcase, table_h, actions);
 }
 
 const CATEGORY_FILTERS: [BrokenFilter; 6] = [
@@ -1954,6 +1961,7 @@ fn reason_badge(ui: &mut Ui, entry: &BrokenFileEntry, max_width: f32) {
 fn show_results_area(
     ui: &mut Ui,
     state: &mut BrokenFilesState,
+    folder_showcase: &mut FolderShowcaseState,
     table_h: f32,
     actions: &mut BrokenUiActions,
 ) {
@@ -1962,7 +1970,7 @@ fn show_results_area(
         return;
     }
     if state.entries.is_empty() {
-        show_empty_state(ui, state, table_h);
+        show_empty_state(ui, state, folder_showcase, table_h);
         return;
     }
     let search = state.search.trim().to_ascii_lowercase();
@@ -2570,8 +2578,21 @@ fn show_result_row(
     let _ = row;
 }
 
-fn show_empty_state(ui: &mut Ui, state: &BrokenFilesState, table_h: f32) {
+fn show_empty_state(
+    ui: &mut Ui,
+    state: &BrokenFilesState,
+    folder_showcase: &mut FolderShowcaseState,
+    table_h: f32,
+) {
     let has_scanned = state.scan_outcome.is_some();
+    if !has_scanned {
+        let custom_folders = custom_source_folders(&state.roots);
+        if !custom_folders.is_empty() {
+            ui.add_space(8.0);
+            render_selected_folders_showcase(ui, &custom_folders, folder_showcase);
+            return;
+        }
+    }
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, CARD_BORDER))
