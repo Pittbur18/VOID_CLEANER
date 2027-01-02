@@ -3766,12 +3766,26 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
 
+    /// База для тестовых деревьев. На GitHub Actions Windows `%TEMP%` —
+    /// это `...\AppData\Local\Temp`, то есть защищённый `AppData`-корень.
+    /// В таком случае используем подпапку `target` рабочего дерева: она
+    /// находится вне профиля пользователя и не попадает под dev-root guard.
+    fn test_base() -> PathBuf {
+        let system_temp = std::env::temp_dir();
+        if is_protected_dev_root(&system_temp) {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("vd_test_tmp")
+        } else {
+            system_temp
+        }
+    }
+
     fn temp_tree(tag: &str) -> PathBuf {
         let stamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |value| value.as_nanos());
-        let root =
-            std::env::temp_dir().join(format!("vd_dev_{tag}_{}_{}", std::process::id(), stamp));
+        let root = test_base().join(format!("vd_dev_{tag}_{}_{}", std::process::id(), stamp));
         fs::create_dir_all(&root).expect("create temp tree");
         root
     }

@@ -1848,8 +1848,16 @@ mod tests {
         assert!(crate::system::cached_entry_attributes(&readonly).readonly);
 
         let journal = root.join("undo_journal.json");
+        // Тестовый корень может лежать внутри %TEMP%, а на GitHub Actions
+        // %TEMP% — это ...\AppData\Local\Temp: production помечает такие
+        // файлы как AppData и не отмечает их автоматически. Для проверки
+        // именно карантина скрытых/read-only файлов выбираем их явно.
+        let mut entries = outcome.entries.clone();
+        for entry in &mut entries {
+            entry.selected = true;
+        }
         let moved = move_selected_to_quarantine_at(
-            &outcome.entries,
+            &entries,
             "_VOID_BROKEN_FILES",
             &journal,
             Some(&root),
