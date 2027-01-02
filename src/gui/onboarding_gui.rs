@@ -2,20 +2,19 @@
 //! окна «⚙ НАСТРОЙКИ», и встроенное руководство пользователя.
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Order, Rect, RichText,
-    Sense, Stroke, Ui, pos2, vec2,
+    Align, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Order, Pos2, Rect, RichText,
+    Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
 
 use super::{
-    ACCENT, BG, CARD, CARD_BORDER, MUTED, TEXT, WHITE, cut_button, cut_button_full, draw_hrule,
-    outline_button, settings_section_heading,
+    ACCENT, BG, CARD, CARD_BORDER, MUTED, RIGHT_INSPECTOR_WIDTH, TEXT, WHITE, cut_button,
+    cut_button_full, draw_hrule, outline_button, settings_section_heading,
 };
 
 /// Фирменный красный цвет подсказок: `#ff4757`.
 const ONBOARDING_RED: Color32 = Color32::from_rgb(0xff, 0x47, 0x57);
 const CARD_WIDTH: f32 = 420.0;
-const HEADER_HEIGHT: f32 = 74.0;
-const BOTTOM_BAR_HEIGHT: f32 = 68.0;
+const CARD_MARGIN: f32 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -24,7 +23,15 @@ pub enum SettingsTab {
     Help,
 }
 
-/// Рантайм-состояние подсказок: текущий шаг 0..4 и признак открытого оверлея.
+/// Раздел, который тур должен показать на текущем шаге.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TourPage {
+    Duplicates,
+    System,
+    Sort,
+}
+
+/// Рантайм-состояние подсказок: текущий шаг и признак открытого оверлея.
 /// Никогда не сериализуется: подсказки открываются только вручную.
 #[derive(Debug, Default)]
 pub struct OnboardingState {
@@ -33,7 +40,7 @@ pub struct OnboardingState {
 }
 
 impl OnboardingState {
-    /// Открывает оверлей заново с первого шага (1/5).
+    /// Открывает оверлей заново с первого шага (1/7).
     pub fn start(&mut self) {
         self.step = 0;
         self.active = true;
@@ -41,6 +48,16 @@ impl OnboardingState {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Раздел, который интерфейс должен показать, чтобы подсвеченная зона
+    /// была настоящей зоной текущего экрана, а не пустым местом.
+    pub fn requested_page(&self) -> TourPage {
+        match self.current() {
+            4 => TourPage::System,
+            5 => TourPage::Sort,
+            _ => TourPage::Duplicates,
+        }
     }
 
     fn finish(&mut self) {
@@ -53,13 +70,45 @@ impl OnboardingState {
     }
 }
 
+/// Прямоугольники реальных зон интерфейса, снятые в текущем кадре.
+///
+/// Главные вкладки, полоса подвкладок и правый кластер шапки приходят
+/// напрямую из `egui` (`Rect` реальных виджетов). Боковые панели, центр и
+/// нижняя полоса собираются в `gui.rs` из точных размеров раскладки.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OnboardingZones {
+    pub main_tabs_rect: Option<Rect>,
+    pub left_sidebar_rect: Option<Rect>,
+    pub subtabs_rect: Option<Rect>,
+    pub center_workspace_rect: Option<Rect>,
+    pub right_inspector_rect: Option<Rect>,
+    pub bottom_action_bar_rect: Option<Rect>,
+    pub header_tools_rect: Option<Rect>,
+}
+
+impl OnboardingZones {
+    /// Прямоугольник, который подсвечивает конкретный шаг.
+    fn for_spotlight(&self, spotlight: Spotlight) -> Option<Rect> {
+        match spotlight {
+            Spotlight::MainTabs => self.main_tabs_rect,
+            Spotlight::Sidebar => self.left_sidebar_rect,
+            Spotlight::Subtabs => self.subtabs_rect,
+            Spotlight::Inspector => self.right_inspector_rect,
+            Spotlight::SystemWorkspace | Spotlight::SortWorkspace => self.center_workspace_rect,
+            Spotlight::BottomBar => self.bottom_action_bar_rect,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Spotlight {
-    Sources,
-    Modes,
-    Launch,
-    Groups,
-    Cleanup,
+    MainTabs,
+    Sidebar,
+    Subtabs,
+    Inspector,
+    SystemWorkspace,
+    SortWorkspace,
+    BottomBar,
 }
 
 #[derive(Clone, Copy)]
@@ -69,85 +118,175 @@ struct Step {
     spotlight: Spotlight,
 }
 
-const STEPS: [Step; 5] = [
+const STEPS: [Step; 7] = [
     Step {
-        title: "Источники сканирования",
-        text: "Выберите диски или добавьте конкретные папки, которые нужно проверить. \
-               Программа сканирует только отмеченные источники.",
-        spotlight: Spotlight::Sources,
+        title: "Главные разделы программы",
+        text: "Три рабочих пространства: «Поиск дубликатов файлов», «Очистка системы» и \
+               «Сортировка». Тур сам откроет нужный раздел, чтобы показать его в работе.",
+        spotlight: Spotlight::MainTabs,
     },
     Step {
-        title: "Режимы работы",
-        text: "Переключайтесь между поиском дубликатов (Видео, Фото, Музыка, Документы), \
-               очисткой системы и умной сортировкой файлов.",
-        spotlight: Spotlight::Modes,
+        title: "Режим поиска и выбор источников",
+        text: "Слева выберите «Глубокий» или «Быстрый» режим, отметьте диски и папки. \
+               Папку можно просто перетащить в окно — она сразу попадёт в источники.",
+        spotlight: Spotlight::Sidebar,
     },
     Step {
-        title: "Запуск проверки",
-        text: "Нажмите „Запустить сканирование“, чтобы найти дубликаты. \
-               Сам поиск полностью безопасен и ничего не удаляет.",
-        spotlight: Spotlight::Launch,
+        title: "Поиск дубликатов: Видео, Фото, Музыка, Документы",
+        text: "Вкладки находят точные копии по BLAKE3 и похожие файлы через dHash. \
+               Лучшая копия автоматически защищена замком и не попадёт под удаление.",
+        spotlight: Spotlight::Subtabs,
     },
     Step {
-        title: "Проверка и автовыбор",
-        text: "В найденных группах оригинал автоматически защищён от удаления, а лишние копии \
-               отмечены. Вы всегда можете изменить выбор вручную.",
-        spotlight: Spotlight::Groups,
+        title: "Инспектор, Сравнение 1:1 и Проводник",
+        text: "Справа — превью и метаданные выбранного файла. Откройте «Сравнение 1:1», \
+               чтобы сопоставить копии, или покажите файл в Проводнике с подсветкой.",
+        spotlight: Spotlight::Inspector,
     },
     Step {
-        title: "Безопасное удаление / Сортировка",
-        text: "Все удаляемые файлы отправляются в Корзину Windows, а действия сортировки можно \
-               отменить в один клик через журнал отката.",
-        spotlight: Spotlight::Cleanup,
+        title: "Очистка системы: пять инструментов",
+        text: "«Уборка хвостов», «Битые файлы», «Анализ места», «Очистка мусора» и \
+               безопасный карантин для «Призраков AppData». Системные каталоги защищены.",
+        spotlight: Spotlight::SystemWorkspace,
+    },
+    Step {
+        title: "Сортировка и Пакетный ренеймер",
+        text: "«По целевым папкам» переносит файлы по вашим правилам, «Умная раскладка» — \
+               по типу, дате и тегам. В «Пакетном ренеймере» — живой предпросмотр «Было → Стало».",
+        spotlight: Spotlight::SortWorkspace,
+    },
+    Step {
+        title: "Безопасность, Корзина и откат Undo",
+        text: "Удаление идёт в Корзину Windows (FOF_ALLOWUNDO). Карантин и сортировка \
+               отменяются одной кнопкой Undo, а история операций — в «Настройках → Журнал операций».",
+        spotlight: Spotlight::BottomBar,
     },
 ];
 
-fn spotlight_rect(screen: Rect, spotlight: Spotlight) -> Rect {
-    let w = screen.width();
-    let h = screen.height();
-    let (x0, y0, x1, y1) = match spotlight {
-        Spotlight::Sources => (0.0, HEADER_HEIGHT, 350.0_f32.min(w), h),
-        Spotlight::Modes => (
-            260.0_f32.min(w),
-            6.0,
-            (w - 340.0).max(560.0).min(w),
-            (HEADER_HEIGHT - 6.0).min(h),
-        ),
-        Spotlight::Launch => (
-            350.0_f32.min(w),
-            (h - BOTTOM_BAR_HEIGHT).max(0.0),
-            (w - 520.0).max(720.0).min(w),
-            h,
-        ),
-        Spotlight::Groups => (
-            350.0_f32.min(w),
-            HEADER_HEIGHT + 2.0,
-            (w - 520.0).max(520.0).min(w),
-            (h - BOTTOM_BAR_HEIGHT - 2.0).max(HEADER_HEIGHT + 2.0),
-        ),
-        Spotlight::Cleanup => (
-            (w - 540.0).max(350.0).min(w),
-            (h - 330.0).max(HEADER_HEIGHT).min(h),
-            w,
-            h,
-        ),
+/// Сторона, с которой карточка ставится относительно подсвеченной зоны.
+#[derive(Clone, Copy)]
+enum CardSide {
+    Below,
+    Above,
+    Right,
+    Left,
+    RightStrip,
+}
+
+fn card_side(spotlight: Spotlight) -> CardSide {
+    match spotlight {
+        Spotlight::MainTabs | Spotlight::Subtabs => CardSide::Below,
+        Spotlight::Sidebar => CardSide::Right,
+        Spotlight::Inspector => CardSide::Left,
+        Spotlight::SystemWorkspace | Spotlight::SortWorkspace => CardSide::RightStrip,
+        Spotlight::BottomBar => CardSide::Above,
+    }
+}
+
+fn card_width(spotlight: Spotlight, screen_width: f32) -> f32 {
+    let preferred = match spotlight {
+        // Для шагов с центром слева/справа остаётся только узкая свободная
+        // полоса инспектора — карточка сужается, чтобы не накрыть подсветку.
+        Spotlight::SystemWorkspace | Spotlight::SortWorkspace => RIGHT_INSPECTOR_WIDTH - 32.0,
+        _ => CARD_WIDTH,
     };
-    Rect::from_min_max(
-        pos2(screen.left() + x0.min(x1), screen.top() + y0.min(y1)),
-        pos2(screen.left() + x0.max(x1), screen.top() + y0.max(y1)),
-    )
+    preferred.min((screen_width - 2.0 * CARD_MARGIN).max(220.0))
+}
+
+/// Высота карточки по реальным метрикам шрифта плюс запас на отступы.
+fn card_size(ctx: &egui::Context, step: &Step, width: f32) -> Vec2 {
+    let wrap = (width - 32.0).max(120.0);
+    let title_height = ctx.fonts(|fonts| {
+        fonts
+            .layout(
+                step.title.to_owned(),
+                FontId::proportional(17.0),
+                WHITE,
+                wrap,
+            )
+            .size()
+            .y
+    });
+    let text_height = ctx.fonts(|fonts| {
+        fonts
+            .layout(step.text.to_owned(), FontId::proportional(12.5), TEXT, wrap)
+            .size()
+            .y
+    });
+    // 32 — внутренние поля, 18 — шапка, 3 — индикатор, 40 — кнопки,
+    // 30 — явные add_space, 48 — запас на вертикальные item_spacing.
+    let height = 32.0 + 18.0 + 3.0 + 40.0 + 30.0 + 48.0 + title_height + text_height;
+    vec2(width, height)
+}
+
+fn raw_card_pos(screen: Rect, highlight: Rect, size: Vec2, side: CardSide, gap: f32) -> Pos2 {
+    match side {
+        CardSide::Below => pos2(
+            highlight.center().x - size.x / 2.0,
+            highlight.bottom() + gap,
+        ),
+        CardSide::Above => pos2(
+            highlight.center().x - size.x / 2.0,
+            highlight.top() - gap - size.y,
+        ),
+        CardSide::Right => pos2(highlight.right() + gap, highlight.center().y - size.y / 2.0),
+        CardSide::Left => pos2(
+            highlight.left() - gap - size.x,
+            highlight.center().y - size.y / 2.0,
+        ),
+        CardSide::RightStrip => pos2(
+            screen.right() - CARD_MARGIN - size.x,
+            highlight.center().y - size.y / 2.0,
+        ),
+    }
+}
+
+fn clamp_card_pos(screen: Rect, pos: Pos2, size: Vec2, margin: f32) -> Pos2 {
+    let min_x = screen.left() + margin;
+    let max_x = (screen.right() - margin - size.x).max(min_x);
+    let min_y = screen.top() + margin;
+    let max_y = (screen.bottom() - margin - size.y).max(min_y);
+    pos2(pos.x.clamp(min_x, max_x), pos.y.clamp(min_y, max_y))
+}
+
+/// Подбирает положение карточки в свободной зоне окна. Если выбранная
+/// сторона после прижима к краям пересекает подсветку, пробуются остальные.
+fn place_card(screen: Rect, highlight: Rect, size: Vec2, side: CardSide) -> Pos2 {
+    let gap = 18.0;
+    let candidates = [
+        side,
+        CardSide::Below,
+        CardSide::Above,
+        CardSide::Right,
+        CardSide::Left,
+        CardSide::RightStrip,
+    ];
+    let mut fallback = None;
+    for candidate in candidates {
+        let raw = raw_card_pos(screen, highlight, size, candidate, gap);
+        let clamped = clamp_card_pos(screen, raw, size, CARD_MARGIN);
+        let rect = Rect::from_min_size(clamped, size);
+        if !rect.intersects(highlight) {
+            return clamped;
+        }
+        fallback.get_or_insert(clamped);
+    }
+    fallback.unwrap_or_else(|| clamp_card_pos(screen, screen.min, size, CARD_MARGIN))
 }
 
 /// Показывает текущую карточку-подсказку, пока состояние активно. По «Готово»
 /// или «Пропустить» оверлей закрывается; в конфиг ничего не записывается.
-pub fn show_onboarding(ctx: &egui::Context, state: &mut OnboardingState) {
+pub fn show_onboarding(ctx: &egui::Context, state: &mut OnboardingState, zones: &OnboardingZones) {
     let screen = ctx.screen_rect();
     if screen.width() < 2.0 || screen.height() < 2.0 {
         return;
     }
     let index = state.current();
     let step = STEPS[index];
-    let highlight = spotlight_rect(screen, step.spotlight);
+    let highlight = zones
+        .for_spotlight(step.spotlight)
+        .map(|rect| rect.intersect(screen))
+        .filter(|rect| rect.is_positive());
     let dim = Color32::from_black_alpha(155);
 
     // Затемнение всего окна, кроме подсвеченной области, и красная рамка.
@@ -157,8 +296,7 @@ pub fn show_onboarding(ctx: &egui::Context, state: &mut OnboardingState) {
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (full, _response) = ui.allocate_exact_size(screen.size(), Sense::click());
-            let visible = highlight.intersect(full);
-            if visible.is_positive() {
+            if let Some(visible) = highlight {
                 let painter = ui.painter();
                 painter.rect_filled(
                     Rect::from_min_max(full.min, pos2(full.right(), visible.top())),
@@ -186,29 +324,41 @@ pub fn show_onboarding(ctx: &egui::Context, state: &mut OnboardingState) {
                     CornerRadius::ZERO,
                     dim,
                 );
+                // Рамка рисуется внутри экрана и внутри своей геометрии,
+                // поэтому не обрезается у краёв окна.
+                let outline = visible.expand(3.0).intersect(screen);
                 painter.rect_stroke(
-                    visible.expand(5.0),
+                    outline,
                     CornerRadius::same(6),
                     Stroke::new(2.0_f32, ONBOARDING_RED),
-                    egui::StrokeKind::Outside,
+                    egui::StrokeKind::Inside,
                 );
             } else {
                 ui.painter().rect_filled(full, CornerRadius::ZERO, dim);
             }
         });
 
-    let (align, offset) = match step.spotlight {
-        Spotlight::Sources => (Align2::LEFT_CENTER, vec2(378.0, 0.0)),
-        Spotlight::Modes => (Align2::CENTER_TOP, vec2(0.0, 96.0)),
-        Spotlight::Launch => (Align2::CENTER_BOTTOM, vec2(0.0, -92.0)),
-        Spotlight::Groups => (Align2::CENTER_BOTTOM, vec2(0.0, -112.0)),
-        Spotlight::Cleanup => (Align2::RIGHT_BOTTOM, vec2(-24.0, -24.0)),
+    let width = card_width(step.spotlight, screen.width());
+    let size = card_size(ctx, &step, width);
+    let pos = match highlight {
+        Some(rect) => place_card(screen, rect, size, card_side(step.spotlight)),
+        None => clamp_card_pos(
+            screen,
+            pos2(
+                screen.center().x - size.x / 2.0,
+                screen.center().y - size.y / 2.0,
+            ),
+            size,
+            CARD_MARGIN,
+        ),
     };
+
     let mut advance = false;
     let mut skip = false;
     let _ = egui::Area::new(Id::new("vd_onboarding_card"))
         .order(Order::Tooltip)
-        .anchor(align, offset)
+        .fixed_pos(pos)
+        .constrain_to(screen.shrink(CARD_MARGIN))
         .show(ctx, |ui| {
             Frame::new()
                 .fill(CARD)
@@ -216,7 +366,7 @@ pub fn show_onboarding(ctx: &egui::Context, state: &mut OnboardingState) {
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
-                    ui.set_width(CARD_WIDTH);
+                    ui.set_width((width - 32.0).max(120.0));
                     ui.horizontal(|ui| {
                         let (marker, _) = ui.allocate_exact_size(vec2(6.0, 18.0), Sense::hover());
                         ui.painter()
@@ -232,7 +382,12 @@ pub fn show_onboarding(ctx: &egui::Context, state: &mut OnboardingState) {
                         });
                     });
                     ui.add_space(6.0);
-                    ui.label(RichText::new(step.title).size(17.0).color(WHITE).strong());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(step.title).size(17.0).color(WHITE).strong(),
+                        )
+                        .wrap(),
+                    );
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(RichText::new(step.text).size(12.5).color(TEXT)).wrap(),
@@ -348,7 +503,7 @@ fn help_card(ui: &mut Ui, title: &str, body: &str) {
 }
 
 /// Вкладка «📖 Справка и руководство». Возвращает `true`, если нажата кнопка
-/// повтора интерактивных подсказок.
+/// запуска интерактивного тура.
 pub fn show_help(ui: &mut Ui) -> bool {
     let mut replay = false;
     ui.label(
@@ -358,14 +513,14 @@ pub fn show_help(ui: &mut Ui) -> bool {
             .strong(),
     );
     ui.label(
-        RichText::new("Основные действия, механизм работы и преимущества VOID_CLEANER")
+        RichText::new("Три раздела программы, безопасность и откат операций — коротко о главном")
             .size(10.5)
             .color(MUTED),
     );
     ui.add_space(6.0);
     if cut_button_full(
         ui,
-        "🎓 Запустить интерактивные подсказки по интерфейсу",
+        "🎓 ЗАПУСТИТЬ ИНТЕРАКТИВНЫЙ ТУР (7 ШАГОВ)",
         ACCENT,
         WHITE,
         true,
@@ -375,80 +530,56 @@ pub fn show_help(ui: &mut Ui) -> bool {
     {
         replay = true;
     }
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Тур проведёт по всем разделам и сам откроет нужную вкладку на каждом шаге.")
+            .size(10.5)
+            .color(MUTED),
+    );
     ui.add_space(8.0);
     draw_hrule(ui);
     ui.add_space(8.0);
-    egui::ScrollArea::vertical()
-        .id_salt("vd_help_scroll")
-        .auto_shrink([false, true])
-        .max_height(340.0)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            settings_section_heading(ui, "01", "ОСНОВНЫЕ ДЕЙСТВИЯ — КАК ПОЛЬЗОВАТЬСЯ");
-            ui.add_space(6.0);
-            help_card(
-                ui,
-                "Поиск дубликатов",
-                "Вкладки «Видео», «Фото», «Музыка» и «Документы» находят точные копии по \
-                 содержимому, а для фото и видео доступен поиск визуально похожих файлов. \
-                 Отметьте источники слева, выберите режим сверху и нажмите «Запустить сканирование».",
-            );
-            help_card(
-                ui,
-                "Очистка системы",
-                "Раздел «Очистка системы» находит временные файлы и кэши, «Анализ места» показывает, \
-                 что занимает место на диске, а «Уборка хвостов» помогает убрать пустые папки, \
-                 файлы нулевого размера и битые ярлыки. Операции идут по безопасным белым спискам.",
-            );
-            help_card(
-                ui,
-                "Сортировка",
-                "«Умная раскладка» автоматически распределяет файлы по категориям: фото — по дате, \
-                 музыка — по исполнителю и альбому, документы — по типу. «По целевым папкам» переносит \
-                 файлы в ваши папки с морфологическим подбором по ключевым словам и синонимам. \
-                 Перед переносом показывается предпросмотр.",
-            );
-            help_card(
-                ui,
-                "Горячие клавиши",
-                "Tab / Shift+Tab — переход по элементам; Пробел — переключить чекбокс или нажать \
-                 кнопку в фокусе; ← / → или ↑ / ↓ — изменить значение слайдера; Esc — закрыть \
-                 модальное окно настроек или ревью. Колесо мыши прокручивает списки и руководство.",
-            );
-            help_card(
-                ui,
-                "Отмена действий (Undo)",
-                "До подтверждения удаления закройте окно ревью — файлы останутся на месте. После \
-                 удаления файлы можно восстановить из Корзины Windows. Переносы сортировки отменяются \
-                 кнопками «↩ ОТМЕНИТЬ ПОСЛЕДНИЙ ПЕРЕНОС» и «↩ ОТМЕНИТЬ ПОСЛЕДНЮЮ СОРТИРОВКУ (UNDO)»: \
-                 журнал отката хранится в JSON.",
-            );
-            settings_section_heading(ui, "02", "МЕХАНИЗМ РАБОТЫ И ПРЕИМУЩЕСТВА ПРОГРАММЫ");
-            ui.add_space(6.0);
-            help_card(
-                ui,
-                "Многоступенчатый конвейер сравнения",
-                "Фильтр размера → быстрый префиксный хеш → полный криптографический BLAKE3. \
-                 Для медиа дополнительно применяется перцептивный dHash (фото и кадры видео). \
-                 До полного чтения доходят только реальные кандидаты, поэтому диск не нагружается \
-                 лишней работой, а результаты кэшируются.",
-            );
-            help_card(
-                ui,
-                "100% портативность",
-                "Один .exe: программа не требует установки и не засоряет реестр Windows. Для переноса \
-                 на другой ПК включите портативный режим в этом окне — config.json и кэш будут лежать \
-                 рядом с программой (маркер portable.flag).",
-            );
-            help_card(
-                ui,
-                "Максимальная безопасность данных",
-                "Удаление по умолчанию выполняется только в Корзину Windows; последняя копия в группе \
-                 защищена, а перед операцией файлы повторно проверяются. Журнал отката сортировки \
-                 хранится в JSON. Системные папки и жёсткие ссылки защищены; безвозвратное удаление — \
-                 только при явном выборе.",
-            );
-        });
+    settings_section_heading(ui, "01", "ТРИ ОСНОВНЫХ РАЗДЕЛА");
+    ui.add_space(6.0);
+    help_card(
+        ui,
+        "Поиск дубликатов файлов — Видео, Фото, Музыка, Документы",
+        "Точные копии по BLAKE3 и похожие файлы через dHash. Лучшая копия в группе защищена \
+         замком, а превью, «Сравнение 1:1» и показ файла в Проводнике — в инспекторе справа.",
+    );
+    help_card(
+        ui,
+        "Очистка системы — пять инструментов",
+        "«Уборка хвостов», «Битые файлы», «Анализ места», «Очистка мусора» и «Призраки AppData». \
+         Системные каталоги исключены, а находки AppData сначала попадают в карантин.",
+    );
+    help_card(
+        ui,
+        "Сортировка — порядок без ручной раскладки",
+        "«По целевым папкам» переносит файлы по вашим правилам, «Умная раскладка» — по типу, \
+         дате и тегам, «Пакетный ренеймер» показывает живой предпросмотр «Было → Стало».",
+    );
+    ui.add_space(6.0);
+    settings_section_heading(ui, "02", "БЕЗОПАСНОСТЬ И ОТКАТ");
+    ui.add_space(6.0);
+    help_card(
+        ui,
+        "Корзина Windows — по умолчанию",
+        "Удаление выполняется только в Корзину Windows (FOF_ALLOWUNDO), без безвозвратного \
+         стирания. Последняя копия в группе защищена, а перед операцией файлы проверяются повторно.",
+    );
+    help_card(
+        ui,
+        "Карантин и Undo в один клик",
+        "Битые файлы и «Призраки AppData» перемещаются в карантин, а сортировка и карантин \
+         отменяются штатными кнопками Undo. Журнал отката хранится в JSON.",
+    );
+    help_card(
+        ui,
+        "Полная история операций",
+        "Каждое действие попадает в «Настройки → Журнал операций»: дата, раздел, количество и \
+         объём. Там же — общий счётчик освобождённого места.",
+    );
     replay
 }
 
@@ -457,34 +588,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn five_onboarding_steps_have_titles_and_texts() {
-        assert_eq!(STEPS.len(), 5);
+    fn seven_onboarding_steps_have_titles_and_texts() {
+        assert_eq!(STEPS.len(), 7);
         for (index, step) in STEPS.iter().enumerate() {
             assert!(!step.title.is_empty(), "step {index} title");
             assert!(step.text.len() > 40, "step {index} text");
         }
-        assert_eq!(STEPS[0].title, "Источники сканирования");
-        assert_eq!(STEPS[4].title, "Безопасное удаление / Сортировка");
+        assert_eq!(STEPS[0].title, "Главные разделы программы");
+        assert_eq!(STEPS[3].title, "Инспектор, Сравнение 1:1 и Проводник");
+        assert_eq!(STEPS[6].title, "Безопасность, Корзина и откат Undo");
     }
 
     #[test]
     fn onboarding_state_is_runtime_only_and_starts_from_first_step() {
         let mut state = OnboardingState::default();
         assert!(!state.is_active());
-        state.step = 4;
+        state.step = 6;
         state.start();
         assert!(state.is_active());
         assert_eq!(state.step, 0);
         assert_eq!(state.current(), 0);
 
-        state.step = 4;
+        state.step = 6;
         state.finish();
         assert!(!state.is_active());
         assert_eq!(state.step, 0);
 
-        // Повторный ручной запуск снова открывает подсказки с шага 1/5.
+        // Повторный ручной запуск снова открывает подсказки с шага 1/7.
         state.start();
         assert!(state.is_active());
         assert_eq!(state.current(), 0);
+    }
+
+    #[test]
+    fn tour_requests_the_section_shown_on_each_step() {
+        let mut state = OnboardingState::default();
+        state.start();
+        for step in 0..STEPS.len() {
+            state.step = step;
+            let expected = match step {
+                4 => TourPage::System,
+                5 => TourPage::Sort,
+                _ => TourPage::Duplicates,
+            };
+            assert_eq!(state.requested_page(), expected, "step {step}");
+        }
     }
 }

@@ -481,6 +481,7 @@ fn collect_candidates(
             .and_then(|value| value.to_str())
             .map(str::to_ascii_lowercase);
         if options.candidate(extension.as_deref()) {
+            crate::system::remember_entry_attributes(root);
             candidates.push((root.to_path_buf(), metadata.len()));
             telemetry.record_candidate();
         }
@@ -511,6 +512,7 @@ fn collect_candidates(
             continue;
         };
         let path = entry.path();
+        crate::system::remember_entry_attributes(&path);
         let Ok(file_type) = entry.file_type() else {
             outcome.errors += 1;
             continue;
@@ -543,6 +545,7 @@ fn collect_candidates(
             }
             match entry.metadata() {
                 Ok(metadata) if metadata.is_file() => {
+                    crate::system::remember_entry_attributes(&path);
                     candidates.push((path, metadata.len()));
                     telemetry.record_candidate();
                 }
@@ -1806,6 +1809,59 @@ mod tests {
         assert_eq!(moved.moved, 0);
         assert!(entry_source.is_file());
         assert!(!has_quarantine_undo(&journal));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_and_readonly_broken_files_are_scanned_and_quarantined() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+        fn set_attributes(path: &Path, attributes: u32) {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: строка завершается NUL и живёт на время вызова.
+            let ok = unsafe { SetFileAttributesW(wide.as_ptr(), attributes) };
+            assert_ne!(ok, 0);
+        }
+        const HIDDEN: u32 = 0x2;
+        const READONLY: u32 = 0x1;
+
+        let root = temp_root("hidden_readonly");
+        let hidden = root.join("hidden.pdf");
+        let readonly = root.join("readonly.pdf");
+        write_file(&hidden, b"not a real pdf");
+        write_file(&readonly, b"not a real pdf");
+        set_attributes(&hidden, HIDDEN);
+        set_attributes(&readonly, READONLY);
+        let telemetry = BrokenScanTelemetry::default();
+        let cancel = AtomicBool::new(false);
+        let outcome = scan_broken_files_with_telemetry(
+            std::slice::from_ref(&root),
+            &only(false, false, false, true, false),
+            &cancel,
+            &telemetry,
+            &|_, _| {},
+        );
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.entries.len(), 2);
+        assert!(crate::system::cached_entry_attributes(&hidden).hidden);
+        assert!(crate::system::cached_entry_attributes(&readonly).readonly);
+
+        let journal = root.join("undo_journal.json");
+        let moved = move_selected_to_quarantine_at(
+            &outcome.entries,
+            "_VOID_BROKEN_FILES",
+            &journal,
+            Some(&root),
+            &cancel,
+            &|_, _| {},
+        );
+        assert!(moved.errors.is_empty(), "{:?}", moved.errors);
+        assert_eq!(moved.moved, 2);
+        assert!(!hidden.exists());
+        assert!(!readonly.exists());
+        assert!(root.join("_VOID_BROKEN_FILES").exists());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

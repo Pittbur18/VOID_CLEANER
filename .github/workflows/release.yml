@@ -1,0 +1,74 @@
+name: Build & Release VOID_CLEANER
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify formatting & linting
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit & integration tests
+        run: cargo test --release
+
+      - name: Build VOID_CLEANER.exe (Release)
+        run: cargo build --release --bin VOID_CLEANER
+
+      - name: Prepare release artifacts & SHA-256 checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\release\VOID_CLEANER.exe" "dist\VOID_CLEANER.exe"
+          $hash = (Get-FileHash "dist\VOID_CLEANER.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  VOID_CLEANER.exe" | Out-File -FilePath "dist\VOID_CLEANER.exe.sha256" -Encoding ascii -NoNewline
+          "SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "SHA-256: $hash"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "VOID_CLEANER ${{ github.ref_name }}"
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## VOID_CLEANER ${{ github.ref_name }}
+
+            Портативная утилита для Windows 10/11 (x64) для поиска дубликатов, глубокой очистки системы и умной сортировки файлов.
+
+            ### Установка и запуск
+            1. Скачайте **`VOID_CLEANER.exe`** из раздела **Assets** ниже.
+            2. Запустите файл (установка не требуется; настройки `config.json` и журналы создаются рядом с программой).
+            3. В следующих версиях обновление доступно в 1 клик прямо из раздела **«Настройки → Обновления»** с автоматической проверкой контрольной суммы **SHA-256**.
+
+            > **Примечание о Windows SmartScreen:** так как у открытого проекта нет платного сертификата подписи кода, при первом запуске Windows может показать стандартное окно защиты. Нажмите **«Подробнее» → «Выполнить в любом случае»** (или поставьте галочку **«Разблокировать»** в свойствах файла).
+
+            **SHA-256 (`VOID_CLEANER.exe`):**
+            `${{ env.SHA256 }}`
+          files: |
+            dist/VOID_CLEANER.exe
+            dist/VOID_CLEANER.exe.sha256

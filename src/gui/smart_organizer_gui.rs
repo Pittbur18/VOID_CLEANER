@@ -34,6 +34,8 @@ pub(super) struct SmartOrganizerTabState {
     pub cooldown_minutes: u64,
     /// Текущий скан идёт с обходом скрытых/read-only элементов (retry).
     pub include_hidden_and_readonly: bool,
+    /// Раскладывать «Изображения» и «Видео» по дате: Год / Месяц.
+    pub organize_media_by_date: bool,
     pub auto_sort_enabled: bool,
     pub autostart_enabled: bool,
     pub plan: Option<SmartPlan>,
@@ -59,8 +61,14 @@ pub(super) struct SmartOrganizerTabState {
     pub errors: u64,
     pub inspected: Option<usize>,
     pub status: Option<(String, bool)>,
+    /// Ошибки последнего выполнения плана (показываются в центре).
+    pub execution_errors: Vec<String>,
     /// Состояние компактной панели «ДИАГРАММЫ» (единое для всех разделов).
     pub charts: charts::ChartsState,
+    /// Распределение последнего завершённого переноса по категориям:
+    /// `(категория, файлов, байт)`. Нужно, чтобы диаграмма не пропадала после
+    /// успешного выполнения плана (сам план при этом очищается).
+    pub last_chart: Option<Vec<(String, usize, u64)>>,
 }
 
 impl SmartOrganizerTabState {
@@ -98,6 +106,7 @@ impl SmartOrganizerTabState {
             min_files_threshold: config.min_files_threshold.max(1),
             cooldown_minutes: config.cooldown_minutes,
             include_hidden_and_readonly: true,
+            organize_media_by_date: config.organize_media_by_date,
             auto_sort_enabled: config.auto_sort_enabled,
             autostart_enabled: smart_organizer::autostart_enabled(),
             plan: None,
@@ -117,7 +126,9 @@ impl SmartOrganizerTabState {
             errors: 0,
             inspected: None,
             status: None,
+            execution_errors: Vec::new(),
             charts: charts::ChartsState::default(),
+            last_chart: None,
         };
         refresh_browser_entries(&mut state);
         state
@@ -134,6 +145,7 @@ impl SmartOrganizerTabState {
             min_files_threshold: self.min_files_threshold.max(1),
             cooldown_minutes: self.cooldown_minutes,
             auto_sort_enabled: self.auto_sort_enabled,
+            organize_media_by_date: self.organize_media_by_date,
         }
     }
 
@@ -168,11 +180,14 @@ impl SmartOrganizerTabState {
             min_files_threshold: self.min_files_threshold.max(1),
             cooldown_minutes: self.cooldown_minutes,
             include_hidden_and_readonly: self.include_hidden_and_readonly,
+            organize_media_by_date: self.organize_media_by_date,
         }
     }
 
     fn reset_results_after_layout_change(&mut self) {
         self.plan = None;
+        self.last_chart = None;
+        self.execution_errors.clear();
         self.vacuum_ack = false;
         self.scanned = 0;
         self.errors = 0;
@@ -212,7 +227,6 @@ impl SmartOrganizerTabState {
         }
         self.selected_folder = Some(folder.clone());
         self.sources = vec![folder];
-        self.include_hidden_and_readonly = true;
         self.reset_results_after_layout_change();
         self.status = Some((
             "Папка выбрана. Нажмите «ПОСТРОИТЬ ПЛАН СОРТИРОВКИ» слева.".to_string(),
@@ -268,7 +282,7 @@ fn refresh_browser_entries(state: &mut SmartOrganizerTabState) {
                         return None;
                     }
                     let path = entry.path();
-                    if smart_organizer::is_browsing_hidden_dir(&path) {
+                    if smart_organizer::is_browsing_blocked_dir(&path) {
                         return None;
                     }
                     Some(path)
@@ -300,10 +314,9 @@ fn ensure_browser_ready(state: &mut SmartOrganizerTabState) {
     }
 }
 
-/// Обычный запуск с кнопки «ПОСТРОИТЬ ПЛАН СОРТИРОВКИ»: сразу включает
-/// скрытые и read-only пользовательские элементы.
+/// Обычный запуск с кнопки «ПОСТРОИТЬ ПЛАН СОРТИРОВКИ»: использует
+/// пользовательский переключатель скрытых файлов (по умолчанию включён).
 pub(super) fn start_smart_scan(app: &mut VideoDupesApp, ctx: &egui::Context) {
-    app.smart_organizer.include_hidden_and_readonly = true;
     start_smart_scan_with_current_options(app, ctx);
 }
 
@@ -338,6 +351,7 @@ fn start_smart_scan_with_current_options(app: &mut VideoDupesApp, ctx: &egui::Co
     let id = state.scan_id;
     state.scanning = true;
     state.plan = None;
+    state.last_chart = None;
     state.planned_duplicate_mtimes.clear();
     state.vacuum_ack = false;
     state.scanned = 0;
@@ -455,6 +469,7 @@ fn handle_smart_scan_disconnected(app: &mut VideoDupesApp, ctx: &egui::Context) 
     state.scan_dir = None;
     state.scan_rx = None;
     state.plan = None;
+    state.last_chart = None;
     state.planned_duplicate_mtimes.clear();
     state.status = Some((
         "Фоновая задача построения плана сортировки неожиданно завершилась. План не построен — проверьте доступ к папкам и запустите построение ещё раз.".to_string(),
@@ -481,7 +496,7 @@ fn start_smart_move(app: &mut VideoDupesApp, ctx: &egui::Context) {
         app.play_sound(SoundEvent::Warning);
         return;
     };
-    if plan.depth.is_vacuum() && !state.vacuum_ack {
+    if plan.depth.restructures() && !state.vacuum_ack {
         state.status = Some((
             "Подтвердите чекбоксом, что понимаете изменение структуры подпапок.".to_string(),
             true,
@@ -495,6 +510,10 @@ fn start_smart_move(app: &mut VideoDupesApp, ctx: &egui::Context) {
         return;
     }
     state.moving = true;
+    // Диаграмма после завершения переноса должна показать распределение
+    // именно этого запуска, даже если план будет очищен.
+    state.last_chart = Some(smart_chart_buckets(&plan));
+    state.execution_errors.clear();
     state.status = Some((
         format!("Перенос по плану: {} файл(ов)…", plan.selected_move_count()),
         false,
@@ -814,6 +833,7 @@ pub(super) fn handle_smart_scan_finished(
     );
     state.vacuum_ack = false;
     state.depth = plan.depth;
+    state.execution_errors.clear();
     state.plan = Some(plan);
     state.planned_duplicate_mtimes = planned_duplicate_mtimes;
     state.status = Some((summary, false));
@@ -835,7 +855,32 @@ pub(super) fn handle_smart_move_finished(
     let state = &mut app.smart_organizer;
     state.moving = false;
     state.undo_available = true;
+    if outcome.moved > 0 {
+        // Объём перенесённых файлов считаем по плану до того, как он будет
+        // очищен после успешного завершения.
+        let moved_sources: std::collections::HashSet<PathBuf> = outcome
+            .transaction
+            .moved_files
+            .iter()
+            .map(|record| record.source.clone())
+            .collect();
+        let sorted_bytes = state.plan.as_ref().map_or(0, |plan| {
+            plan.items
+                .iter()
+                .filter(|item| moved_sources.contains(&item.source))
+                .map(|item| item.size)
+                .fold(0_u64, u64::saturating_add)
+        });
+        app.audit_log = crate::audit_log::record(
+            crate::audit_log::AuditKind::Sorted,
+            "СОРТИРОВКА",
+            &format!("Умная раскладка: перенесено файлов {}", outcome.moved),
+            outcome.moved as u64,
+            sorted_bytes,
+        );
+    }
     let errors = outcome.errors.len();
+    state.execution_errors = outcome.errors.clone();
     // Показываем первую реальную причину сбоя (имя файла + текст io::Error),
     // чтобы «ошибок — N» не оставалось без диагностики.
     let reason = outcome
@@ -851,19 +896,45 @@ pub(super) fn handle_smart_move_finished(
         errors,
         reason
     );
-    state.plan = None;
-    state.planned_duplicate_mtimes.clear();
+    // При частичных ошибках сохраняем в плане ещё не перенесённые элементы,
+    // чтобы кнопка выполнения осталась активной и можно было повторить попытку.
+    let moved_sources: std::collections::HashSet<PathBuf> = outcome
+        .transaction
+        .moved_files
+        .iter()
+        .map(|record| record.source.clone())
+        .collect();
+    let mut remaining_selected = 0_usize;
+    if errors > 0 {
+        if let Some(plan) = state.plan.as_mut() {
+            plan.items
+                .retain(|item| !moved_sources.contains(&item.source) && item.source.exists());
+            remaining_selected = plan.selected_move_count();
+        }
+        if remaining_selected == 0 {
+            state.plan = None;
+            state.planned_duplicate_mtimes.clear();
+        }
+    } else {
+        state.plan = None;
+        state.planned_duplicate_mtimes.clear();
+    }
+    // Если перенести ничего не удалось и план исчез, не показываем устаревшую
+    // диаграмму как результат успешной сортировки.
+    if errors > 0 && state.plan.is_none() && outcome.moved == 0 {
+        state.last_chart = None;
+    }
     state.vacuum_ack = false;
     state.status = Some((summary.clone(), errors > 0));
     let moved_any = outcome.moved > 0 || !outcome.duplicates.is_empty() || outcome.renamed > 0;
-    let rescan = state.depth == ScanDepth::Vacuum || state.mode == SmartMode::Extensions;
+    let rescan = state.depth.restructures() || state.mode == SmartMode::Extensions;
     app.set_status(summary, errors > 0);
     app.play_sound(if errors > 0 || !moved_any {
         SoundEvent::Warning
     } else {
         SoundEvent::ActionSuccess
     });
-    if rescan {
+    if rescan && errors == 0 {
         start_smart_scan_with_current_options(app, ctx);
     }
     ctx.request_repaint();
@@ -888,6 +959,7 @@ pub(super) fn handle_smart_duplicates_finished(
         state.status = Some((text.clone(), false));
     }
     state.plan = None;
+    state.last_chart = None;
     state.planned_duplicate_mtimes.clear();
     let is_error = !errors.is_empty();
     app.set_status(text, is_error);
@@ -936,18 +1008,18 @@ fn help_badge(ui: &mut Ui, text: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
     let center = rect.center();
     let painter = ui.painter();
-    painter.circle_filled(center, 7.5, Color32::from_rgb(24, 21, 27));
+    painter.circle_filled(center, 7.5, Color32::from_rgb(42, 16, 22));
     painter.circle_stroke(
         center,
         7.5,
-        Stroke::new(1.0_f32, Color32::from_rgb(104, 92, 100)),
+        Stroke::new(1.0_f32, Color32::from_rgb(0x8E, 0x18, 0x24)),
     );
     painter.text(
         center,
         egui::Align2::CENTER_CENTER,
         "?",
         FontId::proportional(10.0),
-        Color32::from_rgb(196, 186, 192),
+        Color32::from_rgb(255, 120, 128),
     );
     response.on_hover_text(text)
 }
@@ -1228,6 +1300,8 @@ fn smart_left_panel(
                     let mut depth = app.smart_organizer.depth;
                     let mut threshold = app.smart_organizer.min_files_threshold as u32;
                     let mut cooldown = app.smart_organizer.cooldown_minutes as u32;
+                    let mut include_hidden = app.smart_organizer.include_hidden_and_readonly;
+                    let mut organize_by_date = app.smart_organizer.organize_media_by_date;
                     ui.add_enabled_ui(!busy, |ui| {
                         setting_title(
                             ui,
@@ -1245,7 +1319,7 @@ fn smart_left_panel(
                         setting_title(
                             ui,
                             "ГЛУБИНА СКАНИРОВАНИЯ",
-                            "Точечная сортировка — только файлы верхнего уровня, вложенные папки не затрагиваются.\nЛокальная рекурсивная — категории создаются внутри каждой подпапки.\nСобрать из подпапок — все файлы из вложенных папок собираются в категории в корне выбранной папки, опустевшие подпапки удаляются; требуется подтверждение.",
+                            "Точечная сортировка — только файлы верхнего уровня, вложенные папки не затрагиваются.\nЛокальная рекурсивная — категории создаются внутри каждой подпапки.\nСобрать из подпапок — все файлы из вложенных папок собираются в категории в корне выбранной папки, опустевшие подпапки удаляются; требуется подтверждение.\nВыровнять папку — все файлы из вложенных подпапок достаются прямо в корень выбранной папки без категорий, одноимённые получают суффикс (1), (2); пустые подпапки удаляются, откат доступен через Undo.",
                         );
                         for option in ScanDepth::ALL {
                             if pill_button(ui, option.label(), depth == option, true, width).clicked()
@@ -1263,11 +1337,14 @@ fn smart_left_panel(
                                 ui,
                                 "Категория создаётся при наличии не меньше N файлов; иначе файлы уходят в «Прочее».",
                             );
-                            ui.add(
-                                egui::DragValue::new(&mut threshold)
-                                    .speed(0.2)
-                                    .range(1..=100_000),
-                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_sized(
+                                    vec2(56.0, 22.0),
+                                    egui::DragValue::new(&mut threshold)
+                                        .speed(0.2)
+                                        .range(1..=100_000),
+                                );
+                            });
                         });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
@@ -1276,22 +1353,95 @@ fn smart_left_panel(
                                 ui,
                                 "Файлы моложе этого буфера (в минутах) не перемещаются. 0 — отключить буфер.",
                             );
-                            ui.add(
-                                egui::DragValue::new(&mut cooldown)
-                                    .speed(1.0)
-                                    .range(0..=100_000),
-                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_sized(
+                                    vec2(56.0, 22.0),
+                                    egui::DragValue::new(&mut cooldown)
+                                        .speed(1.0)
+                                        .range(0..=100_000),
+                                );
+                            });
                         });
+                        ui.add_space(7.0);
+                        let toggle_label = format!(
+                            "{} СОРТИРОВАТЬ СКРЫТЫЕ ФАЙЛЫ  //  {}",
+                            if include_hidden { "●" } else { "○" },
+                            if include_hidden { "ВКЛ" } else { "ВЫКЛ" }
+                        );
+                        let toggle = egui::Button::new(
+                            RichText::new(toggle_label)
+                                .size(11.2)
+                                .color(if include_hidden { WHITE } else { TEXT })
+                                .strong(),
+                        )
+                        .fill(if include_hidden {
+                            Color32::from_rgb(70, 16, 22)
+                        } else {
+                            Color32::from_rgb(20, 18, 22)
+                        })
+                        .stroke(if include_hidden {
+                            Stroke::new(1.2_f32, ACCENT_BRIGHT)
+                        } else {
+                            Stroke::new(1.0_f32, BORDER)
+                        })
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(vec2(ui.available_width().max(120.0), 30.0));
+                        if ui
+                            .add(toggle)
+                            .on_hover_text(
+                                "Включает скрытые файлы и папки (FILE_ATTRIBUTE_HIDDEN) в план сортировки. Системные каталоги (Windows, $RECYCLE.BIN, System Volume Information), установленные программы и игры защищены и не затрагиваются.",
+                            )
+                            .clicked()
+                        {
+                            include_hidden = !include_hidden;
+                        }
+                        ui.add_space(5.0);
+                        let date_label = format!(
+                            "{} РАСКЛАДЫВАТЬ МЕДИА ПО ДАТЕ (ГОД / МЕСЯЦ)  //  {}",
+                            if organize_by_date { "●" } else { "○" },
+                            if organize_by_date { "ВКЛ" } else { "ВЫКЛ" }
+                        );
+                        let date_toggle = egui::Button::new(
+                            RichText::new(date_label)
+                                .size(11.2)
+                                .color(if organize_by_date { WHITE } else { TEXT })
+                                .strong(),
+                        )
+                        .fill(if organize_by_date {
+                            Color32::from_rgb(70, 16, 22)
+                        } else {
+                            Color32::from_rgb(20, 18, 22)
+                        })
+                        .stroke(if organize_by_date {
+                            Stroke::new(1.2_f32, ACCENT_BRIGHT)
+                        } else {
+                            Stroke::new(1.0_f32, BORDER)
+                        })
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(vec2(ui.available_width().max(120.0), 30.0));
+                        if ui
+                            .add(date_toggle)
+                            .on_hover_text(
+                                "Изображения и Видео будут разложены по локальной дате файла: Категория\\ГГГГ\\ГГГГ-ММ\\файл. По умолчанию выключено.",
+                            )
+                            .clicked()
+                        {
+                            organize_by_date = !organize_by_date;
+                        }
                     });
                     if mode != app.smart_organizer.mode
                         || depth != app.smart_organizer.depth
                         || threshold as usize != app.smart_organizer.min_files_threshold
                         || cooldown as u64 != app.smart_organizer.cooldown_minutes
+                        || include_hidden != app.smart_organizer.include_hidden_and_readonly
+                        || organize_by_date != app.smart_organizer.organize_media_by_date
                     {
                         app.smart_organizer.mode = mode;
                         app.smart_organizer.depth = depth;
                         app.smart_organizer.min_files_threshold = (threshold as usize).max(1);
                         app.smart_organizer.cooldown_minutes = cooldown as u64;
+                        app.smart_organizer.include_hidden_and_readonly = include_hidden;
+                        app.smart_organizer.organize_media_by_date = organize_by_date;
                         app.config_dirty = true;
                         if !busy {
                             app.smart_organizer.reset_results_after_layout_change();
@@ -1302,32 +1452,6 @@ fn smart_left_panel(
         },
         |ui| {
             // 3) НИЗ: закреплённая основная кнопка построения плана.
-            let (label, enabled) = if scanning {
-                if cancelling {
-                    ("ОСТАНОВКА…", false)
-                } else {
-                    ("■ ОСТАНОВИТЬ", true)
-                }
-            } else {
-                ("ПОСТРОИТЬ ПЛАН СОРТИРОВКИ", can_scan)
-            };
-            let response = cut_button_full(ui, label, ACCENT, WHITE, true, enabled);
-            let clicked = if !scanning && !can_scan {
-                response
-                    .on_hover_text(
-                        "Сначала выберите конкретную папку в браузере в центре: корень диска целиком сортировать нельзя.",
-                    )
-                    .clicked()
-            } else {
-                response.clicked()
-            };
-            if clicked {
-                if scanning {
-                    *cancel_clicked = true;
-                } else {
-                    *start_scan_clicked = true;
-                }
-            }
             if scanning {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(13.5));
@@ -1356,6 +1480,35 @@ fn smart_left_panel(
                 } else {
                     TEXT
                 }));
+            }
+            ui.add_space(10.0);
+            draw_hrule(ui);
+            ui.add_space(10.0);
+            let (label, enabled) = if scanning {
+                if cancelling {
+                    ("ОСТАНОВКА…", false)
+                } else {
+                    ("■ ОСТАНОВИТЬ", true)
+                }
+            } else {
+                ("ПОСТРОИТЬ ПЛАН СОРТИРОВКИ", can_scan)
+            };
+            let response = cut_button_full(ui, label, ACCENT, WHITE, true, enabled);
+            let clicked = if !scanning && !can_scan {
+                response
+                    .on_hover_text(
+                        "Сначала выберите конкретную папку в браузере в центре: корень диска целиком сортировать нельзя.",
+                    )
+                    .clicked()
+            } else {
+                response.clicked()
+            };
+            if clicked {
+                if scanning {
+                    *cancel_clicked = true;
+                } else {
+                    *start_scan_clicked = true;
+                }
             }
         },
     );
@@ -1436,10 +1589,7 @@ pub(super) fn show_smart_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
             // карточку-заглушку вместо пустой сетки осей.
             let chart_now = ui.input(|input| input.time);
             let chart_animate = app.config.animations == AnimationMode::Full;
-            if app.smart_organizer.charts.factor(chart_now, chart_animate) > 0.002 {
-                render_charts_empty_state(ui, "УМНАЯ РАСКЛАДКА");
-                ui.add_space(10.0);
-            }
+            show_smart_charts(ui, app, chart_now, chart_animate);
             let width = ui.available_width().max(160.0);
             show_smart_preview(
                 ui,
@@ -1488,12 +1638,19 @@ fn show_folder_browser(ui: &mut Ui, app: &mut VideoDupesApp, width: f32) {
         .show(ui, |ui| {
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
-            ui.label(
-                RichText::new("ВЫБОР ПАПКИ ДЛЯ СОРТИРОВКИ")
-                    .size(14.0)
-                    .color(WHITE)
-                    .strong(),
-            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                ui.label(
+                    RichText::new("ВЫБОР ПАПКИ ДЛЯ СОРТИРОВКИ")
+                        .size(14.0)
+                        .color(WHITE)
+                        .strong(),
+                );
+                help_badge(
+                    ui,
+                    "Нажмите на диск слева, затем откройте нужную папку. Один клик по карточке — выбрать папку, двойной клик или «Открыть» — войти внутрь. Корень диска целиком сортировать нельзя, а скрытые пользовательские папки теперь показываются в списке.",
+                );
+            });
             ui.add_space(4.0);
             if let Some(dir) = &browser_dir {
                 ui.horizontal_wrapped(|ui| {
@@ -1684,17 +1841,6 @@ fn show_folder_browser(ui: &mut Ui, app: &mut VideoDupesApp, width: f32) {
                     });
                 }
             }
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Один клик — выбрать папку, двойной клик или «Открыть» — войти внутрь.",
-                    )
-                    .size(10.5)
-                    .color(MUTED),
-                )
-                .wrap(),
-            );
         });
 
     if let Some(dir) = navigate_to {
@@ -1862,6 +2008,281 @@ fn show_hidden_retry_banner(ui: &mut Ui, skipped: usize, busy: bool, width: f32)
     retry_clicked
 }
 
+/// Заметная карточка ошибок выполнения плана прямо в центре рабочей области.
+fn show_smart_execution_errors(ui: &mut Ui, errors: &[String], width: f32) {
+    let total = errors.len();
+    let first = errors.first().map(String::as_str).unwrap_or_default();
+    let failed_step = if first.contains("[шаг: create_dir]") {
+        Some("create_dir — создание папки категории")
+    } else if first.contains("[шаг: move_file]") {
+        Some("move_file — перенос файла")
+    } else {
+        None
+    };
+    let os_code = first
+        .split("os error ")
+        .nth(1)
+        .and_then(|rest| rest.split(|ch: char| !ch.is_ascii_digit()).next())
+        .filter(|code| !code.is_empty());
+    let has_access_denied = errors
+        .iter()
+        .any(|error| error.contains("Отказано в доступе") || error.contains("os error 5"));
+    Frame::new()
+        .fill(Color32::from_rgb(40, 15, 19))
+        .stroke(Stroke::new(1.5_f32, ACCENT_BRIGHT))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width((width - 26.0).max(120.0));
+            ui.label(
+                RichText::new(format!("⚠ ОШИБКИ ВЫПОЛНЕНИЯ СОРТИРОВКИ ({total})"))
+                    .size(13.0)
+                    .color(WHITE)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            if failed_step.is_some() || os_code.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(step) = failed_step {
+                        ui.label(
+                            RichText::new(format!("ШАГ СБОЯ: {step}"))
+                                .size(11.2)
+                                .color(ACCENT_BRIGHT)
+                                .strong(),
+                        );
+                    }
+                    if let Some(code) = os_code {
+                        ui.label(
+                            RichText::new(format!("OS ERROR: {code}"))
+                                .size(11.2)
+                                .color(Color32::from_rgb(255, 205, 210))
+                                .strong(),
+                        );
+                    }
+                });
+                ui.add_space(3.0);
+            }
+            if let Some(first) = errors.first() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("ПУТЬ И ПРИЧИНА: {first}"))
+                            .size(11.2)
+                            .color(WHITE),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+                ui.add_space(4.0);
+            }
+            if has_access_denied {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Причина: «Отказано в доступе» (os error 5). Проверьте: 1) процесс запущен с обычными правами и не из песочницы/папки с низким уровнем целостности; 2) на диске и в целевой папке не стоит атрибут «Только чтение» и диск не защищён от записи; 3) антивирус или «Контролируемый доступ к папкам» Windows не блокирует запись; 4) файл не открыт другой программой. Затем нажмите «ВЫПОЛНИТЬ СОРТИРОВКУ ПО ПЛАНУ» ещё раз.",
+                        )
+                        .size(11.8)
+                        .color(Color32::from_rgb(255, 205, 210)),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+            }
+            for error in errors.iter().skip(1).take(5) {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("• {error}"))
+                            .size(11.2)
+                            .color(Color32::from_rgb(240, 170, 165)),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            }
+            if total > 6 {
+                ui.label(
+                    RichText::new(format!("… и ещё {} ошибк(и).", total - 6))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            }
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Файлы, которые не удалось перенести, сохранены в плане. Устраните причину и нажмите «ВЫПОЛНИТЬ СОРТИРОВКУ ПО ПЛАНУ» ещё раз.",
+                    )
+                    .size(11.2)
+                    .color(TEXT),
+                )
+                .wrap(),
+            );
+        });
+}
+
+/// Порядок категорий смысловой раскладки в диаграмме.
+const SMART_CHART_ORDER: [&str; 7] = [
+    "Видео",
+    "Изображения",
+    "Аудио",
+    "Документы",
+    "Программы",
+    "Архивы",
+    "Прочее",
+];
+
+/// Собирает распределение отмеченных к переносу файлов по категориям:
+/// `(категория, файлов, байт)`. Дубли в цели в перенос не входят.
+fn smart_chart_buckets(plan: &SmartPlan) -> Vec<(String, usize, u64)> {
+    let selection = plan.effective_selection();
+    let mut counts: std::collections::HashMap<String, (usize, u64)> =
+        std::collections::HashMap::new();
+    for (item, selected) in plan.items.iter().zip(selection) {
+        if !selected || item.duplicate_of.is_some() {
+            continue;
+        }
+        let category = if plan.grouping == SmartMode::SemanticCategories {
+            if SMART_CHART_ORDER.contains(&item.category.as_str()) {
+                item.category.clone()
+            } else {
+                smart_organizer::OTHER_CATEGORY.to_string()
+            }
+        } else {
+            item.category.clone()
+        };
+        let entry = counts.entry(category).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(item.size);
+    }
+    if plan.grouping == SmartMode::SemanticCategories {
+        return SMART_CHART_ORDER
+            .iter()
+            .filter_map(|category| {
+                counts
+                    .remove(*category)
+                    .map(|(count, bytes)| ((*category).to_string(), count, bytes))
+            })
+            .collect();
+    }
+    // Режим расширений: показываем крупнейшие группы, остальные сворачиваем
+    // в «Прочее», чтобы диаграмма оставалась читаемой.
+    let mut buckets: Vec<(String, usize, u64)> = counts
+        .into_iter()
+        .map(|(category, (count, bytes))| (category, count, bytes))
+        .collect();
+    buckets.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
+    if buckets.len() > 8 {
+        let rest = buckets.split_off(7);
+        let count = rest.iter().map(|bucket| bucket.1).sum();
+        let bytes = rest.iter().map(|bucket| bucket.2).sum();
+        buckets.push(("Прочее".to_string(), count, bytes));
+    }
+    buckets
+}
+
+/// Карточка-подсказка диаграммы, пока план ещё не построен.
+fn render_smart_charts_prompt(ui: &mut Ui, text: &str) {
+    Frame::new()
+        .fill(Color32::from_rgb(26, 12, 16))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(128, 26, 36)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(12, 11))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(vec2(3.0, 44.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(1), ACCENT_BRIGHT);
+                ui.add_space(7.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                    ui.label(
+                        RichText::new("ДИАГРАММЫ // УМНАЯ РАСКЛАДКА")
+                            .size(11.0)
+                            .color(Color32::from_rgb(255, 104, 112))
+                            .strong(),
+                    );
+                    ui.label(RichText::new(text).size(11.5).color(MUTED));
+                });
+            });
+        });
+}
+
+/// Тёмно-алая диаграмма распределения файлов по категориям для «Умной
+/// раскладки»: текущий план, а после успешного переноса — его последний снимок.
+fn show_smart_charts(ui: &mut Ui, app: &mut VideoDupesApp, now: f64, animate: bool) {
+    if app.smart_organizer.charts.factor(now, animate) <= 0.002 {
+        return;
+    }
+    let has_plan = app.smart_organizer.plan.is_some();
+    let buckets = match &app.smart_organizer.plan {
+        Some(plan) => smart_chart_buckets(plan),
+        None => app.smart_organizer.last_chart.clone().unwrap_or_default(),
+    };
+    if buckets.is_empty() {
+        let text = if has_plan {
+            "В плане нет отмеченных файлов — отметьте категории, чтобы увидеть распределение."
+        } else {
+            "Постройте план сортировки, чтобы увидеть диаграмму распределения файлов"
+        };
+        render_smart_charts_prompt(ui, text);
+        ui.add_space(10.0);
+        return;
+    }
+    let total_files: usize = buckets.iter().map(|bucket| bucket.1).sum();
+    let total_bytes: u64 = buckets.iter().map(|bucket| bucket.2).sum();
+    let caption = if has_plan {
+        "ТЕКУЩИЙ ПЛАН // РАСПРЕДЕЛЕНИЕ ФАЙЛОВ ПО КАТЕГОРИЯМ"
+    } else {
+        "ПОСЛЕДНЯЯ СОРТИРОВКА // РАСПРЕДЕЛЕНИЕ ФАЙЛОВ ПО КАТЕГОРИЯМ"
+    };
+    let data: Vec<charts::BarDatum> = buckets
+        .iter()
+        .map(|(category, count, bytes)| charts::BarDatum {
+            label: category.clone(),
+            value: *bytes as f64,
+            value_text: format!("{count} ф."),
+            details: vec![
+                format!("Категория: {category}"),
+                format!("Файлов: {count}"),
+                format!("Объём: {}", format_size(*bytes)),
+                format!(
+                    "Доля объёма: {:.1}%",
+                    charts::share_percent(*bytes as f64, total_bytes as f64)
+                ),
+            ],
+            active: false,
+        })
+        .collect();
+    let _ = charts::panel(
+        ui,
+        &app.smart_organizer.charts,
+        now,
+        animate,
+        222.0,
+        |ui, grow| {
+            charts::card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    charts::caption(ui, caption);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "ФАЙЛОВ: {total_files}  ·  ОБЪЁМ: {}",
+                                format_size(total_bytes)
+                            ))
+                            .size(11.5)
+                            .color(MUTED)
+                            .strong(),
+                        );
+                    });
+                });
+                let _ = charts::bars(ui, "sort_smart_categories", &data, 164.0, grow);
+            });
+        },
+    );
+    ui.add_space(10.0);
+}
+
 fn show_smart_preview(
     ui: &mut Ui,
     app: &mut VideoDupesApp,
@@ -1896,6 +2317,7 @@ fn show_smart_preview(
     let mut bundle_toggles: Vec<(PathBuf, u32, bool)> = Vec::new();
     let mut item_toggles: Vec<(usize, bool)> = Vec::new();
     let mut inspected_click: Option<usize> = None;
+    let execution_errors = app.smart_organizer.execution_errors.clone();
 
     let remaining = ui.available_size();
     ui.allocate_ui_with_layout(remaining, Layout::bottom_up(Align::LEFT), |ui| {
@@ -1941,7 +2363,7 @@ fn show_smart_preview(
                             ui.add_space(4.0);
                         }
 
-                        if depth.is_vacuum() {
+                        if depth.restructures() {
                             Frame::new()
                                 .fill(Color32::from_rgb(0xB8, 0x1D, 0x24))
                                 .stroke(Stroke::new(
@@ -1954,9 +2376,11 @@ fn show_smart_preview(
                                     ui.set_width((width - 26.0).max(120.0));
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(
-                                                "⚠ ВНИМАНИЕ: Режим «СОБРАТЬ ИЗ ПОДПАПОК» изменит вложенную структуру: все файлы из подпапок будут собраны в категории в корне выбранной папки, а опустевшие подпапки — удалены. Папки ПО, игр и проектов защищены и пропускаются. Откат доступен через кнопку Undo",
-                                            )
+                                            RichText::new(if depth.is_flatten() {
+                                                "⚠ ВНИМАНИЕ: Режим «ВЫРОВНЯТЬ ПАПКУ (ДОСТАТЬ НАВЕРХ)» изменит вложенную структуру: все файлы из подпапок будут перенесены прямо в корень выбранной папки без категорий, одноимённые файлы получат суффикс (1), (2), …, а опустевшие подпапки — удалены. Папки ПО, игр и проектов защищены и пропускаются. Откат доступен через кнопку Undo"
+                                            } else {
+                                                "⚠ ВНИМАНИЕ: Режим «СОБРАТЬ ИЗ ПОДПАПОК» изменит вложенную структуру: все файлы из подпапок будут собраны в категории в корне выбранной папки, а опустевшие подпапки — удалены. Папки ПО, игр и проектов защищены и пропускаются. Откат доступен через кнопку Undo"
+                                            })
                                             .size(12.0)
                                             .color(WHITE)
                                             .strong(),
@@ -1984,6 +2408,11 @@ fn show_smart_preview(
                             && show_hidden_retry_banner(ui, hidden_retry_count, busy, width)
                         {
                             retry_hidden_clicked = true;
+                        }
+
+                        if !execution_errors.is_empty() {
+                            show_smart_execution_errors(ui, &execution_errors, width);
+                            ui.add_space(8.0);
                         }
 
                         if let Some(plan) = app.smart_organizer.plan.as_mut() {
@@ -2044,7 +2473,7 @@ fn show_smart_preview(
                                 }
                             }
                             ui.add_space(6.0);
-                            if depth.is_vacuum() && !ack {
+                            if depth.restructures() && !ack {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(
@@ -2282,7 +2711,7 @@ fn show_smart_action_bar(
 ) {
     let plan = app.smart_organizer.plan.as_ref();
     let files = plan.map_or(0, SmartPlan::selected_move_count);
-    let confirm = !depth.is_vacuum() || ack;
+    let confirm = !depth.restructures() || ack;
     let undo_available = app.smart_organizer.undo_available;
     let duplicate_count = plan.map_or(0, |plan| {
         plan.items
@@ -2315,10 +2744,10 @@ fn show_smart_action_bar(
                 });
             });
             ui.add_space(5.0);
-            if depth.is_vacuum() && !confirm {
+            if depth.restructures() && !confirm {
                 ui.label(
                     RichText::new(
-                        "Перенос заблокирован до подтверждения режима «СОБРАТЬ ИЗ ПОДПАПОК».",
+                        "Перенос заблокирован до подтверждения изменения структуры подпапок.",
                     )
                     .size(10.5)
                     .color(ACCENT_BRIGHT),
@@ -2403,27 +2832,25 @@ fn show_smart_intro(ui: &mut Ui, app: &mut VideoDupesApp) {
         ui,
         "ПОРЯДОК ДЕЙСТВИЙ // 3 ШАГА",
         &[
-            (
-                "ВЫБЕРИТЕ ПАПКУ ДЛЯ СОРТИРОВКИ",
-                "Нажмите на диск слева, откройте нужную папку в браузере и выберите её. Корень диска целиком сортировать нельзя. Режим, глубина и порог настраиваются слева.",
-            ),
-            (
-                "ПОСТРОЙТЕ ПЛАН СОРТИРОВКИ",
-                "Программа только читает диск и строит дерево будущих категорий: на этом шаге ни один файл не переносится.",
-            ),
-            (
-                "ПРОВЕРЬТЕ И ВЫПОЛНИТЕ",
-                "Снимите лишние галочки, откройте строку в инспекторе справа и запустите сортировку. Последнюю сортировку можно отменить.",
-            ),
+            ("ВЫБЕРИТЕ ПАПКУ ДЛЯ СОРТИРОВКИ", ""),
+            ("ПОСТРОЙТЕ ПЛАН СОРТИРОВКИ", ""),
+            ("ПРОВЕРЬТЕ И ВЫПОЛНИТЕ", ""),
         ],
     );
     ui.add_space(10.0);
-    ui.label(
-        RichText::new("КАТЕГОРИИ СОРТИРОВКИ")
-            .size(10.5)
-            .color(MUTED)
-            .strong(),
-    );
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+        ui.label(
+            RichText::new("КАТЕГОРИИ СОРТИРОВКИ")
+                .size(10.5)
+                .color(MUTED)
+                .strong(),
+        );
+        help_badge(
+            ui,
+            "Смысловые категории: Изображения, Документы, Видео, Аудио, Архивы, Программы, Прочее. Точный набор зависит от найденных расширений и выбранного режима. Снимите лишние галочки в предпросмотре перед запуском.",
+        );
+    });
     ui.add_space(3.0);
     ui.horizontal_wrapped(|ui| {
         for name in smart_organizer::SEMANTIC_CATEGORIES {
@@ -2437,13 +2864,6 @@ fn show_smart_intro(ui: &mut Ui, app: &mut VideoDupesApp) {
                 });
         }
     });
-    ui.label(
-        RichText::new(
-            "Точный набор категорий зависит от найденных расширений и выбранного режима.",
-        )
-        .size(10.5)
-        .color(MUTED),
-    );
     ui.add_space(8.0);
     smart_system_card(ui, app);
 }
@@ -2459,7 +2879,7 @@ fn smart_system_card(ui: &mut Ui, app: &mut VideoDupesApp) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::CollapsingHeader::new(
-                RichText::new("СИСТЕМА, АВТОЗАПУСК И РАСПИСАНИЕ")
+                RichText::new("▸ АВТОЗАПУСК И РАСПИСАНИЕ")
                     .size(12.5)
                     .color(WHITE)
                     .strong(),
@@ -2467,6 +2887,7 @@ fn smart_system_card(ui: &mut Ui, app: &mut VideoDupesApp) {
             .id_salt("vd_smart_system_schedule")
             .default_open(false)
             .show(ui, |ui| {
+                ui.add_space(4.0);
                 let mut auto_sort = app.smart_organizer.auto_sort_enabled;
                 if ui
                     .add_enabled(
@@ -2478,25 +2899,35 @@ fn smart_system_card(ui: &mut Ui, app: &mut VideoDupesApp) {
                                 .color(TEXT),
                         ),
                     )
+                    .on_hover_text(
+                        "В автоматическом режиме сбор из подпапок запрещён: только точечная сортировка или локальная рекурсия. Пропущенный после сна ПК запуск выполняется при первом пробуждении; результат — тихое Toast-уведомление, откат — через Undo.",
+                    )
                     .changed()
                 {
                     app.smart_organizer.auto_sort_enabled = auto_sort;
                     // Автосортировка не умеет безопасно собирать вложенные
                     // папки в корень: при включении переключаем на локальную
                     // рекурсию, чтобы профиль не оказался заведомо нерабочим.
-                    if auto_sort && app.smart_organizer.depth.is_vacuum() {
+                    if auto_sort && app.smart_organizer.depth.restructures() {
                         app.smart_organizer.depth = ScanDepth::LocalRecursive;
                         app.smart_organizer.reset_results_after_layout_change();
                     }
                     app.config_dirty = true;
                 }
-                ui.label(
-                    RichText::new(
-                        "В автоматическом режиме сбор из подпапок запрещён: только точечная сортировка или локальная рекурсия. Пропущенный после сна ПК запуск выполняется при первом пробуждении; результат — тихое Toast-уведомление, откат — через Undo.",
-                    )
-                    .size(11.5)
-                    .color(MUTED),
-                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+                    ui.label(
+                        RichText::new("АВТОЗАПУСК")
+                            .size(11.0)
+                            .color(MUTED)
+                            .strong(),
+                    );
+                    help_badge(
+                        ui,
+                        "Ярлык .lnk создаётся через IShellLinkW в пользовательской папке Startup с аргументом --minimized; реестр не используется.",
+                    );
+                });
                 let mut autostart = app.smart_organizer.autostart_enabled;
                 if ui
                     .add_enabled(
@@ -2509,6 +2940,9 @@ fn smart_system_card(ui: &mut Ui, app: &mut VideoDupesApp) {
                             .size(12.0)
                             .color(TEXT),
                         ),
+                    )
+                    .on_hover_text(
+                        "Ярлык .lnk создаётся через IShellLinkW в пользовательской папке Startup с аргументом --minimized; реестр не используется.",
                     )
                     .changed()
                 {
@@ -2531,13 +2965,6 @@ fn smart_system_card(ui: &mut Ui, app: &mut VideoDupesApp) {
                         }
                     }
                 }
-                ui.label(
-                    RichText::new(
-                        "Ярлык .lnk создаётся через IShellLinkW в пользовательской папке Startup с аргументом --minimized; реестр не используется.",
-                    )
-                    .size(11.5)
-                    .color(MUTED),
-                );
             });
         });
 }
@@ -2616,7 +3043,7 @@ fn show_smart_inspector(ui: &mut Ui, app: &mut VideoDupesApp, width: f32) {
         scroll_id: "vd_smart_inspector_scroll",
         telemetry: &telemetry,
         help_title: "Как строится план сортировки",
-        help_body: "Сортировщик смотрит только на расширения и раскладывает файлы в плоские категории прямо в выбранной папке: Изображения, Документы, Видео, Аудио, Архивы, Программы, Прочее. Вложенные папки, даты, исполнители и промежуточные обёртки не создаются. Свежие, скрытые, системные и недокачанные файлы пропускаются, а папки проектов и программ защищены. Перенос выполняется только для отмеченных строк и без перезаписи; последнюю сортировку можно отменить.",
+        help_body: "Сортировщик смотрит на расширения и раскладывает файлы в категории прямо в выбранной папке: Изображения, Документы, Видео, Аудио, Архивы, Программы, Прочее. Дополнительно можно включить раскладку «Изображений» и «Видео» по дате файла: Категория\\ГГГГ\\ГГГГ-ММ. Режим «Выровнять папку» достаёт все файлы из вложенных подпапок прямо в корень с суффиксами (1), (2), … Свежие, скрытые, системные и недокачанные файлы пропускаются, а папки проектов и программ защищены. Перенос выполняется только для отмеченных строк и без перезаписи; последнюю сортировку можно отменить.",
     };
     shared_inspector_panel(ui, width, &spec, |ui| {
         if let Some(index) = selected {

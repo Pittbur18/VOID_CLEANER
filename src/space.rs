@@ -149,6 +149,7 @@ fn visit_dir(
             scan.errors += 1;
             continue;
         };
+        crate::system::remember_entry_attributes(&path);
         if file_type.is_symlink() {
             continue;
         }
@@ -169,12 +170,8 @@ fn visit_dir(
                 });
             }
         } else if file_type.is_file() {
-            let is_service_file = entry.file_name().to_str().is_some_and(|name| {
-                name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("thumbs.db")
-            });
-            if is_service_file {
-                continue;
-            }
+            // Скрытые и Read-Only файлы (включая desktop.ini/Thumbs.db)
+            // входят в объём и топ наравне с остальными.
             let Ok(metadata) = entry.metadata() else {
                 scan.errors += 1;
                 continue;
@@ -312,5 +309,49 @@ mod tests {
         assert_eq!(file_age_days(None, now), None);
         let future = now + Duration::from_secs(60);
         assert_eq!(file_age_days(Some(future), now), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_and_readonly_files_are_counted_in_totals() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+            SetFileAttributesW,
+        };
+        fn set_attributes(path: &Path, attributes: u32) {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: строка завершается NUL; SetFileAttributesW не владеет памятью.
+            let ok = unsafe { SetFileAttributesW(wide.as_ptr(), attributes) };
+            assert_ne!(ok, 0);
+        }
+        let temp = TempDir::new("hidden_readonly");
+        let root = &temp.0;
+        fs::write(root.join("normal.bin"), vec![0u8; 10]).unwrap();
+        let hidden = root.join("hidden.bin");
+        let readonly = root.join("readonly.bin");
+        let desktop = root.join("desktop.ini");
+        let thumbs = root.join("Thumbs.db");
+        fs::write(&hidden, vec![1u8; 100]).unwrap();
+        fs::write(&readonly, vec![2u8; 50]).unwrap();
+        fs::write(&desktop, vec![3u8; 20]).unwrap();
+        fs::write(&thumbs, vec![4u8; 30]).unwrap();
+        set_attributes(&hidden, FILE_ATTRIBUTE_HIDDEN);
+        set_attributes(&readonly, FILE_ATTRIBUTE_READONLY);
+        set_attributes(&desktop, FILE_ATTRIBUTE_HIDDEN);
+        set_attributes(&thumbs, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY);
+
+        let scan = scan_space(root, 1);
+        assert_eq!(scan.total_files, 5);
+        assert_eq!(scan.total_bytes, 210);
+        assert_eq!(scan.heavy_files_total, 5);
+        let hidden_badge = crate::system::cached_entry_attributes(&hidden);
+        assert!(hidden_badge.hidden && !hidden_badge.readonly);
+        let readonly_badge = crate::system::cached_entry_attributes(&readonly);
+        assert!(!readonly_badge.hidden && readonly_badge.readonly);
+
+        for path in [&hidden, &readonly, &desktop, &thumbs] {
+            set_attributes(path, FILE_ATTRIBUTE_NORMAL);
+        }
     }
 }

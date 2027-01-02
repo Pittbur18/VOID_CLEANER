@@ -3,15 +3,50 @@
 //! анимация итогов и аналитическая панель результатов.
 
 use super::*;
+use crate::disk_health::{
+    ContentCategory, DiagnosticAction, DiagnosticAlert, DiskMonitorState, DriveContentUsage,
+    DriveTelemetry, HISTORY_LEN, MediaKind, Severity, SmartHealth, VolumeTelemetry,
+};
 use crate::system::{
     self, AgeFilter, CleanOptions, CleanReport, DevBuildCandidate, SystemCategory, SystemLocations,
     SystemScan, SystemScanOptions,
 };
+use egui::Pos2;
 use std::collections::HashSet;
 use std::time::SystemTime;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MIB: f64 = 1024.0 * 1024.0;
+
+/// Компактные бейджи `СКРЫТЫЙ` / `READ-ONLY` для элементов всех подвкладок
+/// «Очистки системы». Атрибуты берутся из кэша фонового сканирования, поэтому
+/// отрисовка не выполняет файловый ввод-вывод.
+pub(super) fn attribute_badges(ui: &mut Ui, path: &Path) {
+    let attributes = system::cached_entry_attributes(path);
+    if !attributes.hidden && !attributes.readonly {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+        if attributes.hidden {
+            attribute_badge(ui, "СКРЫТЫЙ", MUTED);
+        }
+        if attributes.readonly {
+            attribute_badge(ui, "READ-ONLY", ACCENT_BRIGHT);
+        }
+    });
+}
+
+fn attribute_badge(ui: &mut Ui, label: &str, color: Color32) {
+    Frame::new()
+        .fill(CARD_ALT)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(4, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(10.0).color(color).strong());
+        });
+}
 
 /// Снимок результатов одной очистки: отчёт, состояние тома до/после и время
 /// старта анимации итогов.
@@ -30,6 +65,20 @@ pub(super) struct SystemTabState {
     pub locations: SystemLocations,
     /// Открыта ли пятая подвкладка «ПРИЗРАКИ APPDATA» вместо «ОЧИСТКА МУСОРА».
     pub(super) appdata_active: bool,
+    /// Открыта ли подвкладка «МОНИТОР СИСТЕМЫ» вместо остальных системных.
+    pub(super) monitor_active: bool,
+    /// Развёрнута ли панель «ДИАГНОСТИКА И ПРЕДУПРЕЖДЕНИЯ» под сеткой
+    /// накопителей. По умолчанию свёрнута в одну кликабельную строку.
+    pub(super) monitor_diagnostics_expanded: bool,
+    /// Сглаженные значения стрелок верхних HUD-датчиков (0…100). Каждый кадр
+    /// догоняют целевые показатели CPU / RAM / суммарного заполнения дисков.
+    pub(super) monitor_anim_cpu: f32,
+    pub(super) monitor_anim_ram: f32,
+    pub(super) monitor_anim_storage: f32,
+    /// Время предыдущего кадра для frame-rate-independent интерполяции.
+    monitor_anim_time: Option<f64>,
+    /// Живая телеметрия аппаратного монитора и фоновый SMART-воркер.
+    pub(super) monitor: DiskMonitorState,
     pub(super) scan: Option<SystemScan>,
     pub selected: [bool; SystemCategory::COUNT],
     pub(super) expanded: [bool; SystemCategory::COUNT],
@@ -54,6 +103,8 @@ pub(super) struct SystemTabState {
     pub(super) auto_scan_started: bool,
     /// Флаг отмены текущего анализа или очистки.
     pub(super) cancel: Option<Arc<AtomicBool>>,
+    /// Текущий этап фоновой очистки, обновляемый рабочим потоком.
+    pub(super) clean_progress: Option<Arc<std::sync::Mutex<String>>>,
     pub(super) last_report: Option<CleanReport>,
     status: Option<(String, bool)>,
     /// «Не трогать данные браузеров»: по умолчанию включено.
@@ -78,6 +129,19 @@ pub(super) struct SystemTabState {
     pub(super) appdata_min_age_days: u64,
     /// Прогресс фонового сканирования: (обработано, всего кандидатов).
     pub(super) appdata_progress: (usize, usize),
+    /// Прогресс переноса в карантин: (начато, перенесено, всего).
+    pub(super) appdata_move_processed: usize,
+    pub(super) appdata_move_moved: usize,
+    pub(super) appdata_move_total: usize,
+    pub(super) appdata_move_current: String,
+    pub(super) appdata_move_started: Option<f64>,
+    /// Фоновая отправка содержимого карантина в корзину.
+    pub(super) appdata_cleaning: bool,
+    /// Открыто предупреждающее окно «ОЧИСТИТЬ КАРАНТИН».
+    pub(super) appdata_cleanup_open: bool,
+    /// Сводка карантина для кнопки очистки и модального окна.
+    pub(super) appdata_quarantine_folders: usize,
+    pub(super) appdata_quarantine_bytes: u64,
     pub(super) appdata_status: Option<(String, bool)>,
     pub(super) appdata_undo_available: bool,
     pub(super) appdata_charts: charts::ChartsState,
@@ -94,9 +158,17 @@ impl SystemTabState {
         selected[SystemCategory::RecycleBin.index()] = false;
         let locations = SystemLocations::detect();
         let appdata_undo_available = system::appdata_quarantine_available(&locations);
+        let quarantine_stats = system::appdata_quarantine_stats(&locations);
         Self {
             locations,
             appdata_active: false,
+            monitor_active: false,
+            monitor_diagnostics_expanded: false,
+            monitor_anim_cpu: 0.0,
+            monitor_anim_ram: 0.0,
+            monitor_anim_storage: 0.0,
+            monitor_anim_time: None,
+            monitor: DiskMonitorState::new(),
             scan: None,
             selected,
             expanded: [false; SystemCategory::COUNT],
@@ -111,6 +183,7 @@ impl SystemTabState {
             confirm_open: false,
             auto_scan_started: false,
             cancel: None,
+            clean_progress: None,
             last_report: None,
             status: None,
             protect_browsers: true,
@@ -129,6 +202,15 @@ impl SystemTabState {
             appdata_scope_roaming: true,
             appdata_min_age_days: system::APPDATA_DEFAULT_MIN_AGE_DAYS,
             appdata_progress: (0, 0),
+            appdata_move_processed: 0,
+            appdata_move_moved: 0,
+            appdata_move_total: 0,
+            appdata_move_current: String::new(),
+            appdata_move_started: None,
+            appdata_cleaning: false,
+            appdata_cleanup_open: false,
+            appdata_quarantine_folders: quarantine_stats.folders,
+            appdata_quarantine_bytes: quarantine_stats.bytes,
             appdata_status: None,
             appdata_undo_available,
             appdata_charts: charts::ChartsState::default(),
@@ -141,6 +223,7 @@ impl SystemTabState {
             || self.appdata_scanning
             || self.appdata_moving
             || self.appdata_undoing
+            || self.appdata_cleaning
     }
 
     pub(super) fn is_cancelling(&self) -> bool {
@@ -149,7 +232,10 @@ impl SystemTabState {
     }
 
     pub(super) fn is_appdata_busy(&self) -> bool {
-        self.appdata_scanning || self.appdata_moving || self.appdata_undoing
+        self.appdata_scanning
+            || self.appdata_moving
+            || self.appdata_undoing
+            || self.appdata_cleaning
     }
 
     pub(super) fn cancel_work(&mut self) {
@@ -171,6 +257,8 @@ impl SystemTabState {
                 "Остановка переноса в карантин…".to_string()
             } else if self.appdata_undoing {
                 "Остановка восстановления…".to_string()
+            } else if self.appdata_cleaning {
+                "Очистка карантина…".to_string()
             } else {
                 "Остановка анализа…".to_string()
             },
@@ -294,10 +382,17 @@ struct AppDataUiActions {
     start_scan: bool,
     start_quarantine: bool,
     start_undo: bool,
+    start_cleanup: bool,
+    close_cleanup: bool,
     cancel_task: bool,
     refresh_locations: bool,
     open_selected: Option<PathBuf>,
+    open_folder: Option<PathBuf>,
+    open_quarantine: bool,
 }
+
+const APPDATA_LOCAL_TOOLTIP: &str = "Local (%LOCALAPPDATA%): локальные кэши программ и игр, временные шейдеры, логи и распакованные апдейтеры этого ПК. Обычно занимают больше всего места и безопаснее всего для очистки.";
+const APPDATA_ROAMING_TOOLTIP: &str = "Roaming (%APPDATA%): пользовательские профили, настройки приложений и сохранения игр. Перед отправкой в карантин проверьте, не нужны ли старые сохранения.";
 
 pub(super) fn handle_scan_finished(app: &mut VideoDupesApp, scan: SystemScan) -> bool {
     let cancelled = app
@@ -329,6 +424,7 @@ pub(super) fn handle_clean_finished(
         .is_some_and(|flag| flag.load(Ordering::Relaxed));
     app.system.cleaning = false;
     app.system.confirm_open = false;
+    app.system.clean_progress = None;
     if cancelled {
         app.system.status = Some((
             "Очистка отменена. Уже удалённые файлы остались в отчёте.".to_string(),
@@ -349,6 +445,26 @@ pub(super) fn handle_clean_finished(
     }
     let freed_bytes = report.freed_bytes;
     let freed_files = report.freed_files;
+    if freed_bytes > 0
+        || freed_files > 0
+        || report.hibernation.succeeded()
+        || report.component_cleanup.succeeded()
+    {
+        let mut action = "Очистка мусора и системных файлов".to_string();
+        if report.hibernation.succeeded() {
+            action.push_str(" · гибернация отключена");
+        }
+        if report.component_cleanup.succeeded() {
+            action.push_str(" · Component Store");
+        }
+        app.audit_log = crate::audit_log::record(
+            crate::audit_log::AuditKind::Freed,
+            "ОЧИСТКА СИСТЕМЫ",
+            &action,
+            freed_files,
+            freed_bytes,
+        );
+    }
     app.system.last_report = Some(report);
     let now = ctx.input(|input| input.time);
     let after = system::disk_space(&app.system.locations.system_drive);
@@ -385,19 +501,42 @@ pub(super) fn handle_clean_finished(
     } else {
         ""
     };
+    let hibernation_note = match report.hibernation {
+        system::SystemCommandOutcome::NotRequested => "",
+        system::SystemCommandOutcome::Succeeded => " Гибернация отключена: hiberfil.sys удалён.",
+        system::SystemCommandOutcome::AdminRequired => {
+            " Гибернация не отключена: Требуются права Администратора."
+        }
+        system::SystemCommandOutcome::Failed => " Не удалось отключить гибернацию (powercfg).",
+    };
+    let component_note = match report.component_cleanup {
+        system::SystemCommandOutcome::NotRequested => "",
+        system::SystemCommandOutcome::Succeeded => " Устаревшие компоненты Windows очищены (DISM).",
+        system::SystemCommandOutcome::AdminRequired => {
+            " Очистка компонентов Windows (DISM) не выполнена: Требуются права Администратора."
+        }
+        system::SystemCommandOutcome::Failed => {
+            " Очистка компонентов Windows (DISM) завершилась с ошибкой."
+        }
+    };
     let text = format!(
-        "Очистка завершена: убрано с исходного места {} (файлов: {}); пропущено занятых системой: {}; защищено фильтром браузеров: {}; прочих ошибок: {}.{trash_note}{restore_note}",
+        "Очистка завершена: убрано с исходного места {} (файлов: {}); пропущено занятых системой: {}; защищено фильтром браузеров: {}; прочих ошибок: {}.{trash_note}{restore_note}{hibernation_note}{component_note}",
         format_size(report.freed_bytes),
         report.freed_files,
         report.skipped_locked,
         report.skipped_protected,
         report.skipped_other
     );
-    let warning = report.skipped_locked > 0 || report.skipped_other > 0;
+    let command_failed = report.hibernation.failed()
+        || report.hibernation.admin_required()
+        || report.component_cleanup.failed()
+        || report.component_cleanup.admin_required();
+    let warning = report.skipped_locked > 0 || report.skipped_other > 0 || command_failed;
+    let command_succeeded = report.hibernation.succeeded() || report.component_cleanup.succeeded();
     app.system.status = Some((text.clone(), warning));
     app.set_status(text, warning);
     app.play_sound(
-        if warning || (report.freed_files == 0 && report.trashed_bytes == 0) {
+        if warning || (report.freed_files == 0 && report.trashed_bytes == 0 && !command_succeeded) {
             SoundEvent::Warning
         } else {
             SoundEvent::ActionSuccess
@@ -525,12 +664,35 @@ fn start_system_clean(app: &mut VideoDupesApp, ctx: &egui::Context) {
     };
     let tx = app.tx.clone();
     let ctx = ctx.clone();
+    let progress = Arc::new(std::sync::Mutex::new(
+        "Очистка выбранных категорий…".to_string(),
+    ));
+    app.system.clean_progress = Some(progress.clone());
     ctx.request_repaint();
     std::thread::spawn(move || {
-        let report = system::clean_selected_with_options(&locations, &selected, &options, cancel);
+        let report = system::clean_selected_with_options_and_progress(
+            &locations,
+            &selected,
+            &options,
+            cancel,
+            &|stage| {
+                if let Ok(mut text) = progress.lock() {
+                    *text = stage.to_string();
+                }
+                ctx.request_repaint();
+            },
+        );
         let _ = tx.send(UiMessage::SystemCleanFinished(Box::new(report)));
         ctx.request_repaint();
     });
+}
+
+/// Перечитывает сводку карантина (папки/объём) после фоновых операций.
+fn refresh_appdata_quarantine_state(app: &mut VideoDupesApp) {
+    let stats = system::appdata_quarantine_stats(&app.system.locations);
+    app.system.appdata_quarantine_folders = stats.folders;
+    app.system.appdata_quarantine_bytes = stats.bytes;
+    app.system.appdata_undo_available = system::appdata_quarantine_available(&app.system.locations);
 }
 
 pub(super) fn handle_appdata_scan_finished(
@@ -539,7 +701,7 @@ pub(super) fn handle_appdata_scan_finished(
 ) -> bool {
     app.system.appdata_scanning = false;
     let _ = app.system.appdata_cancel.take();
-    app.system.appdata_undo_available = system::appdata_quarantine_available(&app.system.locations);
+    refresh_appdata_quarantine_state(app);
     if scan.cancelled {
         app.system.appdata_status = Some(("Сканирование APPDATA отменено.".to_string(), false));
         return false;
@@ -571,7 +733,9 @@ pub(super) fn handle_appdata_quarantine_finished(
 ) {
     app.system.appdata_moving = false;
     let _ = app.system.appdata_cancel.take();
-    app.system.appdata_undo_available = system::appdata_quarantine_available(&app.system.locations);
+    app.system.appdata_move_started = None;
+    app.system.appdata_move_current.clear();
+    refresh_appdata_quarantine_state(app);
     for path in &report.moved_paths {
         app.system.appdata_selected.remove(path);
         if app.system.appdata_inspected.as_ref() == Some(path) {
@@ -581,6 +745,15 @@ pub(super) fn handle_appdata_quarantine_finished(
     if let Some(scan) = app.system.appdata_scan.as_mut() {
         scan.folders
             .retain(|folder| !report.moved_paths.contains(&folder.path));
+    }
+    if report.moved > 0 {
+        app.audit_log = crate::audit_log::record(
+            crate::audit_log::AuditKind::Notice,
+            "ОЧИСТКА СИСТЕМЫ",
+            &format!("AppData: в карантин перенесено папок {}", report.moved),
+            report.files,
+            report.bytes,
+        );
     }
     let mut message = format!(
         "В карантин перенесено папок: {} ({}); пропущено: {}.",
@@ -612,11 +785,20 @@ pub(super) fn handle_appdata_undo_finished(
 ) {
     app.system.appdata_undoing = false;
     let _ = app.system.appdata_cancel.take();
-    app.system.appdata_undo_available = system::appdata_quarantine_available(&app.system.locations);
+    refresh_appdata_quarantine_state(app);
     if report.restored > 0 {
         app.system.appdata_scan = None;
         app.system.appdata_selected.clear();
         app.system.appdata_inspected = None;
+    }
+    if report.restored > 0 {
+        app.audit_log = crate::audit_log::record(
+            crate::audit_log::AuditKind::Notice,
+            "ОЧИСТКА СИСТЕМЫ",
+            "AppData: восстановлено из карантина",
+            report.restored as u64,
+            report.restored_bytes,
+        );
     }
     let mut message = format!(
         "Восстановлено папок: {} ({}); пропущено: {}; осталось в карантине: {}.",
@@ -624,6 +806,43 @@ pub(super) fn handle_appdata_undo_finished(
         format_size(report.restored_bytes),
         report.skipped,
         report.remaining
+    );
+    if let Some(first_error) = report.errors.first() {
+        message.push_str(&format!(" Первая причина пропуска: {first_error}"));
+    }
+    let warning = report.skipped > 0 || !report.errors.is_empty();
+    app.system.appdata_status = Some((message.clone(), warning));
+    app.set_status(message, warning);
+    app.play_sound(if warning {
+        SoundEvent::Warning
+    } else {
+        SoundEvent::ActionSuccess
+    });
+    ctx.request_repaint();
+}
+
+pub(super) fn handle_appdata_cleanup_finished(
+    app: &mut VideoDupesApp,
+    report: system::AppDataQuarantineCleanReport,
+    ctx: &egui::Context,
+) {
+    app.system.appdata_cleaning = false;
+    app.system.appdata_cleanup_open = false;
+    refresh_appdata_quarantine_state(app);
+    if report.trashed > 0 || report.bytes > 0 {
+        app.audit_log = crate::audit_log::record(
+            crate::audit_log::AuditKind::Freed,
+            "ОЧИСТКА СИСТЕМЫ",
+            "Очистка карантина AppData (в Корзину)",
+            report.trashed as u64,
+            report.bytes,
+        );
+    }
+    let mut message = format!(
+        "Отправлено в корзину папок карантина: {} ({}); пропущено: {}.",
+        report.trashed,
+        format_size(report.bytes),
+        report.skipped
     );
     if let Some(first_error) = report.errors.first() {
         message.push_str(&format!(" Первая причина пропуска: {first_error}"));
@@ -709,8 +928,14 @@ fn start_appdata_quarantine(app: &mut VideoDupesApp, ctx: &egui::Context) {
         return;
     }
     app.system.appdata_moving = true;
+    app.system.appdata_move_processed = 0;
+    app.system.appdata_move_moved = 0;
+    app.system.appdata_move_total = requests.len();
+    app.system.appdata_move_current.clear();
+    app.system.appdata_move_started = Some(ctx.input(|input| input.time));
     app.system.appdata_status = Some((
-        "Перенос отмеченных папок в _VOID_APPDATA_QUARANTINE…".to_string(),
+        "Перенос отмеченных папок в %LOCALAPPDATA%\\VOID_CLEANER\\_VOID_APPDATA_QUARANTINE…"
+            .to_string(),
         false,
     ));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -718,10 +943,46 @@ fn start_appdata_quarantine(app: &mut VideoDupesApp, ctx: &egui::Context) {
     let locations = app.system.locations.clone();
     let tx = app.tx.clone();
     let ctx = ctx.clone();
+    let progress_tx = tx.clone();
+    let progress_ctx = ctx.clone();
     ctx.request_repaint();
     std::thread::spawn(move || {
-        let report = system::quarantine_appdata_folders(&locations, &requests, cancel);
+        let mut progress = |processed: usize, moved: usize, total: usize, current: &str| {
+            let _ = progress_tx.send(UiMessage::AppDataQuarantineProgress {
+                processed,
+                moved,
+                total,
+                current: current.to_string(),
+            });
+            progress_ctx.request_repaint();
+        };
+        let report = system::quarantine_appdata_folders_with_progress(
+            &locations,
+            &requests,
+            cancel,
+            &mut progress,
+        );
         let _ = tx.send(UiMessage::AppDataQuarantineFinished(Box::new(report)));
+        ctx.request_repaint();
+    });
+}
+
+fn start_appdata_cleanup(app: &mut VideoDupesApp, ctx: &egui::Context) {
+    if app.system.is_busy() || app.system.appdata_quarantine_folders == 0 {
+        return;
+    }
+    app.system.appdata_cleaning = true;
+    app.system.appdata_status = Some((
+        "Отправка папок карантина в корзину Windows…".to_string(),
+        false,
+    ));
+    let locations = app.system.locations.clone();
+    let tx = app.tx.clone();
+    let ctx = ctx.clone();
+    ctx.request_repaint();
+    std::thread::spawn(move || {
+        let report = system::clean_appdata_quarantine(&locations);
+        let _ = tx.send(UiMessage::AppDataCleanupFinished(Box::new(report)));
         ctx.request_repaint();
     });
 }
@@ -840,14 +1101,19 @@ pub(super) fn show_appdata_workspace(app: &mut VideoDupesApp, ctx: &egui::Contex
             if app.system.appdata_scanning
                 || app.system.appdata_moving
                 || app.system.appdata_undoing
+                || app.system.appdata_cleaning
             {
                 show_appdata_progress(ui, app, &mut actions);
                 ui.add_space(10.0);
             }
             let scanning = app.system.appdata_scanning;
             if let Some(scan) = app.system.appdata_scan.clone() {
-                show_appdata_list(ui, app, &scan);
-            } else if !scanning && !app.system.appdata_moving && !app.system.appdata_undoing {
+                show_appdata_list(ui, app, &scan, &mut actions);
+            } else if !scanning
+                && !app.system.appdata_moving
+                && !app.system.appdata_undoing
+                && !app.system.appdata_cleaning
+            {
                 Frame::new()
                     .fill(CARD)
                     .stroke(Stroke::new(1.0_f32, CARD_BORDER))
@@ -873,6 +1139,12 @@ pub(super) fn show_appdata_workspace(app: &mut VideoDupesApp, ctx: &egui::Contex
             }
         });
 
+    if app.system.appdata_cleanup_open {
+        show_appdata_cleanup_modal(app, ctx, &mut actions);
+    }
+    if actions.close_cleanup {
+        app.system.appdata_cleanup_open = false;
+    }
     if actions.refresh_locations {
         let mut refreshed = SystemLocations::detect();
         refreshed.dev_roots = std::mem::take(&mut app.system.locations.dev_roots);
@@ -880,8 +1152,7 @@ pub(super) fn show_appdata_workspace(app: &mut VideoDupesApp, ctx: &egui::Contex
         app.system.appdata_scan = None;
         app.system.appdata_selected.clear();
         app.system.appdata_inspected = None;
-        app.system.appdata_undo_available =
-            system::appdata_quarantine_available(&app.system.locations);
+        refresh_appdata_quarantine_state(app);
         app.system.appdata_status = Some((
             "Пути %LOCALAPPDATA% / %APPDATA% перечитаны из окружения.".to_string(),
             false,
@@ -904,11 +1175,135 @@ pub(super) fn show_appdata_workspace(app: &mut VideoDupesApp, ctx: &egui::Contex
     if actions.start_undo {
         start_appdata_undo(app, ctx);
     }
+    if actions.start_cleanup {
+        start_appdata_cleanup(app, ctx);
+    }
+    if actions.open_quarantine {
+        actions.open_folder = Some(system::appdata_quarantine_open_root(&app.system.locations));
+    }
     if let Some(path) = actions.open_selected.take() {
-        if let Err(error) = system::reveal_in_explorer(&path) {
-            app.system.appdata_status = Some((error, true));
+        if let Err(error) = open_in_explorer(&path) {
+            let message = format!("Не удалось открыть папку в Проводнике: {error}");
+            app.system.appdata_status = Some((message.clone(), true));
+            app.set_status(message, true);
         }
     }
+    if let Some(path) = actions.open_folder.take() {
+        if let Err(error) = open_in_explorer(&path) {
+            let message = format!("Не удалось открыть папку в Проводнике: {error}");
+            app.system.appdata_status = Some((message.clone(), true));
+            app.set_status(message, true);
+        }
+    }
+}
+
+/// Открывает именно указанную папку (без выделения родителя) в Проводнике.
+#[cfg(windows)]
+fn open_in_explorer(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // `canonicalize()` добавляет префикс `\\?\`, который ShellExecuteW и
+    // cmd/start могут отвергать. Снимаем его.
+    let text = path.to_string_lossy();
+    let clean = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    };
+    // Если передан файл — берём его родителя; если путь уже не существует —
+    // поднимаемся до ближайшего существующего каталога.
+    let mut target = clean.clone();
+    if std::fs::symlink_metadata(&target).is_ok_and(|meta| !meta.is_dir()) {
+        if let Some(parent) = target.parent() {
+            target = parent.to_path_buf();
+        }
+    }
+    while !target.is_dir() {
+        match target.parent() {
+            Some(parent) if parent != target.as_path() => target = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    if !target.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "папка не найдена: {} (исходный путь: {})",
+                target.display(),
+                path.display()
+            ),
+        ));
+    }
+
+    let path_wide: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb_wide: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: строки нуль-терминированы и живут до конца вызова. COM
+    // инициализируется в STA, как требует документация ShellExecuteW;
+    // CoUninitialize вызывается только при успешной инициализации.
+    let init = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb_wide.as_ptr(),
+            path_wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if init >= 0 {
+        unsafe { CoUninitialize() };
+    }
+    // Значение > 32 — успех; иначе это код ошибки оболочки.
+    if result as isize > 32 {
+        return Ok(());
+    }
+
+    // Надёжный запасной путь: `cmd /C start "" "папка"` открывает каталог в
+    // Проводнике. Важно: rundll32 url.dll,FileProtocolHandler с сырым путём
+    // молча завершается, не открывая ничего, поэтому он больше не используется.
+    let clean_text = target.to_string_lossy().into_owned();
+    match std::process::Command::new("cmd.exe")
+        .args(["/C", "start", "", &clean_text])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(_) => Ok(()),
+        Err(error) => Err(std::io::Error::new(
+            error.kind(),
+            format!(
+                "ShellExecuteW вернул код {}; cmd /C start не запустился ({error}); путь: {}",
+                result as isize, clean_text
+            ),
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+fn open_in_explorer(path: &std::path::Path) -> std::io::Result<()> {
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
 }
 
 fn appdata_config_heading(ui: &mut Ui, title: &str) {
@@ -929,7 +1324,8 @@ fn show_appdata_sidebar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut AppD
         .auto_shrink([false, false])
         .show(ui, |ui| {
             restore_content_visuals(ui);
-            ui.set_width(ui.available_width());
+            // Резерв под полосу прокрутки, чтобы карточки не пересекали её.
+            ui.set_width((ui.available_width() - 10.0).max(120.0));
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let busy = app.system.is_busy();
             let mut changed = false;
@@ -1008,11 +1404,11 @@ fn show_appdata_sidebar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut AppD
                     ui.label(
                         RichText::new("Никогда не попадают: Microsoft, Windows, Packages, Temp, ConnectedDevicesPlatform, D3DSCache, Publishers, NVIDIA, AMD, Intel; браузеры, мессенджеры и лаунчеры (Google, Mozilla, Yandex, Brave, Opera, Telegram, Discord, Steam, Epic Games, GOG, Battle.net), а также папки, совпадающие с установленными программами из Program Files и реестра Uninstall.")
                             .size(11.0)
-                            .color(Color32::from_rgb(214, 170, 140)),
+                            .color(Color32::from_rgb(185, 190, 205)),
                     );
                     ui.add_space(3.0);
                     ui.label(
-                        RichText::new("Ничего не удаляется безвозвратно: только перенос в _VOID_APPDATA_QUARANTINE с откатом.")
+                        RichText::new("Ничего не удаляется безвозвратно: только перенос в %LOCALAPPDATA%\\VOID_CLEANER\\_VOID_APPDATA_QUARANTINE с откатом.")
                             .size(11.0)
                             .color(MUTED),
                     );
@@ -1072,7 +1468,7 @@ fn show_appdata_sidebar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut AppD
                 ui.add_space(5.0);
                 ui.label(
                     RichText::new(text).size(11.5).color(if *error {
-                        Color32::from_rgb(222, 150, 130)
+                        Color32::from_rgb(225, 42, 58)
                     } else {
                         TEXT
                     }),
@@ -1096,12 +1492,15 @@ fn show_appdata_sidebar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut AppD
 }
 
 fn show_appdata_progress(ui: &mut Ui, app: &VideoDupesApp, actions: &mut AppDataUiActions) {
+    let now = ui.input(|input| input.time);
     let cancelling = app.system.is_cancelling();
     let (done, total) = app.system.appdata_progress;
     let title = if app.system.appdata_moving {
         "ПЕРЕНОС В КАРАНТИН"
     } else if app.system.appdata_undoing {
         "ВОССТАНОВЛЕНИЕ ИЗ КАРАНТИНА"
+    } else if app.system.appdata_cleaning {
+        "ОЧИСТКА КАРАНТИНА"
     } else {
         "ФОНОВОЕ СКАНИРОВАНИЕ APPDATA"
     };
@@ -1115,6 +1514,8 @@ fn show_appdata_progress(ui: &mut Ui, app: &VideoDupesApp, actions: &mut AppData
         }
     } else if app.system.appdata_moving {
         "Повторная проверка снимка и безопасный перенос выбранных папок.".to_string()
+    } else if app.system.appdata_cleaning {
+        "Безопасная отправка папок карантина в корзину Windows (FOF_ALLOWUNDO).".to_string()
     } else {
         "Возврат последнего пакета на исходные места без перезаписи.".to_string()
     };
@@ -1133,7 +1534,7 @@ fn show_appdata_progress(ui: &mut Ui, app: &VideoDupesApp, actions: &mut AppData
                     ui.label(RichText::new(title).size(14.0).color(WHITE).strong());
                     ui.label(RichText::new(subtitle).size(11.5).color(MUTED));
                 });
-                if !app.system.appdata_undoing {
+                if !app.system.appdata_undoing && !app.system.appdata_cleaning {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let label = if cancelling {
                             "ОСТАНОВКА…"
@@ -1179,8 +1580,171 @@ fn show_appdata_progress(ui: &mut Ui, app: &VideoDupesApp, actions: &mut AppData
                     CornerRadius::ZERO,
                     ACCENT_BRIGHT,
                 );
+            } else if app.system.appdata_moving {
+                ui.add_space(6.0);
+                let processed = app.system.appdata_move_processed;
+                let moved = app.system.appdata_move_moved;
+                let total = app.system.appdata_move_total;
+                let fraction = if total > 0 {
+                    (processed as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (track, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
+                let line = Rect::from_min_max(
+                    pos2(track.left(), track.center().y - 2.5),
+                    pos2(track.right(), track.center().y + 2.5),
+                );
+                ui.painter()
+                    .rect_filled(line, CornerRadius::ZERO, Color32::from_rgb(30, 30, 38));
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        line.min,
+                        pos2(line.left() + line.width() * fraction, line.max.y),
+                    ),
+                    CornerRadius::ZERO,
+                    Color32::from_rgb(235, 24, 42),
+                );
+                if !app.system.appdata_move_current.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Текущая папка: {}",
+                            app.system.appdata_move_current
+                        ))
+                        .size(11.0)
+                        .color(TEXT),
+                    );
+                }
+                ui.add_space(2.0);
+                let elapsed = app
+                    .system
+                    .appdata_move_started
+                    .map(|started| (now - started).max(0.0))
+                    .unwrap_or(0.0);
+                let remaining = total.saturating_sub(processed);
+                let eta_text = if total > 0 && processed > 0 && elapsed > 0.0 {
+                    let seconds = (elapsed / processed as f64 * remaining as f64).ceil() as u64;
+                    format!("Осталось: ~{seconds} сек")
+                } else {
+                    "Осталось: оценка…".to_string()
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Перенесено: {moved} из {total}"))
+                            .size(11.5)
+                            .color(ACCENT_BRIGHT)
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(eta_text).size(11.5).color(TEXT));
+                    });
+                });
+            } else if app.system.appdata_undoing || app.system.appdata_cleaning {
+                ui.add_space(6.0);
+                ui.add(egui::Spinner::new().size(14.0));
             }
         });
+}
+
+fn show_appdata_cleanup_modal(
+    app: &mut VideoDupesApp,
+    ctx: &egui::Context,
+    actions: &mut AppDataUiActions,
+) {
+    let modal = egui::Modal::new(egui::Id::new("vd_appdata_cleanup_confirm"))
+        .frame(
+            Frame::new()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0_f32, ACCENT_BRIGHT))
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(Margin::symmetric(20, 16)),
+        )
+        .backdrop_color(Color32::from_black_alpha(210));
+    let response = modal.show(ctx, |ui| {
+        ui.set_width(680.0);
+        ui.label(
+            RichText::new("ВНИМАНИЕ: ОЧИСТКА КАРАНТИНА APPDATA")
+                .size(17.0)
+                .color(ACCENT_BRIGHT)
+                .strong(),
+        );
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new("Перед удалением настоятельно рекомендуется вручную открыть папку карантина и проверить её содержимое, чтобы убедиться, что в ней не остались нужные сохранения игр, профили или настройки программ.")
+                .size(12.8)
+                .color(TEXT),
+        );
+        ui.add_space(7.0);
+        ui.label(
+            RichText::new(format!(
+                "Папок в карантине: {} · Объём: {}",
+                app.system.appdata_quarantine_folders,
+                format_size(app.system.appdata_quarantine_bytes)
+            ))
+            .size(12.8)
+            .color(ACCENT_BRIGHT)
+            .strong(),
+        );
+        ui.label(
+            RichText::new(
+                system::appdata_quarantine_open_root(&app.system.locations)
+                    .display()
+                    .to_string(),
+            )
+            .size(10.8)
+            .color(MUTED),
+        );
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new("Папки будут перемещены в корзину Windows (FOF_ALLOWUNDO), а не удалены безвозвратно. При необходимости их можно восстановить из корзины.")
+                .size(12.0)
+                .color(Color32::from_rgb(185, 190, 205)),
+        );
+        ui.add_space(10.0);
+        draw_hrule(ui);
+        ui.add_space(8.0);
+        if app.system.appdata_cleaning {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("ОТПРАВКА В КОРЗИНУ…")
+                        .size(12.0)
+                        .color(ACCENT_BRIGHT)
+                        .strong(),
+                );
+            });
+        } else {
+            ui.horizontal(|ui| {
+                if outline_button(ui, "ОТМЕНА").clicked() {
+                    actions.close_cleanup = true;
+                }
+                if outline_button(ui, "ОТКРЫТЬ ПАПКУ КАРАНТИНА").clicked() {
+                    actions.open_quarantine = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if cut_button_sized(
+                        ui,
+                        "УДАЛИТЬ В КОРЗИНУ",
+                        Some(220.0),
+                        Color32::from_rgb(168, 24, 32),
+                        WHITE,
+                        true,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.start_cleanup = true;
+                    }
+                });
+            });
+        }
+    });
+    if response.should_close() && !app.system.appdata_cleaning {
+        actions.close_cleanup = true;
+    }
 }
 
 fn show_appdata_charts(ui: &mut Ui, app: &mut VideoDupesApp, now: f64) {
@@ -1262,7 +1826,127 @@ fn show_appdata_charts(ui: &mut Ui, app: &mut VideoDupesApp, now: f64) {
     }
 }
 
-fn show_appdata_list(ui: &mut Ui, app: &mut VideoDupesApp, scan: &system::AppDataScan) {
+/// Тёмная кнопка с crimson-рамкой для панели массового выбора.
+fn appdata_toolbar_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
+    let width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(11.0), WHITE)
+        .size()
+        .x
+        + 22.0;
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, 26.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hovered = enabled && response.hovered();
+    let fill = if !enabled {
+        Color32::from_rgb(20, 17, 21)
+    } else if hovered {
+        Color32::from_rgb(92, 20, 28)
+    } else {
+        Color32::from_rgb(26, 17, 22)
+    };
+    let stroke = if !enabled {
+        Color32::from_rgb(54, 32, 38)
+    } else if hovered {
+        ACCENT_BRIGHT
+    } else {
+        Color32::from_rgb(0x8E, 0x18, 0x24)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, stroke),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(11.0),
+        if enabled { WHITE } else { MUTED },
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// Компактная кнопка «ПАПКА» справа в строке результата.
+fn appdata_folder_button(ui: &mut Ui, enabled: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(62.0, 22.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hovered = enabled && response.hovered();
+    let fill = if hovered {
+        Color32::from_rgb(104, 22, 31)
+    } else {
+        Color32::from_rgb(30, 17, 22)
+    };
+    let stroke = if hovered {
+        ACCENT_BRIGHT
+    } else {
+        Color32::from_rgb(0x8E, 0x18, 0x24)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(3), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0_f32, stroke),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "ПАПКА",
+        FontId::proportional(10.0),
+        if enabled { WHITE } else { MUTED },
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// Тонкий скроллбар результатов в тёмно-бордовых тонах (вместо светлого).
+fn style_appdata_results_scroll(ui: &mut Ui) {
+    style_thin_scroll(ui);
+    let mut style = (**ui.style()).clone();
+    let idle = Color32::from_rgb(0x5A, 0x14, 0x1D);
+    let hot = Color32::from_rgb(0x8C, 0x1E, 0x2B);
+    style.visuals.widgets.inactive.bg_fill = idle;
+    style.visuals.widgets.inactive.weak_bg_fill = idle;
+    style.visuals.widgets.inactive.bg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgb(0x7A, 0x1C, 0x27));
+    style.visuals.widgets.hovered.bg_fill = hot;
+    style.visuals.widgets.hovered.weak_bg_fill = hot;
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_BRIGHT);
+    style.visuals.widgets.active.bg_fill = hot;
+    style.visuals.widgets.active.weak_bg_fill = hot;
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_BRIGHT);
+    style.visuals.widgets.open.bg_fill = idle;
+    style.visuals.widgets.open.weak_bg_fill = idle;
+    ui.set_style(style);
+}
+
+fn show_appdata_list(
+    ui: &mut Ui,
+    app: &mut VideoDupesApp,
+    scan: &system::AppDataScan,
+    actions: &mut AppDataUiActions,
+) {
     let busy = app.system.is_busy();
     Frame::new()
         .fill(CARD)
@@ -1300,6 +1984,39 @@ fn show_appdata_list(ui: &mut Ui, app: &mut VideoDupesApp, scan: &system::AppDat
                 );
                 return;
             }
+            // Массовый выбор: кнопки над списком, каждая с тёмно-бордовой
+            // рамкой и светлым hover-состоянием.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                if appdata_toolbar_button(ui, "ВЫБРАТЬ ВСЁ", !busy).clicked() {
+                    app.system.appdata_selected =
+                        scan.folders.iter().map(|folder| folder.path.clone()).collect();
+                }
+                if appdata_toolbar_button(ui, "СНЯТЬ ВСЁ", !busy).clicked() {
+                    app.system.appdata_selected.clear();
+                }
+                if appdata_toolbar_button(ui, "ВЫБРАТЬ LOCAL", !busy)
+                    .on_hover_text(APPDATA_LOCAL_TOOLTIP)
+                    .clicked()
+                {
+                    for folder in &scan.folders {
+                        if matches!(folder.scope, system::AppDataScope::Local) {
+                            app.system.appdata_selected.insert(folder.path.clone());
+                        }
+                    }
+                }
+                if appdata_toolbar_button(ui, "ВЫБРАТЬ ROAMING", !busy)
+                    .on_hover_text(APPDATA_ROAMING_TOOLTIP)
+                    .clicked()
+                {
+                    for folder in &scan.folders {
+                        if matches!(folder.scope, system::AppDataScope::Roaming) {
+                            app.system.appdata_selected.insert(folder.path.clone());
+                        }
+                    }
+                }
+            });
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.add_space(26.0);
                 ui.label(
@@ -1309,6 +2026,13 @@ fn show_appdata_list(ui: &mut Ui, app: &mut VideoDupesApp, scan: &system::AppDat
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("ПРОВОДНИК")
+                            .size(10.5)
+                            .color(INSPECTOR_LABEL)
+                            .strong(),
+                    );
+                    ui.add_space(8.0);
                     ui.label(
                         RichText::new("РАЗМЕР")
                             .size(10.5)
@@ -1332,15 +2056,21 @@ fn show_appdata_list(ui: &mut Ui, app: &mut VideoDupesApp, scan: &system::AppDat
                 });
             });
             ui.add_space(2.0);
-            style_thin_scroll(ui);
-            egui::ScrollArea::vertical()
-                .id_salt("vd_appdata_results")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    restore_content_visuals(ui);
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
-                    for folder in &scan.folders {
+            ui.scope(|ui| {
+                style_appdata_results_scroll(ui);
+                egui::ScrollArea::vertical()
+                    .id_salt("vd_appdata_results")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        restore_content_visuals(ui);
+                        ui.set_width(ui.available_width());
+                        // Резерв 14 px справа: скроллбар не перекрывает рамки
+                        // строк и правое выравнивание размеров.
+                        let rows_width = (ui.available_width() - 14.0).max(120.0);
+                        ui.scope(|ui| {
+                            ui.set_width(rows_width);
+                            ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+                            for folder in &scan.folders {
                         let path = folder.path.clone();
                         let inspected = app.system.appdata_inspected.as_ref() == Some(&path);
                         let mut checked = app.system.appdata_selected.contains(&path);
@@ -1377,61 +2107,84 @@ fn show_appdata_list(ui: &mut Ui, app: &mut VideoDupesApp, scan: &system::AppDat
                                         .file_name()
                                         .map(|name| name.to_string_lossy().to_string())
                                         .unwrap_or_default();
-                                    let name_width = (ui.available_width() - 218.0).max(90.0);
-                                    let name_response = ui.add_sized(
-                                        [name_width, 20.0],
-                                        egui::Label::new(
-                                            RichText::new(name.clone())
-                                                .size(12.5)
-                                                .color(if inspected { WHITE } else { TEXT })
-                                                .strong(),
+                                    let name_width = (ui.available_width() - 300.0).max(72.0);
+                                    let name_response = ui
+                                        .add_sized(
+                                            [name_width, 20.0],
+                                            egui::Label::new(
+                                                RichText::new(name.clone())
+                                                    .size(12.5)
+                                                    .color(if inspected { WHITE } else { TEXT })
+                                                    .strong(),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
                                         )
-                                        .truncate()
-                                        .sense(Sense::click()),
-                                    );
+                                        .on_hover_text(folder.reason.clone());
                                     if name_response.clicked() {
                                         app.system.appdata_inspected = Some(path.clone());
                                     }
                                     if name_response.hovered() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
-                                    let (scope_color, scope_fill) = match folder.scope {
+                                    attribute_badges(ui, &path);
+                                    let (scope_color, scope_fill, scope_tooltip) = match folder.scope {
                                         system::AppDataScope::Local => (
-                                            Color32::from_rgb(232, 150, 90),
-                                            Color32::from_rgb(46, 28, 18),
+                                            Color32::from_rgb(225, 52, 68),
+                                            Color32::from_rgb(42, 11, 16),
+                                            APPDATA_LOCAL_TOOLTIP,
                                         ),
                                         system::AppDataScope::Roaming => (
-                                            Color32::from_rgb(160, 180, 232),
-                                            Color32::from_rgb(24, 30, 48),
+                                            Color32::from_rgb(165, 180, 205),
+                                            Color32::from_rgb(26, 31, 43),
+                                            APPDATA_ROAMING_TOOLTIP,
                                         ),
                                     };
-                                    ui.allocate_ui_with_layout(
+                                    // Бейдж области — самостоятельный
+                                    // интерактивный элемент с Sense::hover():
+                                    // его подсказка не перекрывается строкой.
+                                    let (badge_rect, badge_response) = ui.allocate_exact_size(
                                         vec2(58.0, 20.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            Frame::new()
-                                                .fill(scope_fill)
-                                                .corner_radius(CornerRadius::same(2))
-                                                .inner_margin(Margin::symmetric(5, 2))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new(folder.scope.label())
-                                                            .size(10.5)
-                                                            .color(scope_color)
-                                                            .strong(),
-                                                    );
-                                                });
-                                        },
+                                        Sense::hover(),
                                     );
+                                    let badge_painter = ui.painter();
+                                    badge_painter.rect_filled(
+                                        badge_rect,
+                                        CornerRadius::same(2),
+                                        scope_fill,
+                                    );
+                                    badge_painter.rect_stroke(
+                                        badge_rect,
+                                        CornerRadius::same(2),
+                                        Stroke::new(1.0_f32, scope_color.gamma_multiply(0.45)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    badge_painter.text(
+                                        badge_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        folder.scope.label(),
+                                        FontId::proportional(10.5),
+                                        scope_color,
+                                    );
+                                    let _ = badge_response.on_hover_text(scope_tooltip);
                                     ui.add_sized(
                                         [56.0, 20.0],
                                         egui::Label::new(
                                             RichText::new(format!("{} дн.", folder.age_days))
                                                 .size(11.5)
-                                                .color(MUTED),
+                                                .color(Color32::from_rgb(185, 190, 205)),
                                         ),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if appdata_folder_button(ui, !busy)
+                                            .on_hover_text(
+                                                "Открыть эту папку в Проводнике Windows",
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.open_folder = Some(path.clone());
+                                        }
+                                        ui.add_space(6.0);
                                         ui.label(
                                             RichText::new(format_size(folder.bytes))
                                                 .size(12.5)
@@ -1440,11 +2193,11 @@ fn show_appdata_list(ui: &mut Ui, app: &mut VideoDupesApp, scan: &system::AppDat
                                         );
                                     });
                                 });
-                            })
-                            .response
-                            .on_hover_text(folder.reason.clone());
-                    }
-                });
+                            });
+                            }
+                        });
+                    });
+            });
         });
 }
 
@@ -1510,6 +2263,25 @@ fn show_appdata_action_bar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut A
                     actions.start_undo = true;
                 }
             }
+            if app.system.appdata_quarantine_folders > 0 {
+                ui.add_space(4.0);
+                if cut_button_sized(
+                    ui,
+                    "ОЧИСТИТЬ КАРАНТИН",
+                    Some(210.0),
+                    Color32::from_rgb(48, 20, 26),
+                    WHITE,
+                    false,
+                    !busy,
+                )
+                .on_hover_text(
+                    "Открыть предупреждение и отправить папки карантина в корзину Windows",
+                )
+                .clicked()
+                {
+                    app.system.appdata_cleanup_open = true;
+                }
+            }
         });
     });
 }
@@ -1521,7 +2293,14 @@ fn appdata_inspector_row(ui: &mut Ui, label: &str, value: &str) {
             .color(ACCENT_BRIGHT)
             .strong(),
     );
-    ui.add(egui::Label::new(RichText::new(value).size(11.5).color(TEXT)).wrap());
+    ui.add(
+        egui::Label::new(
+            RichText::new(value)
+                .size(11.5)
+                .color(Color32::from_rgb(185, 190, 205)),
+        )
+        .wrap(),
+    );
     ui.add_space(2.0);
 }
 
@@ -1603,6 +2382,7 @@ fn show_appdata_inspector(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut Ap
                             .color(ACCENT_BRIGHT)
                             .strong(),
                         );
+                        attribute_badges(ui, &folder.path);
                         ui.add_space(2.0);
                         appdata_inspector_row(
                             ui,
@@ -1906,7 +2686,7 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
                 ui.label(
                     RichText::new("КЭШИ РАЗРАБОТКИ, ШЕЙДЕРОВ И ЛАУНЧЕРОВ: перечисленные кэши и отмеченные ниже каталоги сборки будут перемещены в корзину Windows. Папки из списка «ТОЛЬКО ПРЕДПРОСМОТР» не удаляются никогда.")
                         .size(12.0)
-                        .color(Color32::from_rgb(210, 150, 120)),
+                        .color(Color32::from_rgb(185, 190, 205)),
                 );
                 if chosen_build.is_empty() {
                     ui.label(
@@ -1958,7 +2738,7 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
                 ui.label(
                     RichText::new("🛡 Базовый белый список путей всё равно блокирует профили браузеров и файлы Login Data, Cookies, Web Data, Local State.")
                         .size(12.0)
-                        .color(Color32::from_rgb(210, 150, 120)),
+                        .color(Color32::from_rgb(185, 190, 205)),
                 );
             }
             if chosen.iter().any(|(category, _, _)| *category == SystemCategory::WindowsUpdate) {
@@ -1972,13 +2752,13 @@ pub(super) fn show_system_workspace(app: &mut VideoDupesApp, ctx: &egui::Context
                 ui.label(
                     RichText::new("Очистить корзину без возможности восстановления")
                         .size(12.5)
-                        .color(Color32::from_rgb(242, 150, 130))
+                        .color(Color32::from_rgb(225, 42, 58))
                         .strong(),
                 );
                 ui.label(
                     RichText::new("Файлы будут удалены безвозвратно, минуя корзину Windows.")
                         .size(12.0)
-                        .color(Color32::from_rgb(210, 150, 120)),
+                        .color(Color32::from_rgb(185, 190, 205)),
                 );
             }
             ui.add_space(10.0);
@@ -2073,6 +2853,9 @@ fn show_sidebar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiActi
                 ui.add_space(10.0);
 
                 let top = ui.available_size();
+                // Резерв под полосу прокрутки: содержимое уже на 10 px, поэтому
+                // ползунок остаётся в собственном правом канале.
+                let content_width = (inner.x - 10.0).max(80.0);
                 ui.allocate_ui_with_layout(top, Layout::top_down(Align::LEFT), |ui| {
                     style_thin_scroll(ui);
                     egui::ScrollArea::vertical()
@@ -2086,12 +2869,12 @@ fn show_sidebar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiActi
                             // глифы не выглядывают из-за левой кромки.
                             let clip = ui.clip_rect().intersect(ui.max_rect());
                             ui.set_clip_rect(clip);
-                            ui.set_width(inner.x);
+                            ui.set_width(content_width);
                             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
                             volume_card(ui, app);
                             ui.add_space(10.0);
-                            if admin_card(ui, system::is_elevated(), inner.x) {
+                            if admin_card(ui, system::is_elevated(), content_width) {
                                 actions.relaunch_admin = true;
                             }
                             ui.add_space(10.0);
@@ -2114,7 +2897,7 @@ fn show_sidebar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiActi
                             }
                             ui.add_space(10.0);
                             if let Some(new_filter) =
-                                age_filter_selector(ui, app.system.age_filter, inner.x, busy)
+                                age_filter_selector(ui, app.system.age_filter, content_width, busy)
                             {
                                 if new_filter != app.system.age_filter {
                                     app.system.age_filter = new_filter;
@@ -2147,7 +2930,7 @@ fn show_sidebar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiActi
                             ui.add_space(10.0);
                             if system_analysis_button(
                                 ui,
-                                inner.x,
+                                content_width,
                                 if busy { !cancelling } else { true },
                                 scan_ready,
                                 app.system.scanning,
@@ -2183,7 +2966,7 @@ fn show_sidebar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiActi
                                 ui.add_space(5.0);
                                 ui.label(
                                     RichText::new(text).size(12.0).color(if *error {
-                                        Color32::from_rgb(222, 150, 130)
+                                        Color32::from_rgb(225, 42, 58)
                                     } else {
                                         TEXT
                                     }),
@@ -2257,8 +3040,8 @@ fn age_filter_selector(
 /// предлагает штатную очистку диска Windows; сам каталог не удаляется.
 fn show_windows_old_banner(ui: &mut Ui, bytes: u64, actions: &mut SystemUiActions) {
     Frame::new()
-        .fill(Color32::from_rgb(28, 22, 15))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(122, 84, 40)))
+        .fill(Color32::from_rgb(28, 14, 18))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(110, 34, 44)))
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
@@ -2272,7 +3055,7 @@ fn show_windows_old_banner(ui: &mut Ui, bytes: u64, actions: &mut SystemUiAction
                             format_size(bytes)
                         ))
                         .size(13.5)
-                        .color(Color32::from_rgb(242, 190, 110))
+                        .color(Color32::from_rgb(225, 42, 58))
                         .strong(),
                     );
                     ui.label(
@@ -2761,6 +3544,15 @@ fn system_analysis_button(
 /// Центральная панель прогресса активной операции с кнопкой остановки.
 fn show_system_progress(ui: &mut Ui, app: &VideoDupesApp, actions: &mut SystemUiActions) {
     let cancelling = app.system.is_cancelling();
+    let clean_stage = if app.system.cleaning {
+        app.system
+            .clean_progress
+            .as_ref()
+            .and_then(|progress| progress.lock().ok().map(|text| text.clone()))
+            .filter(|text| !text.is_empty())
+    } else {
+        None
+    };
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, CARD_BORDER))
@@ -2785,9 +3577,11 @@ fn show_system_progress(ui: &mut Ui, app: &VideoDupesApp, actions: &mut SystemUi
                     );
                     ui.label(
                         RichText::new(if cancelling {
-                            "Останавливаем задачу…"
+                            "Останавливаем задачу…".to_string()
+                        } else if let Some(stage) = clean_stage.clone() {
+                            stage
                         } else {
-                            "Идёт фоновая работа. Остановить можно в любой момент."
+                            "Идёт фоновая работа. Остановить можно в любой момент.".to_string()
                         })
                         .size(12.0)
                         .color(MUTED),
@@ -3167,6 +3961,7 @@ fn show_dev_category_contents(
                         .size(11.5)
                         .color(MUTED),
                     );
+                    attribute_badges(ui, &candidate.path);
                     checkbox
                 })
                 .inner;
@@ -3191,7 +3986,7 @@ fn show_dev_category_contents(
             "ТОЛЬКО ПРЕДПРОСМОТР — КРУПНЫЕ НЕАКТИВНЫЕ ПАПКИ В %LOCALAPPDATA% / %APPDATA%",
         )
         .size(11.5)
-        .color(Color32::from_rgb(242, 190, 110))
+        .color(Color32::from_rgb(185, 190, 205))
         .strong(),
     );
     ui.label(
@@ -3217,7 +4012,7 @@ fn show_dev_category_contents(
                 ui.label(
                     RichText::new(format_size(orphan.bytes))
                         .size(12.0)
-                        .color(Color32::from_rgb(242, 190, 110))
+                        .color(Color32::from_rgb(185, 190, 205))
                         .strong(),
                 );
                 ui.label(
@@ -3235,6 +4030,7 @@ fn show_dev_category_contents(
                         .size(11.5)
                         .color(MUTED),
                 );
+                attribute_badges(ui, &orphan.path);
             });
             ui.label(
                 RichText::new(format!("   {}", orphan.reason))
@@ -3438,7 +4234,7 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                 let dev_category = category == SystemCategory::DevCaches;
                 let cautious = category.cautious();
                 let badge_color = if cautious {
-                    Color32::from_rgb(242, 190, 110)
+                    Color32::from_rgb(225, 42, 58)
                 } else {
                     Color32::from_rgb(118, 214, 156)
                 };
@@ -3455,7 +4251,7 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                     badge_rect,
                     CornerRadius::same(2),
                     if cautious {
-                        Color32::from_rgb(42, 29, 17)
+                        Color32::from_rgb(42, 11, 16)
                     } else {
                         Color32::from_rgb(15, 38, 27)
                     },
@@ -3466,7 +4262,7 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                     Stroke::new(
                         1.0_f32,
                         if cautious {
-                            Color32::from_rgb(122, 84, 40)
+                            Color32::from_rgb(110, 34, 44)
                         } else {
                             Color32::from_rgb(38, 96, 64)
                         },
@@ -3481,9 +4277,31 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                     badge_galley,
                     badge_color,
                 );
+                if let Some(tooltip) = category.tooltip() {
+                    let help_pos = pos2(badge_rect.right() + 9.0, rect.center().y);
+                    painter.text(
+                        help_pos,
+                        Align2::CENTER_CENTER,
+                        "[?]",
+                        FontId::proportional(11.5),
+                        if hovered { WHITE } else { MUTED },
+                    );
+                    let help_rect = Rect::from_center_size(help_pos, vec2(22.0, 20.0));
+                    let _ = ui
+                        .interact(
+                            help_rect,
+                            ui.id().with(("vd_system_toggle_help", index)),
+                            Sense::hover(),
+                        )
+                        .on_hover_text(tooltip);
+                }
 
                 // Справа: объём и количество файлов.
                 let bytes_text = match &scan {
+                    Some(scan) if category == SystemCategory::Hibernation => {
+                        format!("{:.1} ГБ", scan.bytes as f64 / GIB)
+                    }
+                    Some(_) if category == SystemCategory::ComponentStore => "DISM".to_owned(),
                     Some(scan) => format_size(scan.bytes),
                     None if busy => "…".to_owned(),
                     None => "—".to_owned(),
@@ -3496,6 +4314,16 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                     if selected { ACCENT_BRIGHT } else { MUTED },
                 );
                 let files_text = match &scan {
+                    Some(scan) if category == SystemCategory::Hibernation => {
+                        if scan.files > 0 {
+                            "файл hiberfil.sys".to_owned()
+                        } else {
+                            "гибернация отключена".to_owned()
+                        }
+                    }
+                    Some(_) if category == SystemCategory::ComponentStore => {
+                        "очистка при запуске".to_owned()
+                    }
                     Some(scan) if dev_category => {
                         format!("кэш-файлов: {}", group_digits(scan.files))
                     }
@@ -3550,22 +4378,61 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                                 );
                             }
                             ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("ПУТИ ОЧИСТКИ")
-                                    .size(11.5)
-                                    .color(MUTED)
-                                    .strong(),
-                            );
-                            for folder in app.system.locations.folders(category) {
+                            if category == SystemCategory::Hibernation {
                                 ui.label(
-                                    RichText::new(format!("• {}", folder.display()))
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(118, 118, 132)),
+                                    RichText::new(
+                                        "Команда: powercfg.exe /h off. Файл hiberfil.sys находится в корне системного диска.",
+                                    )
+                                    .size(11.5)
+                                    .color(MUTED),
                                 );
+                            } else if category == SystemCategory::ComponentStore {
+                                ui.label(
+                                    RichText::new(
+                                        "Команда: Dism.exe /Online /Cleanup-Image /StartComponentCleanup.",
+                                    )
+                                    .size(11.5)
+                                    .color(MUTED),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("ПУТИ ОЧИСТКИ")
+                                        .size(11.5)
+                                        .color(MUTED)
+                                        .strong(),
+                                );
+                                for folder in app.system.locations.folders(category) {
+                                    ui.label(
+                                        RichText::new(format!("• {}", folder.display()))
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(118, 118, 132)),
+                                    );
+                                }
                             }
                             if let Some(scan) = scan.as_ref() {
                                 ui.add_space(5.0);
-                                if category == SystemCategory::RecycleBin {
+                                if category == SystemCategory::Hibernation {
+                                    ui.label(
+                                        RichText::new(if scan.bytes > 0 {
+                                            format!(
+                                                "Обнаружен hiberfil.sys размером {:.1} ГБ — это место освободится после отключения гибернации.",
+                                                scan.bytes as f64 / GIB
+                                            )
+                                        } else {
+                                            "hiberfil.sys не найден: гибернация уже отключена или файл недоступен.".to_string()
+                                        })
+                                        .size(11.5)
+                                        .color(MUTED),
+                                    );
+                                } else if category == SystemCategory::ComponentStore {
+                                    ui.label(
+                                        RichText::new(
+                                            "Точный объём неизвестен заранее: его определит и очистит DISM при запуске. Используются только штатные компоненты Windows.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUTED),
+                                    );
+                                } else if category == SystemCategory::RecycleBin {
                                     ui.label(
                                         RichText::new("Состав корзины скрыт оболочкой Windows; показан только суммарный объём.")
                                             .size(11.5)
@@ -3625,6 +4492,7 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                                                 .size(12.0)
                                                 .color(TEXT),
                                             );
+                                            attribute_badges(ui, &entry.path);
                                             if ui
                                                 .add_enabled(
                                                     !busy,
@@ -3634,17 +4502,31 @@ fn show_categories(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut SystemUiA
                                                 )
                                                 .clicked()
                                             {
-                                                if let Err(error) =
-                                                    system::reveal_in_explorer(&entry.path)
-                                                {
-                                                    app.system.status = Some((error, true));
+                                                let folder = if entry.path.is_dir() {
+                                                    entry.path.clone()
+                                                } else {
+                                                    entry
+                                                        .path
+                                                        .parent()
+                                                        .map(std::path::Path::to_path_buf)
+                                                        .unwrap_or_else(|| {
+                                                            entry.path.clone()
+                                                        })
+                                                };
+                                                if let Err(error) = open_in_explorer(&folder) {
+                                                    let message = format!(
+                                                        "Не удалось открыть папку в Проводнике: {error}"
+                                                    );
+                                                    app.system.status =
+                                                        Some((message.clone(), true));
+                                                    app.set_status(message, true);
                                                 }
                                             }
                                             if excluded {
                                                 ui.label(
                                                     RichText::new("В ИСКЛЮЧЕНИЯХ")
                                                         .size(10.5)
-                                                        .color(Color32::from_rgb(242, 190, 110)),
+                                                        .color(Color32::from_rgb(185, 190, 205)),
                                                 );
                                             } else if ui
                                                 .add_enabled(
@@ -4236,6 +5118,2696 @@ fn group_digits(value: u64) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// «МОНИТОР СИСТЕМЫ»: радиальные HUD-датчики, спарклайны и SMART-карточки
+// ---------------------------------------------------------------------------
+
+const MONITOR_GREEN: Color32 = Color32::from_rgb(0x2E, 0xCC, 0x71);
+const MONITOR_AMBER: Color32 = Color32::from_rgb(0xF5, 0xA6, 0x23);
+/// Критический алерт диагностики — фирменный crimson `#E50914`.
+const DIAG_CRITICAL: Color32 = Color32::from_rgb(0xE5, 0x09, 0x14);
+/// Предупреждение диагностики — янтарный `#F59E0B`.
+const DIAG_WARNING: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
+/// Информационная заметка — приглушённая сталь.
+const DIAG_INFO: Color32 = Color32::from_rgb(0x8A, 0x96, 0xA8);
+const MONITOR_TRACK: Color32 = Color32::from_rgb(31, 31, 40);
+const MONITOR_PANEL: Color32 = Color32::from_rgb(10, 10, 14);
+/// Единая высота всех трёх верхних HUD-карточек.
+const MONITOR_TOP_CARD_HEIGHT: f32 = 318.0;
+/// Чистый правый гуттер под плавающий скроллбар монитора.
+const MONITOR_SCROLLBAR_GUTTER: f32 = 14.0;
+
+#[derive(Default)]
+struct MonitorUiActions {
+    refresh_smart: bool,
+    copy_spec: bool,
+    copy_drive: Option<String>,
+    select: Option<char>,
+    analyze: Option<char>,
+    clean_junk: bool,
+    find_duplicates: bool,
+    clean_tails: bool,
+    open_explorer: Option<PathBuf>,
+}
+
+/// Сглаженные значения трёх верхних круговых датчиков, передаваемые в кадр.
+#[derive(Clone, Copy, Default)]
+struct MonitorGaugeAnim {
+    cpu: f32,
+    ram: f32,
+    storage: f32,
+}
+
+/// Суммарное заполнение всех томов: (процент, занято байт, всего байт).
+fn monitor_storage_usage(monitor: &DiskMonitorState) -> (f32, u64, u64) {
+    let mut used = 0u64;
+    let mut total = 0u64;
+    for volume in &monitor.volumes {
+        used = used.saturating_add(volume.used_bytes());
+        total = total.saturating_add(volume.total_bytes);
+    }
+    let percent = if total == 0 {
+        0.0
+    } else {
+        (used as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32
+    };
+    (percent, used, total)
+}
+
+/// Плавно подтягивает стрелки датчиков к целевым значениям. Шаг зависит от
+/// длительности кадра (`dt * 6.5`), поэтому скорость анимации одинакова при
+/// 30, 60 и 144 FPS. Возвращает `true`, пока стрелки ещё не догнали цель.
+fn advance_monitor_gauge_animation(
+    state: &mut SystemTabState,
+    now: f64,
+    cpu_target: f32,
+    ram_target: f32,
+    storage_target: f32,
+) -> bool {
+    let dt = state
+        .monitor_anim_time
+        .map(|previous| (now - previous).max(0.0) as f32)
+        .unwrap_or(1.0 / 60.0)
+        .min(0.25);
+    state.monitor_anim_time = Some(now);
+    let blend = (dt * 6.5).clamp(0.0, 1.0);
+    let mut settling = false;
+    for (value, target) in [
+        (&mut state.monitor_anim_cpu, cpu_target),
+        (&mut state.monitor_anim_ram, ram_target),
+        (&mut state.monitor_anim_storage, storage_target),
+    ] {
+        let target = target.clamp(0.0, 100.0);
+        *value += (target - *value) * blend;
+        if (target - *value).abs() <= 0.05 {
+            *value = target;
+        } else {
+            settling = true;
+        }
+    }
+    settling
+}
+
+/// Левая колонка «МОНИТОРА СИСТЕМЫ» в геометрии остальных подвкладок:
+/// быстрый выбор тома, сводка хранилища и ОЗУ, действия SMART и копирования.
+fn show_monitor_sidebar(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut MonitorUiActions) {
+    restore_content_visuals(ui);
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    style_thin_scroll(ui);
+    egui::ScrollArea::vertical()
+        .id_salt("vd_monitor_summary_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            ui.label(
+                RichText::new("СВОДКА УЗЛА // БЫСТРЫЙ ПЕРЕХОД")
+                    .size(12.0)
+                    .color(WHITE)
+                    .strong(),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("ТОМА · ПАМЯТЬ · SMART")
+                    .size(9.2)
+                    .color(MUTED)
+                    .strong(),
+            );
+            ui.add_space(8.0);
+            draw_hrule(ui);
+            ui.add_space(10.0);
+
+            let monitor = &app.system.monitor;
+            let drives = monitor.drives();
+            let (storage_percent, used, total) = monitor_storage_usage(monitor);
+            let ram_percent = (monitor.memory.load_percent as f32).clamp(0.0, 100.0);
+            let ram_detail = format!(
+                "{:.1} / {:.1} ГБ",
+                monitor.memory.used_gib(),
+                monitor.memory.total_gib()
+            );
+
+            ui.label(
+                RichText::new("БЫСТРЫЙ ПЕРЕХОД К ТОМУ")
+                    .size(9.2)
+                    .color(MUTED)
+                    .strong(),
+            );
+            ui.add_space(6.0);
+            if drives.is_empty() {
+                ui.label(RichText::new("ТОМА НЕ ОБНАРУЖЕНЫ").size(11.0).color(MUTED));
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for drive in &drives {
+                        let letter = drive.volume.letter;
+                        let selected = monitor.selected == Some(letter);
+                        let response = ui.add(
+                            egui::Button::new(
+                                RichText::new(format!("{letter}:\\"))
+                                    .size(11.5)
+                                    .color(if selected { WHITE } else { TEXT })
+                                    .strong(),
+                            )
+                            .fill(if selected {
+                                Color32::from_rgb(70, 17, 24)
+                            } else {
+                                CARD
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if selected { ACCENT_BRIGHT } else { BORDER },
+                            ))
+                            .corner_radius(CornerRadius::same(3))
+                            .min_size(vec2(48.0, 26.0)),
+                        );
+                        if response.clicked() {
+                            actions.select = Some(letter);
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(14.0);
+            monitor_sidebar_meter(
+                ui,
+                "ОБЩЕЕ ХРАНИЛИЩЕ",
+                storage_percent,
+                &format!("{} / {}", format_size(used), format_size(total)),
+            );
+            ui.add_space(10.0);
+            monitor_sidebar_meter(ui, "ОПЕРАТИВНАЯ ПАМЯТЬ", ram_percent, &ram_detail);
+
+            ui.add_space(14.0);
+            draw_hrule(ui);
+            ui.add_space(12.0);
+            if outline_button_full(ui, "↻ ОБНОВИТЬ SMART").clicked() {
+                actions.refresh_smart = true;
+            }
+            ui.add_space(6.0);
+            if outline_button_full(ui, "КОПИРОВАТЬ СПЕЦИФИКАЦИЮ ПК").clicked()
+            {
+                actions.copy_spec = true;
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("SMART опрашивается в фоне и не блокирует интерфейс.")
+                    .size(11.0)
+                    .color(Color32::from_rgb(104, 104, 116)),
+            );
+        });
+}
+
+/// Подпись, процент и тонкая полоса заполнения для сводки в левой колонке.
+fn monitor_sidebar_meter(ui: &mut Ui, title: &str, percent: f32, detail: &str) {
+    let percent = percent.clamp(0.0, 100.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(9.6).color(MUTED).strong());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{percent:.0}%"))
+                    .size(10.5)
+                    .color(TEXT)
+                    .strong(),
+            );
+        });
+    });
+    ui.add_space(4.0);
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+    ui.painter()
+        .rect_filled(bar, CornerRadius::same(1), Color32::from_rgb(24, 24, 30));
+    let fill_width = bar.width() * percent / 100.0;
+    if fill_width > 0.0 {
+        let fill = Rect::from_min_size(bar.min, vec2(fill_width, bar.height()));
+        ui.painter()
+            .rect_filled(fill, CornerRadius::same(1), ACCENT_BRIGHT);
+    }
+    ui.add_space(4.0);
+    ui.label(RichText::new(detail).size(10.0).color(MUTED));
+}
+
+/// Открывает подвкладку «МОНИТОР СИСТЕМЫ»: мгновенный Win32-снимок, живой
+/// тик CPU/RAM и неблокирующий опрос SMART в фоне.
+pub(super) fn show_monitor_workspace(app: &mut VideoDupesApp, ctx: &egui::Context) {
+    app.system.monitor.ensure_baseline();
+    // Один раз за сессию запускаем фоновый обход томов; повторный вход на
+    // подвкладку использует уже готовый кэш.
+    app.system.monitor.ensure_content_scan();
+    app.system.monitor.tick();
+    // Первый вход запускает фоновый воркер один раз; при ошибке он не
+    // перезапускается каждый кадр, пока пользователь не нажмёт «ОБНОВИТЬ».
+    if !app.system.monitor.smart_loaded && !app.system.monitor.worker_running {
+        app.system.monitor.refresh_smart();
+    }
+
+    // Сглаживаем стрелки круговых датчиков по времени кадра: значения
+    // догоняют реальные показатели CPU, RAM и суммарного заполнения дисков.
+    let now = ctx.input(|input| input.time);
+    let cpu_target = app.system.monitor.cpu_percent;
+    let ram_target = app.system.monitor.memory.load_percent as f32;
+    let (storage_target, _, _) = monitor_storage_usage(&app.system.monitor);
+    let settling = advance_monitor_gauge_animation(
+        &mut app.system,
+        now,
+        cpu_target,
+        ram_target,
+        storage_target,
+    );
+    let gauge_anim = MonitorGaugeAnim {
+        cpu: app.system.monitor_anim_cpu,
+        ram: app.system.monitor_anim_ram,
+        storage: app.system.monitor_anim_storage,
+    };
+
+    let mut actions = MonitorUiActions::default();
+
+    // Левая колонка 288 px — та же геометрия, что у «СИСТЕМЫ», «АНАЛИЗА МЕСТА»
+    // и остальных подвкладок; центр и заголовок стартуют с той же координаты X.
+    egui::SidePanel::left("vd_monitor_summary")
+        .exact_width(LEFT_SIDEBAR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(BG)
+                .inner_margin(Margin::symmetric(14, 12)),
+        )
+        .show(ctx, |ui| {
+            show_monitor_sidebar(ui, app, &mut actions);
+        });
+
+    egui::SidePanel::right("vd_monitor_inspector")
+        .exact_width(RIGHT_INSPECTOR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(Frame::new().fill(BG).inner_margin(Margin {
+            left: 10,
+            right: 14,
+            top: 12,
+            bottom: 12,
+        }))
+        .show(ctx, |ui| {
+            show_monitor_inspector(ui, app, &mut actions);
+        });
+
+    egui::CentralPanel::default()
+        .frame(Frame::new().fill(BG).inner_margin(Margin {
+            left: 18,
+            right: 18,
+            top: 0,
+            bottom: 16,
+        }))
+        .show(ctx, |ui| {
+            render_center_subtab_bar(app, ui, ctx);
+            let drives = app.system.monitor.drives();
+            let animate_panels = app.config.animations == AnimationMode::Full;
+            show_monitor_center(
+                ui,
+                &app.system.monitor,
+                &mut app.system.monitor_diagnostics_expanded,
+                &drives,
+                gauge_anim,
+                animate_panels,
+                &mut actions,
+            );
+        });
+
+    if let Some(letter) = actions.select.take() {
+        app.system.monitor.select_drive(letter);
+    }
+    if actions.refresh_smart {
+        app.system.monitor.refresh_smart();
+        app.system.monitor.refresh_content_scan();
+    }
+    if actions.copy_spec {
+        let text = app.system.monitor.specification_text();
+        ctx.copy_text(text);
+        app.system.monitor.status = Some((
+            "Спецификация ПК скопирована в буфер обмена.".to_string(),
+            false,
+        ));
+        app.set_status("Спецификация ПК скопирована в буфер обмена.", false);
+    }
+    if let Some(text) = actions.copy_drive.take() {
+        ctx.copy_text(text);
+        app.system.monitor.status = Some((
+            "Диагностика накопителя скопирована в буфер обмена.".to_string(),
+            false,
+        ));
+        app.set_status("Диагностика накопителя скопирована в буфер обмена.", false);
+    }
+    if let Some(letter) = actions.analyze.take() {
+        let root = PathBuf::from(format!("{}:\\", letter.to_ascii_uppercase()));
+        // Единственный доступный из другого модуля способ выбрать корень
+        // «Анализа места»: он сбрасывает устаревший результат и выделение.
+        app.tools.adopt_space_dropped_folder(root.clone());
+        app.last_clicked_drive = Some(root);
+        app.activate_tab(ctx, AppTab::Space);
+    }
+    if actions.clean_junk {
+        // «Очистка мусора» — соседняя подвкладка «ОЧИСТКИ СИСТЕМЫ».
+        app.system.appdata_active = false;
+        app.system.monitor_active = false;
+        app.activate_tab(ctx, AppTab::System);
+        ctx.request_repaint();
+    }
+    if actions.find_duplicates {
+        app.activate_tab(ctx, AppTab::Video);
+    }
+    if actions.clean_tails {
+        app.activate_tab(ctx, AppTab::Tails);
+    }
+    if let Some(root) = actions.open_explorer.take() {
+        if let Err(error) = open_in_explorer(&root) {
+            app.system.monitor.status = Some((
+                format!("Не удалось открыть диск в Проводнике: {error}"),
+                true,
+            ));
+        }
+    }
+
+    // Плавные стрелки и пульсация ретикла: при разгоне датчиков просим
+    // немедленный кадр, в остальное время держим ~60 FPS, пока монитор открыт.
+    if settling {
+        ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+}
+
+fn show_monitor_center(
+    ui: &mut Ui,
+    monitor: &DiskMonitorState,
+    diagnostics_expanded: &mut bool,
+    drives: &[DriveTelemetry],
+    gauge_anim: MonitorGaugeAnim,
+    animate: bool,
+    actions: &mut MonitorUiActions,
+) {
+    restore_content_visuals(ui);
+    ui.set_width(ui.available_width());
+
+    // Заголовок в геометрии «АНАЛИЗА МЕСТА» и «СИСТЕМЫ»: та же вертикальная
+    // позиция без верхнего отступа и тот же 34 px акцентный брусок.
+    ui.horizontal(|ui| {
+        let (bar, _) = ui.allocate_exact_size(vec2(3.0, 34.0), Sense::hover());
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), ACCENT_BRIGHT);
+        ui.add_space(7.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("АППАРАТНЫЙ МОНИТОР // ТЕЛЕМЕТРИЯ СИСТЕМЫ И SMART")
+                        .size(18.0)
+                        .color(WHITE)
+                        .strong(),
+                )
+                .truncate(),
+            );
+            ui.label(
+                RichText::new("ЖИВЫЕ ДАННЫЕ // RADIAL HUD // WIN32 + ФОНОВЫЙ SMART")
+                    .size(9.6)
+                    .color(MUTED),
+            );
+        });
+    });
+    ui.add_space(8.0);
+    // Строка статуса — часть закреплённой шапки: она рисуется до разделителя
+    // и никогда не прокручивается вместе с датчиками.
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(match &monitor.status {
+                Some((text, true)) => text.as_str(),
+                Some((text, false)) => text.as_str(),
+                None => "Мгновенный снимок Win32 готов. SMART опрашивается в фоне.",
+            })
+            .size(11.0)
+            .color(match &monitor.status {
+                Some((_, true)) => MONITOR_AMBER,
+                _ => MUTED,
+            }),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let stamp = if monitor.worker_running {
+                "● ОПРОС SMART…".to_string()
+            } else if let Some(stamp) = &monitor.last_smart_update {
+                format!("SMART ОБНОВЛЁН {stamp}")
+            } else {
+                "SMART: ОЖИДАНИЕ".to_string()
+            };
+            ui.label(RichText::new(stamp).size(10.5).color(MUTED));
+        });
+    });
+    ui.add_space(8.0);
+    draw_hrule(ui);
+    ui.add_space(10.0);
+
+    // Шаг A. Заголовок, строка статуса и разделитель уже отрисованы и
+    // закреплены. Запоминаем точную верхнюю Y-координату области прокрутки:
+    // всё, что ниже, физически не может быть нарисовано выше неё.
+    let scroll_top = ui.cursor().top();
+    // Шаг B. Явный ограниченный прямоугольник от `scroll_top` до низа
+    // центральной панели. Дочерний Ui получает именно его как max_rect,
+    // поэтому внешний вьюпорт ScrollArea заканчивается под шапкой.
+    let scroll_rect = egui::Rect::from_min_max(
+        egui::pos2(ui.max_rect().left(), scroll_top),
+        ui.max_rect().right_bottom(),
+    );
+    if scroll_rect.height() <= 1.0 {
+        return;
+    }
+    ui.allocate_new_ui(
+        egui::UiBuilder::new()
+            .max_rect(scroll_rect)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            // Клип дочернего Ui ограничен тем же прямоугольником.
+            ui.set_clip_rect(ui.clip_rect().intersect(scroll_rect));
+            egui::ScrollArea::vertical()
+                .id_salt("system_monitor_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // Шаг C. Самое начало inner-замыкания: пересекаем клип,
+                    // который ScrollArea выставил по своему вьюпорту, с нашим
+                    // `scroll_rect` и жёстко фиксируем результат. Все дуги
+                    // датчиков, риски, спарклайны, карточки и подписи рисуются
+                    // через `ui.painter()` и наследуют этот клип, поэтому
+                    // выше `scroll_top` не может появиться ни одна фигура.
+                    let strict_clip = ui.clip_rect().intersect(scroll_rect);
+                    ui.set_clip_rect(strict_clip);
+                    restore_content_visuals(ui);
+                    // 14 px справа — чистый гуттер под плавающий скроллбар:
+                    // карточки и их рамки не заезжают под ползунок.
+                    let content_width =
+                        (ui.available_width() - MONITOR_SCROLLBAR_GUTTER).max(80.0);
+                    ui.set_width(content_width);
+                    ui.set_max_width(content_width);
+                    ui.add_space(10.0);
+
+                    // Строка 1 — три компактных радиальных HUD-датчика.
+                    ui.columns(3, |columns| {
+                        show_cpu_gauge_card(&mut columns[0], monitor, gauge_anim.cpu);
+                        show_ram_gauge_card(&mut columns[1], monitor, gauge_anim.ram);
+                        show_system_card(&mut columns[2], monitor, gauge_anim.storage);
+                    });
+                    ui.add_space(14.0);
+
+                    // Строка 2 — накопители и SMART в две колонки. Сетка
+                    // накопителей идёт сразу под радиальными датчиками.
+                    section_plate(ui, "НАКОПИТЕЛИ // SMART-ТЕЛЕМЕТРИЯ");
+                    ui.add_space(8.0);
+                    if drives.is_empty() {
+                        Frame::new()
+                            .fill(CARD)
+                            .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(14, 14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("ЛОГИЧЕСКИЕ ТОМА НЕ НАЙДЕНЫ")
+                                        .size(12.5)
+                                        .color(TEXT)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Win32 не вернул ни одного доступного тома. Проверьте подключение накопителей и нажмите «ОБНОВИТЬ SMART».",
+                                    )
+                                    .size(11.5)
+                                    .color(MUTED),
+                                );
+                            });
+                    } else {
+                        ui.columns(2, |columns| {
+                            for (index, drive) in drives.iter().enumerate() {
+                                let column = &mut columns[index % 2];
+                                show_drive_card(
+                                    column,
+                                    drive,
+                                    monitor.selected == Some(drive.volume.letter),
+                                    actions,
+                                );
+                            }
+                        });
+                    }
+                    ui.add_space(14.0);
+
+                    // Умная диагностика ниже накопителей; по умолчанию
+                    // свёрнута в одну кликабельную строку.
+                    show_diagnostics_panel(ui, monitor, actions, diagnostics_expanded, animate);
+                    ui.add_space(8.0);
+                });
+        },
+    );
+}
+
+/// Цвет и маркерная заливка уровня важности диагностики.
+fn diagnostic_color(severity: Severity) -> Color32 {
+    match severity {
+        Severity::Critical => DIAG_CRITICAL,
+        Severity::Warning => DIAG_WARNING,
+        Severity::Info => DIAG_INFO,
+    }
+}
+
+/// Короткая подпись кнопки быстрого перехода к инструменту VOID_CLEANER.
+fn diagnostic_action_label(action: DiagnosticAction) -> &'static str {
+    match action {
+        DiagnosticAction::AnalyzeSpace => "АНАЛИЗ МЕСТА",
+        DiagnosticAction::FindDuplicates => "ПОИСК ДУБЛИКАТОВ",
+        DiagnosticAction::CleanJunk => "ОЧИСТКА МУСОРА",
+        DiagnosticAction::CleanTails => "УБОРКА ХВОСТОВ",
+    }
+}
+
+/// Всплывающая подсказка кнопки быстрого перехода.
+fn diagnostic_action_hint(action: DiagnosticAction) -> &'static str {
+    match action {
+        DiagnosticAction::AnalyzeSpace => "Открыть «Анализ места»",
+        DiagnosticAction::FindDuplicates => "Открыть «Поиск дубликатов»",
+        DiagnosticAction::CleanJunk => "Открыть «Очистку мусора»",
+        DiagnosticAction::CleanTails => "Открыть «Уборку хвостов»",
+    }
+}
+
+/// Компактный бейдж уровня важности в тёмной HUD-рамке.
+fn diagnostic_title_chip(ui: &mut Ui, title: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(content_rgba(color, 24.0))
+        .stroke(Stroke::new(1.0_f32, content_rgba(color, 105.0)))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(title).size(8.5).color(color).strong());
+        });
+}
+
+/// Буквенный бейдж диска (`C:\`) в цвете важности предупреждения.
+fn diagnostic_drive_badge(ui: &mut Ui, letter: char, color: Color32) {
+    egui::Frame::new()
+        .fill(content_rgba(color, 26.0))
+        .stroke(Stroke::new(1.0_f32, content_rgba(color, 115.0)))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("{}:\\", letter.to_ascii_uppercase()))
+                    .size(9.0)
+                    .color(color)
+                    .strong(),
+            );
+        });
+}
+
+/// Правильная русская форма слова «рекомендация» для счётчика в баре.
+fn diagnostics_recommendations_word(count: usize) -> &'static str {
+    let tail_two = count % 100;
+    let tail_one = count % 10;
+    if (11..=14).contains(&tail_two) {
+        "РЕКОМЕНДАЦИЙ"
+    } else if tail_one == 1 {
+        "РЕКОМЕНДАЦИЯ"
+    } else if (2..=4).contains(&tail_one) {
+        "РЕКОМЕНДАЦИИ"
+    } else {
+        "РЕКОМЕНДАЦИЙ"
+    }
+}
+
+/// Свёрнутая шапка «ДИАГНОСТИКИ И ПРЕДУПРЕЖДЕНИЙ»: вся полоса кликабельна,
+/// поэтому панель разворачивается и сворачивается в один клик.
+fn diagnostics_toggle_bar(
+    ui: &mut Ui,
+    health: Color32,
+    recommendations: usize,
+    expanded: bool,
+) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter();
+    let fill = if hovered {
+        Color32::from_rgb(20, 16, 20)
+    } else {
+        CARD
+    };
+    let border = if hovered {
+        content_rgba(health, 150.0)
+    } else {
+        content_rgba(health, 90.0)
+    };
+    painter.rect_filled(rect, CornerRadius::same(6), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    // Вертикальный брусок состояния слева.
+    let marker = Rect::from_min_size(
+        pos2(rect.left() + 12.0, rect.center().y - 9.0),
+        vec2(3.0, 18.0),
+    );
+    painter.rect_filled(marker, CornerRadius::same(1), health);
+
+    let chevron = if expanded { "▾" } else { "▸" };
+    let title = format!("{chevron} ДИАГНОСТИКА И ПРЕДУПРЕЖДЕНИЯ");
+    let title_color = if hovered { WHITE } else { TEXT };
+    let title_galley = painter.layout_no_wrap(title, FontId::proportional(11.5), title_color);
+    painter.galley(
+        pos2(
+            rect.left() + 22.0,
+            rect.center().y - title_galley.size().y / 2.0,
+        ),
+        title_galley.clone(),
+        title_color,
+    );
+
+    // Правая подсказка действия.
+    let right_label = if expanded {
+        "СВЕРНУТЬ ▴"
+    } else {
+        "РАЗВЕРНУТЬ ▾"
+    };
+    let right_galley =
+        painter.layout_no_wrap(right_label.to_owned(), FontId::proportional(9.5), MUTED);
+    let right_w = right_galley.size().x;
+    painter.galley(
+        pos2(
+            rect.right() - 12.0 - right_w,
+            rect.center().y - right_galley.size().y / 2.0,
+        ),
+        right_galley,
+        MUTED,
+    );
+
+    // Счётчик-пилюля сразу за заголовком: «СИСТЕМА В НОРМЕ» либо число
+    // рекомендаций. Если места мало, пилюля опускается, но бар остаётся
+    // читаемым и кликабельным.
+    let pill = if recommendations == 0 {
+        "СИСТЕМА В НОРМЕ".to_string()
+    } else {
+        format!(
+            "{recommendations} {}",
+            diagnostics_recommendations_word(recommendations)
+        )
+    };
+    let pill_color = if recommendations == 0 {
+        MONITOR_GREEN
+    } else {
+        health
+    };
+    let pill_galley = painter.layout_no_wrap(pill, FontId::proportional(9.0), pill_color);
+    let pill_width = pill_galley.size().x + 14.0;
+    let pill_left = rect.left() + 22.0 + title_galley.size().x + 10.0;
+    let reserved_right = rect.right() - 12.0 - right_w - 10.0;
+    if pill_left + pill_width <= reserved_right {
+        let pill_rect = Rect::from_min_size(
+            pos2(pill_left, rect.center().y - 8.0),
+            vec2(pill_width, 16.0),
+        );
+        painter.rect_filled(
+            pill_rect,
+            CornerRadius::same(3),
+            content_rgba(pill_color, 24.0),
+        );
+        painter.rect_stroke(
+            pill_rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0_f32, content_rgba(pill_color, 100.0)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(
+                pill_rect.center().x - pill_galley.size().x / 2.0,
+                pill_rect.center().y - pill_galley.size().y / 2.0,
+            ),
+            pill_galley,
+            pill_color,
+        );
+    }
+    response
+}
+
+/// Панель «ДИАГНОСТИКА И ПРЕДУПРЕЖДЕНИЯ»: агрегирует SMART, износ SSD,
+/// нагрев, свободное место и ОЗУ. По умолчанию свёрнута в одну кликабельную
+/// строку под сеткой накопителей; тело раскрывается по клику на всю полосу.
+fn show_diagnostics_panel(
+    ui: &mut Ui,
+    monitor: &DiskMonitorState,
+    actions: &mut MonitorUiActions,
+    expanded: &mut bool,
+    animate: bool,
+) {
+    let alerts = monitor.diagnostics();
+    let critical = alerts
+        .iter()
+        .filter(|alert| alert.severity == Severity::Critical)
+        .count();
+    let warnings = alerts
+        .iter()
+        .filter(|alert| alert.severity == Severity::Warning)
+        .count();
+    let health = if critical > 0 {
+        DIAG_CRITICAL
+    } else if warnings > 0 {
+        DIAG_WARNING
+    } else {
+        MONITOR_GREEN
+    };
+
+    let opacity = if animate {
+        ui.ctx().animate_bool_with_time(
+            egui::Id::new("vd_monitor_diagnostics_open"),
+            *expanded,
+            0.16,
+        )
+    } else if *expanded {
+        1.0
+    } else {
+        0.0
+    };
+    if diagnostics_toggle_bar(ui, health, alerts.len(), *expanded).clicked() {
+        *expanded = !*expanded;
+        ui.ctx().request_repaint();
+    }
+    if opacity <= 0.001 {
+        return;
+    }
+
+    ui.add_space(6.0);
+    ui.scope(|ui| {
+        ui.set_opacity(opacity);
+        Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0_f32, content_rgba(health, 85.0)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if critical == 0 && warnings == 0 {
+                    ui.label(
+                        RichText::new(
+                            "✓ ДИАГНОСТИКА: Критических проблем с дисками и SMART не выявлено",
+                        )
+                        .size(11.5)
+                        .color(MONITOR_GREEN)
+                        .strong(),
+                    );
+                    if !alerts.is_empty() {
+                        ui.add_space(8.0);
+                    }
+                }
+                for (index, alert) in alerts.iter().enumerate() {
+                    if index > 0 {
+                        ui.add_space(7.0);
+                    }
+                    show_diagnostic_row(ui, alert, actions);
+                }
+            });
+    });
+}
+
+/// Одна строка диагностики: маркер важности, ярлык, бейдж диска, кнопка
+/// быстрого перехода и развёрнутое пояснение под ними.
+fn show_diagnostic_row(ui: &mut Ui, alert: &DiagnosticAlert, actions: &mut MonitorUiActions) {
+    let color = diagnostic_color(alert.severity);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+        let (dot, _) = ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 3.0, color);
+        diagnostic_title_chip(ui, alert.title, color);
+        if let Some(letter) = alert.drive {
+            diagnostic_drive_badge(ui, letter, color);
+        }
+        if alert.drive.is_some() && !alert.actions.is_empty() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                for action in alert.actions {
+                    let button = egui::Button::new(
+                        RichText::new(diagnostic_action_label(*action))
+                            .size(8.5)
+                            .color(color)
+                            .strong(),
+                    )
+                    .fill(content_rgba(color, 20.0))
+                    .stroke(Stroke::new(1.0_f32, content_rgba(color, 110.0)))
+                    .corner_radius(CornerRadius::same(3))
+                    .min_size(vec2(0.0, 19.0));
+                    if ui
+                        .add(button)
+                        .on_hover_text(diagnostic_action_hint(*action))
+                        .clicked()
+                    {
+                        match action {
+                            DiagnosticAction::AnalyzeSpace => actions.analyze = alert.drive,
+                            DiagnosticAction::FindDuplicates => actions.find_duplicates = true,
+                            DiagnosticAction::CleanJunk => actions.clean_junk = true,
+                            DiagnosticAction::CleanTails => actions.clean_tails = true,
+                        }
+                    }
+                }
+            });
+        }
+    });
+    ui.add_space(3.0);
+    let text_color = match alert.severity {
+        Severity::Critical => Color32::from_rgb(255, 186, 192),
+        Severity::Warning => Color32::from_rgb(255, 214, 160),
+        Severity::Info => Color32::from_rgb(166, 174, 188),
+    };
+    ui.add(egui::Label::new(RichText::new(&alert.message).size(11.0).color(text_color)).wrap());
+}
+
+fn show_cpu_gauge_card(ui: &mut Ui, monitor: &DiskMonitorState, anim_percent: f32) {
+    monitor_card(ui, MONITOR_TOP_CARD_HEIGHT, |ui| {
+        monitor_card_title(ui, "ПРОЦЕССОР (CPU)", "ЖИВАЯ НАГРУЗКА");
+        paint_radial_gauge(ui, 132.0, anim_percent, "CPU", ACCENT_BRIGHT);
+        ui.add_space(6.0);
+        paint_sparkline(
+            ui,
+            44.0,
+            &monitor.cpu_history,
+            ACCENT_BRIGHT,
+            monitor.sample_phase(),
+        );
+        ui.add_space(6.0);
+        let (model, cores, threads) = if monitor.hardware.cpu_name.is_empty() {
+            (
+                "ОПРОС МОДЕЛИ ПРОЦЕССОРА…".to_string(),
+                monitor.hardware.cpu_cores,
+                monitor.hardware.cpu_threads,
+            )
+        } else {
+            (
+                monitor.hardware.cpu_name.clone(),
+                monitor.hardware.cpu_cores,
+                monitor.hardware.cpu_threads,
+            )
+        };
+        let response = ui.add(
+            egui::Label::new(RichText::new(&model).size(12.0).color(TEXT).strong()).truncate(),
+        );
+        response.on_hover_text(&model);
+        ui.label(
+            RichText::new(if cores == 0 && threads == 0 {
+                "ОПРОС ЯДЕР И ПОТОКОВ…".to_string()
+            } else {
+                format!("{cores} ЯДЕР / {threads} ПОТОКОВ")
+            })
+            .size(10.0)
+            .color(MUTED),
+        );
+    });
+}
+
+fn show_ram_gauge_card(ui: &mut Ui, monitor: &DiskMonitorState, anim_percent: f32) {
+    monitor_card(ui, MONITOR_TOP_CARD_HEIGHT, |ui| {
+        monitor_card_title(ui, "ПАМЯТЬ (RAM)", "ОЗУ / ПОДКАЧКА");
+        paint_radial_gauge(ui, 132.0, anim_percent, "RAM", ACCENT_BRIGHT);
+        ui.add_space(6.0);
+        paint_sparkline(
+            ui,
+            44.0,
+            &monitor.ram_history,
+            ACCENT_BRIGHT,
+            monitor.sample_phase(),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!(
+                "Занято {:.1} / {:.1} ГБ",
+                monitor.memory.used_gib(),
+                monitor.memory.total_gib()
+            ))
+            .size(12.0)
+            .color(TEXT)
+            .strong(),
+        );
+        let pagefile = if monitor.memory.pagefile_total_bytes == 0 {
+            "Файл подкачки: не используется".to_string()
+        } else {
+            format!(
+                "Файл подкачки: {:.1} / {:.1} ГБ",
+                monitor.memory.pagefile_used_gib(),
+                monitor.memory.pagefile_total_gib()
+            )
+        };
+        ui.label(RichText::new(pagefile).size(10.5).color(MUTED));
+    });
+}
+
+fn show_system_card(ui: &mut Ui, monitor: &DiskMonitorState, anim_percent: f32) {
+    monitor_card(ui, MONITOR_TOP_CARD_HEIGHT, |ui| {
+        monitor_card_title(ui, "СИСТЕМА И СРЕДА", "WIN32 / HOST");
+        // Тот же круговой HUD-датчик, что у CPU и RAM: суммарное заполнение
+        // всех дисков (занято / всего по всем томам).
+        paint_radial_gauge(ui, 132.0, anim_percent, "ДИСКИ", ACCENT_BRIGHT);
+        ui.add_space(2.0);
+        let (_, used_storage, total_storage) = monitor_storage_usage(monitor);
+        ui.label(
+            RichText::new(format!(
+                "Свободно {} из {}",
+                format_drive_bytes(total_storage.saturating_sub(used_storage)),
+                format_drive_bytes(total_storage)
+            ))
+            .size(10.5)
+            .color(MUTED),
+        );
+        ui.add_space(1.0);
+        let hardware = &monitor.hardware;
+        let os_name = if hardware.os_name.is_empty() {
+            "ОПРОС ОПЕРАЦИОННОЙ СИСТЕМЫ…".to_string()
+        } else {
+            hardware.os_name.clone()
+        };
+        let os_build = if hardware.os_build.is_empty() {
+            "—"
+        } else {
+            hardware.os_build.as_str()
+        };
+        let os_line = format!("{os_name} · {os_build}");
+        let response = ui.add(
+            egui::Label::new(RichText::new(&os_line).size(11.5).color(TEXT).strong()).truncate(),
+        );
+        response.on_hover_text(&os_line);
+        let (days, hours, minutes) = monitor.memory.uptime_parts();
+        ui.label(
+            RichText::new(format!("Аптайм: {days:02} дн {hours:02} ч {minutes:02} м"))
+                .size(10.5)
+                .color(INSPECTOR_VALUE),
+        )
+        .on_hover_text("Аптайм: дни : часы : минуты");
+
+        let gpu = if hardware.gpu_name.is_empty() {
+            "GPU: опрос…".to_string()
+        } else if hardware.gpu_vram_bytes > 0 {
+            format!(
+                "GPU: {} ({:.1} ГБ)",
+                hardware.gpu_name,
+                hardware.gpu_vram_gib()
+            )
+        } else {
+            format!("GPU: {}", hardware.gpu_name)
+        };
+        let response =
+            ui.add(egui::Label::new(RichText::new(&gpu).size(10.5).color(MUTED)).truncate());
+        response.on_hover_text(&gpu);
+        ui.add_space(1.0);
+        if monitor.elevated {
+            monitor_badge(
+                ui,
+                "ПРАВА: АДМИНИСТРАТОР",
+                MONITOR_GREEN,
+                Color32::from_rgb(15, 38, 27),
+                Color32::from_rgb(31, 92, 61),
+            );
+        } else {
+            monitor_badge(
+                ui,
+                "СТАНДАРТ",
+                MONITOR_AMBER,
+                Color32::from_rgb(42, 32, 12),
+                Color32::from_rgb(104, 78, 24),
+            );
+        }
+    });
+}
+
+/// Карточка строго заданной высоты: все три верхних датчика получают
+/// одинаковый внешний прямоугольник независимо от длины содержимого.
+fn monitor_card<R>(ui: &mut Ui, height: f32, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, CornerRadius::same(6), CARD);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, CARD_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink(12.0);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            ui.set_width(inner.width());
+            ui.set_clip_rect(inner);
+            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+            add_contents(ui)
+        },
+    )
+    .inner
+}
+
+fn monitor_card_title(ui: &mut Ui, title: &str, hint: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(12.5).color(WHITE).strong());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(hint).size(9.5).color(MUTED)).truncate());
+        });
+    });
+    ui.add_space(4.0);
+}
+
+fn gauge_arc_points(center: Pos2, radius: f32, from: f32, to: f32, steps: usize) -> Vec<Pos2> {
+    let steps = steps.max(1);
+    (0..=steps)
+        .map(|index| {
+            let t = index as f32 / steps as f32;
+            let angle = from + (to - from) * t;
+            center + vec2(angle.cos(), angle.sin()) * radius
+        })
+        .collect()
+}
+
+/// Радиальный HUD-датчик: подложка, шкала 270°, светящаяся дуга значения,
+/// многослойное crimson-свечение, пульсирующий ретикл на конце дуги и
+/// крупное показание в центре. `value` — уже сглаженное значение 0…100.
+fn paint_radial_gauge(ui: &mut Ui, diameter: f32, value: f32, caption: &str, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), diameter), Sense::hover());
+    let now = ui.input(|input| input.time);
+    let painter = ui.painter();
+    let center = rect.center();
+    let radius = (diameter * 0.5 - 13.0).max(8.0);
+    let value = value.clamp(0.0, 100.0);
+    let start = 0.75 * std::f32::consts::PI;
+    let sweep = 1.5 * std::f32::consts::PI;
+
+    painter.circle_stroke(
+        center,
+        radius + 9.0,
+        Stroke::new(1.0_f32, Color32::from_rgb(32, 32, 42)),
+    );
+    painter.circle_stroke(
+        center,
+        (radius - 13.0).max(1.0),
+        Stroke::new(1.0_f32, Color32::from_rgb(26, 26, 34)),
+    );
+    painter.add(Shape::line(
+        gauge_arc_points(center, radius, start, start + sweep, 72),
+        Stroke::new(6.0_f32, MONITOR_TRACK),
+    ));
+
+    let fraction = value / 100.0;
+    if fraction > 0.004 {
+        let end = start + sweep * fraction;
+        // Мягкое многослойное свечение: широкий прозрачный ореол, затем
+        // средний слой 10 px и чёткая основная дуга 5.5 px поверх них.
+        painter.add(Shape::line(
+            gauge_arc_points(center, radius, start, end, 64),
+            Stroke::new(16.0_f32, content_rgba(color, 20.0)),
+        ));
+        painter.add(Shape::line(
+            gauge_arc_points(center, radius, start, end, 64),
+            Stroke::new(10.0_f32, content_rgba(color, 56.0)),
+        ));
+        painter.add(Shape::line(
+            gauge_arc_points(center, radius, start, end, 64),
+            Stroke::new(5.5_f32, color),
+        ));
+
+        // Пульсирующий ретикл-цель на острие дуги: мягкий ореол, тонкое
+        // кольцо и яркое ядро. Пульсация плавная, на синусоиде времени.
+        let pulse = (0.5 + 0.5 * (now * 3.2).sin()) as f32;
+        let tip = center + vec2(end.cos(), end.sin()) * radius;
+        painter.circle_filled(
+            tip,
+            8.5 + pulse * 2.5,
+            content_rgba(color, 22.0 + pulse * 20.0),
+        );
+        painter.circle_stroke(
+            tip,
+            5.0 + pulse * 2.2,
+            Stroke::new(1.2_f32, content_rgba(color, 105.0 + pulse * 95.0)),
+        );
+        painter.circle_filled(tip, 3.4, Color32::from_rgb(255, 210, 214));
+        painter.circle_filled(tip, 1.8, color);
+    }
+
+    // Риски по внешнему кольцу: 37 меток, каждая четвёртая — длиннее.
+    // Пройденные метки мягко подсвечиваются цветом дуги.
+    for index in 0..37 {
+        let t = index as f32 / 36.0;
+        let angle = start + sweep * t;
+        let direction = vec2(angle.cos(), angle.sin());
+        let major = index % 4 == 0;
+        let inner = radius + if major { 4.0 } else { 6.0 };
+        let outer = radius + 9.0;
+        let passed = t <= fraction;
+        let tick_color = if passed {
+            content_rgba(color, if major { 150.0 } else { 85.0 })
+        } else if major {
+            Color32::from_rgb(78, 78, 96)
+        } else {
+            Color32::from_rgb(48, 48, 60)
+        };
+        painter.line_segment(
+            [center + direction * inner, center + direction * outer],
+            Stroke::new(if major { 1.4_f32 } else { 1.0_f32 }, tick_color),
+        );
+    }
+
+    painter.text(
+        center + vec2(0.0, -7.0),
+        Align2::CENTER_CENTER,
+        format!("{value:.0}%"),
+        FontId::monospace(27.0),
+        WHITE,
+    );
+    painter.text(
+        center + vec2(0.0, 17.0),
+        Align2::CENTER_CENTER,
+        caption,
+        FontId::proportional(9.5),
+        MUTED,
+    );
+}
+
+/// Точка кубической интерполяции Catmull-Rom между `p1` и `p2`.
+fn catmull_rom(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, t: f32) -> Pos2 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let x = 0.5
+        * (2.0 * p1.x
+            + (-p0.x + p2.x) * t
+            + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
+            + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
+    let y = 0.5
+        * (2.0 * p1.y
+            + (-p0.y + p2.y) * t
+            + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+            + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+    pos2(x, y)
+}
+
+/// Мини-спарклайн на 30 слотов: сетка, градиентная заливка под сглаженной
+/// кривой Catmull-Rom, crimson-линия и светящаяся последняя точка. `slide` —
+/// фаза между сэмплами (0…1), сдвигающая кривую влево без рывков.
+fn paint_sparkline(ui: &mut Ui, height: f32, values: &VecDeque<f32>, color: Color32, slide: f32) {
+    let width = ui.available_width().max(40.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(3), MONITOR_PANEL);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0_f32, Color32::from_rgb(27, 27, 35)),
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink2(vec2(4.0, 4.0));
+    if inner.width() <= 2.0 || inner.height() <= 2.0 {
+        return;
+    }
+    for step in 1..4 {
+        let y = inner.top() + inner.height() * step as f32 / 4.0;
+        painter.line_segment(
+            [pos2(inner.left(), y), pos2(inner.right(), y)],
+            Stroke::new(1.0_f32, Color32::from_rgb(21, 21, 28)),
+        );
+    }
+    if values.len() < 2 {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "НАКОПЛЕНИЕ СЭМПЛОВ…",
+            FontId::proportional(9.5),
+            MUTED,
+        );
+        return;
+    }
+
+    let count = values.len().min(HISTORY_LEN);
+    let start = values.len() - count;
+    let step = if HISTORY_LEN > 1 {
+        inner.width() / (HISTORY_LEN - 1) as f32
+    } else {
+        inner.width()
+    };
+    const SPARK_SUBDIV: usize = 8;
+    let baseline = inner.bottom();
+    let mut points = Vec::with_capacity(count);
+    for (index, value) in values.iter().skip(start).enumerate() {
+        let x = inner.right() - (count - 1 - index) as f32 * step - slide.clamp(0.0, 1.0) * step;
+        let normalized = (value.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
+        let y = baseline - normalized * inner.height();
+        points.push(pos2(x, y));
+    }
+
+    // Сглаживание: каждый отрезок между сэмплами заменяется кубической
+    // кривой Catmull-Rom из SPARK_SUBDIV подотрезков.
+    let mut curve = Vec::with_capacity((count.saturating_sub(1)) * SPARK_SUBDIV + 1);
+    if count == 1 {
+        curve.push(points[0]);
+    } else {
+        for index in 0..count - 1 {
+            let p0 = points[index.saturating_sub(1)];
+            let p1 = points[index];
+            let p2 = points[index + 1];
+            let p3 = points[(index + 2).min(count - 1)];
+            for substep in 0..SPARK_SUBDIV {
+                let t = substep as f32 / SPARK_SUBDIV as f32;
+                let mut point = catmull_rom(p0, p1, p2, p3, t);
+                point.y = point.y.clamp(inner.top(), inner.bottom());
+                curve.push(point);
+            }
+        }
+        let mut last = points[count - 1];
+        last.y = last.y.clamp(inner.top(), inner.bottom());
+        curve.push(last);
+    }
+
+    let mut mesh = egui::epaint::Mesh::default();
+    for point in &curve {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: *point,
+            uv: pos2(0.0, 0.0),
+            color: Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 86),
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: pos2(point.x, baseline),
+            uv: pos2(0.0, 0.0),
+            color: Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0),
+        });
+    }
+    for index in 0..curve.len().saturating_sub(1) {
+        let base = (index * 2) as u32;
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+    }
+    painter.add(Shape::mesh(mesh));
+    painter.add(Shape::line(curve.clone(), Stroke::new(1.7_f32, color)));
+    if let Some(last) = curve.last() {
+        painter.circle_filled(
+            *last,
+            4.0,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 70),
+        );
+        painter.circle_filled(*last, 2.2, Color32::from_rgb(255, 205, 210));
+    }
+}
+
+fn monitor_badge(ui: &mut Ui, text: &str, foreground: Color32, fill: Color32, border: Color32) {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), FontId::proportional(10.0), foreground);
+    let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x + 14.0, 19.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(3), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(rect.left() + 7.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        foreground,
+    );
+}
+
+/// Цвет и подложка бейджа SMART-статуса.
+fn smart_badge_colors(health: SmartHealth) -> (Color32, Color32, Color32) {
+    match health {
+        SmartHealth::Ok => (
+            MONITOR_GREEN,
+            Color32::from_rgb(14, 38, 26),
+            Color32::from_rgb(30, 90, 60),
+        ),
+        SmartHealth::Warning => (
+            MONITOR_AMBER,
+            Color32::from_rgb(42, 32, 12),
+            Color32::from_rgb(104, 78, 24),
+        ),
+        SmartHealth::Critical => (
+            ACCENT_BRIGHT,
+            Color32::from_rgb(48, 14, 20),
+            Color32::from_rgb(128, 30, 42),
+        ),
+        SmartHealth::Unknown => (MUTED, CARD_ALT, Color32::from_rgb(48, 48, 60)),
+    }
+}
+
+/// Цвет температурного бейджа: ≥ 60 °C — crimson, ≥ 50 °C — amber.
+fn temperature_colors(celsius: u32) -> (Color32, Color32, Color32) {
+    if celsius >= 60 {
+        (
+            ACCENT_BRIGHT,
+            Color32::from_rgb(48, 14, 20),
+            Color32::from_rgb(128, 30, 42),
+        )
+    } else if celsius >= 50 {
+        (
+            MONITOR_AMBER,
+            Color32::from_rgb(42, 32, 12),
+            Color32::from_rgb(104, 78, 24),
+        )
+    } else {
+        (INSPECTOR_VALUE, CARD_ALT, Color32::from_rgb(48, 48, 60))
+    }
+}
+
+/// Бейдж состояния ёмкости тома: «СВОБОДНО N%», «МАЛО МЕСТА», «ЗАПОЛНЕН».
+fn capacity_status_badge(volume: &VolumeTelemetry) -> (String, Color32, Color32, Color32) {
+    let used = volume.used_percent();
+    if volume.total_bytes == 0 {
+        (
+            "НЕТ ДАННЫХ".to_string(),
+            MUTED,
+            CARD_ALT,
+            Color32::from_rgb(48, 48, 60),
+        )
+    } else if used >= 95.0 {
+        (
+            "ЗАПОЛНЕН".to_string(),
+            ACCENT_BRIGHT,
+            Color32::from_rgb(48, 14, 20),
+            Color32::from_rgb(128, 30, 42),
+        )
+    } else if used >= 85.0 {
+        (
+            "МАЛО МЕСТА".to_string(),
+            MONITOR_AMBER,
+            Color32::from_rgb(42, 32, 12),
+            Color32::from_rgb(104, 78, 24),
+        )
+    } else {
+        (
+            format!("СВОБОДНО {:.0}%", 100.0 - used),
+            MONITOR_GREEN,
+            Color32::from_rgb(14, 38, 26),
+            Color32::from_rgb(30, 90, 60),
+        )
+    }
+}
+
+fn paint_capacity_bar(ui: &mut Ui, used_percent: f32) {
+    let width = ui.available_width().max(40.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 12.0), Sense::hover());
+    let painter = ui.painter();
+    let fraction = (used_percent / 100.0).clamp(0.0, 1.0);
+    painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(23, 23, 30));
+    if fraction > 0.001 {
+        let filled = Rect::from_min_size(rect.min, vec2(rect.width() * fraction, rect.height()));
+        let color = if used_percent >= 90.0 {
+            ACCENT_BRIGHT
+        } else {
+            Color32::from_rgb(0xB8, 0x1D, 0x24)
+        };
+        painter.rect_filled(filled, CornerRadius::same(3), color);
+    }
+    for segment in 1..10 {
+        let x = rect.left() + rect.width() * segment as f32 / 10.0;
+        painter.line_segment(
+            [pos2(x, rect.top() + 1.0), pos2(x, rect.bottom() - 1.0)],
+            Stroke::new(1.5_f32, Color32::from_rgb(9, 9, 13)),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0_f32, Color32::from_rgb(42, 42, 54)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn show_drive_card(
+    ui: &mut Ui,
+    drive: &DriveTelemetry,
+    selected: bool,
+    actions: &mut MonitorUiActions,
+) {
+    let volume = &drive.volume;
+    let smart = drive.smart.as_ref();
+    let border = if selected { ACCENT_BRIGHT } else { CARD_BORDER };
+    let frame = Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+
+            // Заголовок: буква диска и метка + медиа-пилюля.
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(volume.mount_name())
+                        .size(16.0)
+                        .color(WHITE)
+                        .strong(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if volume.label.is_empty() {
+                            "БЕЗ МЕТКИ"
+                        } else {
+                            volume.label.as_str()
+                        })
+                        .size(11.5)
+                        .color(MUTED),
+                    )
+                    .truncate(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (status, fg, fill, outline) = capacity_status_badge(volume);
+                    monitor_badge(ui, &status, fg, fill, outline);
+                });
+            });
+
+            // Модель накопителя и файловая система.
+            ui.horizontal(|ui| {
+                let model = smart
+                    .map(|info| info.model_or_placeholder())
+                    .unwrap_or("ОЖИДАНИЕ SMART…");
+                let response = ui
+                    .add(egui::Label::new(RichText::new(model).size(11.5).color(TEXT)).truncate());
+                response.on_hover_text(model);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    monitor_badge(
+                        ui,
+                        if volume.filesystem.is_empty() {
+                            "ФС Н/Д"
+                        } else {
+                            volume.filesystem.as_str()
+                        },
+                        INSPECTOR_VALUE,
+                        CARD_ALT,
+                        Color32::from_rgb(54, 54, 68),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+
+            // Телеметрия SMART: статус, температура, ресурс, наработка.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                let media = smart.map_or(MediaKind::Unknown, |info| info.media);
+                let (fg, fill, outline) = match media {
+                    MediaKind::Nvme => (
+                        ACCENT_BRIGHT,
+                        Color32::from_rgb(46, 15, 21),
+                        Color32::from_rgb(120, 30, 42),
+                    ),
+                    MediaKind::Unknown => (MUTED, CARD_ALT, Color32::from_rgb(48, 48, 60)),
+                    _ => (INSPECTOR_VALUE, CARD_ALT, Color32::from_rgb(54, 54, 68)),
+                };
+                monitor_badge(ui, media.label(), fg, fill, outline);
+                if let Some(partition) = smart
+                    .map(|info| info.partition_style.trim())
+                    .filter(|style| !style.is_empty())
+                {
+                    monitor_badge(
+                        ui,
+                        partition,
+                        INSPECTOR_VALUE,
+                        CARD_ALT,
+                        Color32::from_rgb(54, 54, 68),
+                    );
+                }
+                if let Some(bus) = smart
+                    .map(|info| info.bus.trim())
+                    .filter(|bus| !bus.is_empty())
+                {
+                    monitor_badge(
+                        ui,
+                        bus,
+                        INSPECTOR_VALUE,
+                        CARD_ALT,
+                        Color32::from_rgb(54, 54, 68),
+                    );
+                }
+                let health = smart.map_or(SmartHealth::Unknown, |info| info.health);
+                let (fg, fill, outline) = smart_badge_colors(health);
+                monitor_badge(ui, &format!("SMART: {}", health.label()), fg, fill, outline);
+                if let Some(temperature) = smart.and_then(|info| info.temperature_c) {
+                    let (fg, fill, outline) = temperature_colors(temperature);
+                    monitor_badge(ui, &format!("{temperature} °C"), fg, fill, outline);
+                }
+                if let Some(remaining) = smart.and_then(|info| info.wear_remaining_percent) {
+                    let (fg, fill, outline) = if remaining <= 10 {
+                        smart_badge_colors(SmartHealth::Critical)
+                    } else if remaining <= 20 {
+                        smart_badge_colors(SmartHealth::Warning)
+                    } else {
+                        smart_badge_colors(SmartHealth::Ok)
+                    };
+                    monitor_badge(ui, &format!("РЕСУРС {remaining}%"), fg, fill, outline);
+                }
+                if let Some(hours) = smart.and_then(|info| info.power_on_hours) {
+                    monitor_badge(
+                        ui,
+                        &format!("{hours} Ч"),
+                        INSPECTOR_VALUE,
+                        CARD_ALT,
+                        Color32::from_rgb(54, 54, 68),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+
+            // Сегментированная полоса занятости тома.
+            let used = volume.used_percent();
+            paint_capacity_bar(ui, used);
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Свободно {:.1} ГБ из {:.0} ГБ",
+                        volume.free_gib(),
+                        volume.total_gib()
+                    ))
+                    .size(10.5)
+                    .color(MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("ЗАНЯТО {used:.1}%"))
+                            .size(10.5)
+                            .color(if used >= 90.0 {
+                                ACCENT_BRIGHT
+                            } else {
+                                INSPECTOR_VALUE
+                            })
+                            .strong(),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+            show_drive_content_hud(
+                ui,
+                volume.letter,
+                &drive.content,
+                volume.used_bytes(),
+                drive.content_scanning,
+            );
+        });
+
+    let click = ui.interact(
+        frame.response.rect,
+        ui.id().with(("vd_monitor_drive", volume.letter)),
+        Sense::click(),
+    );
+    if click.hovered() {
+        if !selected {
+            ui.painter().rect_stroke(
+                frame.response.rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if click.clicked() {
+        actions.select = Some(volume.letter);
+    }
+    ui.add_space(8.0);
+}
+
+/// Высота ряда из пяти HUD-плиток содержимого диска.
+const MONITOR_CONTENT_TILE_HEIGHT: f32 = 88.0;
+/// Цвета пульсации рамки и иконок: тёмный crimson <-> яркий crimson для
+/// пользовательских категорий и стально-янтарная пара для «Системы».
+const TILE_CRIMSON_LOW: Color32 = Color32::from_rgb(0x5A, 0x16, 0x20);
+const TILE_CRIMSON_HIGH: Color32 = Color32::from_rgb(0xC8, 0x1E, 0x2E);
+const TILE_AMBER_LOW: Color32 = Color32::from_rgb(0x5A, 0x3C, 0x16);
+const TILE_AMBER_HIGH: Color32 = Color32::from_rgb(0xD9, 0x8A, 0x2B);
+/// Шаг фазы между соседними плитками: `phase = tile_index * 0.55`.
+const TILE_WAVE_PHASE: f64 = 0.55;
+/// Тёмный обсидиановый фон HUD-подсказки категории.
+const TILE_TOOLTIP_BG: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x13);
+/// Рамка подсказки: crimson для пользовательских категорий и янтарная для
+/// изолированного системного раздела.
+const TILE_TOOLTIP_BORDER_USER: Color32 = Color32::from_rgb(0x9E, 0x1B, 0x28);
+const TILE_TOOLTIP_BORDER_SYSTEM: Color32 = Color32::from_rgb(0xC4, 0x7A, 0x26);
+
+/// Описание одной HUD-плитки для отрисовки.
+struct ContentTileSpec {
+    category: ContentCategory,
+    bytes: u64,
+    share_percent: f32,
+    scanning: bool,
+    /// Том уже просканирован: все пять плиток пульсируют.
+    settled: bool,
+    /// На плитку наведён курсор: рамка, свечение и иконка ярче.
+    hovered: bool,
+    index: usize,
+}
+
+/// Палитра пяти категорий: четыре оттенка crimson и приглушённый
+/// стально-янтарный акцент для «Системы».
+fn content_category_color(category: ContentCategory) -> Color32 {
+    match category {
+        ContentCategory::Video => Color32::from_rgb(229, 9, 20),
+        ContentCategory::Pictures => Color32::from_rgb(236, 104, 124),
+        ContentCategory::Music => Color32::from_rgb(202, 60, 124),
+        ContentCategory::Documents => Color32::from_rgb(180, 96, 114),
+        ContentCategory::System => Color32::from_rgb(186, 146, 84),
+    }
+}
+
+fn content_rgba(color: Color32, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        alpha.clamp(0.0, 255.0).round() as u8,
+    )
+}
+
+/// Линейная интерполяция цветов для пульсации рамки.
+fn lerp_color(from: Color32, to: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |a: u8, b: u8| -> u8 {
+        (a as f32 + (b as f32 - a as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(
+        channel(from.r(), to.r()),
+        channel(from.g(), to.g()),
+        channel(from.b(), to.b()),
+    )
+}
+
+/// Подбирает кегль под ширину плитки без дорогой раскладки текста:
+/// средняя ширина символа Segoe UI для кириллицы и цифр ~0.62 em.
+fn fitted_font_size(text: &str, max_width: f32, max_size: f32, min_size: f32) -> f32 {
+    let chars = text.chars().count().max(1) as f32;
+    (max_width / (chars * 0.62)).clamp(min_size, max_size)
+}
+
+/// Размер в человекочитаемом виде: `0 Б`, `12.8 ГБ`, `340 ГБ`, `1.42 ТБ`.
+fn format_drive_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    if bytes == 0 {
+        return "0 Б".to_string();
+    }
+    let value = bytes as f64;
+    if value < KIB {
+        format!("{bytes} Б")
+    } else if value < KIB * KIB {
+        format!("{:.0} КБ", value / KIB)
+    } else if value < KIB * KIB * KIB {
+        let mb = value / (KIB * KIB);
+        if mb < 100.0 {
+            format!("{mb:.1} МБ")
+        } else {
+            format!("{mb:.0} МБ")
+        }
+    } else if value < KIB * KIB * KIB * KIB {
+        let gb = value / (KIB * KIB * KIB);
+        if gb < 100.0 {
+            format!("{gb:.1} ГБ")
+        } else {
+            format!("{gb:.0} ГБ")
+        }
+    } else {
+        let tb = value / (KIB * KIB * KIB * KIB);
+        if tb < 100.0 {
+            format!("{tb:.2} ТБ")
+        } else {
+            format!("{tb:.1} ТБ")
+        }
+    }
+}
+
+/// Доля занятого места в процентах для плитки (компактно).
+fn format_content_share(percent: f32) -> String {
+    if percent <= 0.0 {
+        "0%".to_string()
+    } else if percent < 1.0 {
+        "<1%".to_string()
+    } else if percent < 10.0 {
+        format!("{percent:.1}%")
+    } else {
+        format!("{percent:.0}%")
+    }
+}
+
+/// Пять векторных HUD-плиток внутри карточки диска: заголовок с индикатором
+/// сканирования и ряд из 5 плиток фиксированной высоты.
+fn show_drive_content_hud(
+    ui: &mut Ui,
+    drive_letter: char,
+    content: &DriveContentUsage,
+    used_bytes: u64,
+    scanning: bool,
+) {
+    let now = ui.input(|input| input.time);
+    let settled = content.done && !scanning;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+        ui.label(RichText::new("СОДЕРЖИМОЕ ДИСКА").size(9.5).color(MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (text, color) = if scanning {
+                let dots = ((now * 2.5) as usize) % 4;
+                (format!("• СКАН{}", ".".repeat(dots)), ACCENT_BRIGHT)
+            } else if content.done {
+                ("● ГОТОВО".to_string(), MONITOR_GREEN)
+            } else {
+                ("○ ОЖИДАНИЕ".to_string(), MUTED)
+            };
+            ui.label(RichText::new(text).size(9.5).color(color));
+        });
+    });
+    ui.add_space(4.0);
+
+    let gap = 4.0;
+    let (row_rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), MONITOR_CONTENT_TILE_HEIGHT),
+        Sense::hover(),
+    );
+    let tile_width = ((row_rect.width() - gap * 4.0) / 5.0).max(8.0);
+    let painter = ui.painter().clone();
+    for (index, category) in ContentCategory::ALL.into_iter().enumerate() {
+        let tile_rect = Rect::from_min_size(
+            pos2(
+                row_rect.left() + index as f32 * (tile_width + gap),
+                row_rect.top(),
+            ),
+            vec2(tile_width, row_rect.height()),
+        );
+        let spec = ContentTileSpec {
+            category,
+            bytes: content.bytes_for(category),
+            share_percent: content.share_percent(category, used_bytes),
+            scanning,
+            settled,
+            hovered: false,
+            index,
+        };
+        let response = ui.interact(
+            tile_rect,
+            ui.id()
+                .with(("vd_monitor_content_tile", drive_letter, category)),
+            Sense::hover(),
+        );
+        let spec = ContentTileSpec {
+            hovered: response.hovered(),
+            ..spec
+        };
+        paint_content_tile(&painter, tile_rect, &spec, now);
+        show_content_tile_tooltip(response, spec.category, spec.bytes, spec.share_percent);
+    }
+}
+
+/// Наборы, показываемые в HUD-подсказке: расширения пользовательских
+/// категорий и изолированные системные пути/файлы.
+fn content_tooltip_items(category: ContentCategory) -> &'static [&'static str] {
+    match category {
+        ContentCategory::Video => &[
+            ".MP4", ".MKV", ".AVI", ".MOV", ".WMV", ".WEBM", ".FLV", ".M4V", ".TS", ".MPG", ".MPEG",
+        ],
+        ContentCategory::Pictures => &[
+            ".JPG", ".JPEG", ".PNG", ".WEBP", ".GIF", ".BMP", ".HEIC", ".HEIF", ".RAW", ".CR2",
+            ".NEF", ".ARW", ".TIFF", ".SVG",
+        ],
+        ContentCategory::Music => &[
+            ".MP3", ".FLAC", ".WAV", ".OGG", ".AAC", ".M4A", ".WMA", ".OPUS", ".ALAC",
+        ],
+        ContentCategory::Documents => &[
+            ".PDF", ".DOC", ".DOCX", ".XLS", ".XLSX", ".PPT", ".PPTX", ".TXT", ".RTF", ".MD",
+            ".EPUB", ".FB2", ".CSV",
+        ],
+        ContentCategory::System => &[
+            "Windows",
+            "WinSxS",
+            "Program Files",
+            "ProgramData",
+            "AppData",
+            "$RECYCLE.BIN",
+            "System Volume Info",
+            "Recovery",
+            "pagefile.sys",
+            "hiberfil.sys",
+            "swapfile.sys",
+            "FILE_ATTRIBUTE_SYSTEM",
+        ],
+    }
+}
+
+/// Кастомная тёмно-обсидиановая HUD-подсказка плитки: заголовок с размером,
+/// пояснение и обёрнутые pill-чипы расширений либо системных путей.
+fn show_content_tile_tooltip(
+    response: egui::Response,
+    category: ContentCategory,
+    bytes: u64,
+    share_percent: f32,
+) {
+    let accent = content_category_color(category);
+    let is_system = category == ContentCategory::System;
+    let border = if is_system {
+        TILE_TOOLTIP_BORDER_SYSTEM
+    } else {
+        TILE_TOOLTIP_BORDER_USER
+    };
+    let size_color = if is_system {
+        TILE_AMBER_HIGH
+    } else {
+        Color32::from_rgb(255, 138, 150)
+    };
+    let title = if is_system {
+        "СИСТЕМНЫЙ РАЗДЕЛ // СИСТЕМА".to_string()
+    } else {
+        format!("КАТЕГОРИЯ // {}", category.label().to_uppercase())
+    };
+    let explanation = if is_system {
+        "Изолированный объём системных папок и скрытых файлов ОС на этом диске:"
+    } else {
+        "Учитываются только пользовательские файлы (системные каталоги исключены):"
+    };
+    let items = content_tooltip_items(category);
+    let body_color = Color32::from_rgb(184, 184, 198);
+
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(300.0);
+        egui::Frame::new()
+            .fill(TILE_TOOLTIP_BG)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(280.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+
+                // Заголовок: цветной маркер, название раздела и размер справа.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+                    let (marker, _) = ui.allocate_exact_size(vec2(3.0, 12.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(marker, CornerRadius::same(1), accent);
+                    ui.add(
+                        egui::Label::new(RichText::new(&title).size(10.5).color(WHITE).strong())
+                            .truncate(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format_drive_bytes(bytes))
+                                .size(11.0)
+                                .color(size_color)
+                                .strong(),
+                        );
+                    });
+                });
+
+                // Тонкая тонированная линия-разделитель.
+                let (divider, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(divider, CornerRadius::ZERO, content_rgba(border, 85.0));
+                ui.label(
+                    RichText::new(format!(
+                        "ДОЛЯ ОТ ЗАНЯТОГО МЕСТА // {}",
+                        format_content_share(share_percent)
+                    ))
+                    .size(8.5)
+                    .color(content_rgba(accent, 220.0)),
+                );
+
+                ui.add(
+                    egui::Label::new(RichText::new(explanation).size(9.5).color(body_color)).wrap(),
+                );
+
+                // Pill-чипы расширений или исключённых системных путей.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    ui.set_max_width(280.0);
+                    for item in items {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(17, 18, 25))
+                            .stroke(Stroke::new(1.0_f32, content_rgba(border, 115.0)))
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(Margin::symmetric(5, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(*item)
+                                        .size(9.0)
+                                        .color(Color32::from_rgb(210, 210, 224)),
+                                );
+                            });
+                    }
+                });
+            });
+    });
+}
+
+/// Рисует одну плитку: тёмный фон с вуалью, верхний бейдж с векторной
+/// иконкой и крупным размером, подпись, долю и бегущую полосу заполнения.
+fn paint_content_tile(painter: &egui::Painter, rect: Rect, spec: &ContentTileSpec, now: f64) {
+    let accent = content_category_color(spec.category);
+    let wave_color = ACCENT_BRIGHT;
+    // Сдвиг фазы на 0.55 рад на плитку: волна идёт слева направо по всем
+    // пяти категориям, а не только по одной «главной».
+    let phase = spec.index as f64 * TILE_WAVE_PHASE;
+    let wave = ((now * 1.9 - phase).sin() * 0.5 + 0.5) as f32;
+    let pulse = ((now * 2.2 - phase).sin() * 0.5 + 0.5) as f32;
+    let (border_low, border_high) = if spec.category == ContentCategory::System {
+        (TILE_AMBER_LOW, TILE_AMBER_HIGH)
+    } else {
+        (TILE_CRIMSON_LOW, TILE_CRIMSON_HIGH)
+    };
+    let pulse_color = lerp_color(border_low, border_high, pulse);
+    let hover_glow = lerp_color(border_high, Color32::WHITE, 0.22);
+    let corner = CornerRadius::same(5);
+
+    // 1. Обсидиановый фон и цветная вуаль.
+    painter.rect_filled(rect, corner, Color32::from_rgb(11, 11, 16));
+    let veil_alpha = if spec.scanning {
+        8.0 + wave * 26.0
+    } else if spec.settled {
+        6.0 + pulse * 22.0
+    } else {
+        0.0
+    };
+    if veil_alpha > 0.5 {
+        let veil = if spec.scanning {
+            wave_color
+        } else if spec.settled {
+            pulse_color
+        } else {
+            accent
+        };
+        painter.rect_filled(rect, corner, content_rgba(veil, veil_alpha));
+    }
+    // Наведение: лёгкая тёплая вуаль, чтобы плитка отзывалась на курсор.
+    if spec.hovered {
+        painter.rect_filled(rect, corner, content_rgba(border_high, 24.0));
+    }
+
+    // 2. Во время сканирования — бегущий crimson-блик внутри плитки.
+    if spec.scanning && rect.width() > 10.0 {
+        let sweep = ((now * 0.55 + spec.index as f64 * 0.2) % 1.0) as f32;
+        let x = rect.left() + rect.width() * sweep;
+        let sheen = Rect::from_min_max(
+            pos2((x - 5.0).max(rect.left() + 1.0), rect.top() + 2.0),
+            pos2((x + 5.0).min(rect.right() - 1.0), rect.bottom() - 2.0),
+        );
+        painter.rect_filled(sheen, CornerRadius::same(3), content_rgba(wave_color, 16.0));
+    }
+
+    // 3. Верхний бейдж: иконка и крупный размер внутри одного прямоугольника.
+    let pad = (rect.width() * 0.075).clamp(2.5, 5.0);
+    let badge = Rect::from_min_size(
+        rect.min + vec2(pad, pad),
+        vec2((rect.width() - pad * 2.0).max(4.0), 38.0),
+    );
+    painter.rect_filled(badge, CornerRadius::same(3), Color32::from_rgb(7, 7, 11));
+    let badge_tint = if spec.settled {
+        10.0 + pulse * 16.0
+    } else {
+        14.0
+    };
+    painter.rect_filled(
+        badge,
+        CornerRadius::same(3),
+        content_rgba(accent, badge_tint),
+    );
+    let badge_border = if spec.hovered {
+        border_high
+    } else if spec.scanning {
+        lerp_color(TILE_CRIMSON_LOW, TILE_CRIMSON_HIGH, wave)
+    } else if spec.settled {
+        pulse_color
+    } else {
+        content_rgba(accent, 90.0)
+    };
+    painter.rect_stroke(
+        badge,
+        CornerRadius::same(3),
+        Stroke::new(1.0_f32, badge_border),
+        egui::StrokeKind::Inside,
+    );
+    let icon_side = (badge.width() * 0.38).clamp(13.0, 20.0);
+    let icon_rect = Rect::from_center_size(
+        pos2(badge.center().x, badge.top() + 3.0 + icon_side * 0.5),
+        vec2(icon_side, icon_side),
+    );
+    let icon_alpha = if spec.hovered {
+        240.0
+    } else if spec.scanning {
+        185.0 + wave * 60.0
+    } else if spec.settled {
+        180.0 + pulse * 75.0
+    } else {
+        205.0
+    };
+    paint_content_icon(
+        painter,
+        icon_rect,
+        spec.category,
+        content_rgba(accent, icon_alpha),
+        now,
+        spec.scanning || spec.settled || spec.hovered,
+    );
+
+    let size_text = format_drive_bytes(spec.bytes);
+    let size_font = fitted_font_size(&size_text, (badge.width() - 6.0).max(6.0), 11.5, 7.0);
+    painter.text(
+        pos2(badge.center().x, badge.bottom() - 10.5),
+        Align2::CENTER_CENTER,
+        &size_text,
+        FontId::proportional(size_font),
+        Color32::from_rgb(246, 246, 250),
+    );
+
+    // 4. Подпись категории и доля занятого места.
+    let label = spec.category.label();
+    let label_font = fitted_font_size(label, (rect.width() - 5.0).max(6.0), 10.0, 6.5);
+    let label_color = if spec.settled || spec.hovered {
+        WHITE
+    } else {
+        Color32::from_rgb(206, 206, 218)
+    };
+    painter.text(
+        pos2(rect.center().x, badge.bottom() + 10.5),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(label_font),
+        label_color,
+    );
+
+    let share_text = format_content_share(spec.share_percent);
+    let share_font = fitted_font_size(&share_text, (rect.width() - 6.0).max(6.0), 9.0, 7.0);
+    let share_color = if spec.settled || spec.hovered {
+        content_rgba(accent, 245.0)
+    } else {
+        MUTED
+    };
+    painter.text(
+        pos2(rect.center().x, rect.bottom() - 18.0),
+        Align2::CENTER_CENTER,
+        &share_text,
+        FontId::proportional(share_font),
+        share_color,
+    );
+
+    // 5. Полоса заполнения внизу плитки: доля от занятого места тома
+    // с бегущим бликом.
+    let track = Rect::from_min_max(
+        pos2(rect.left() + 4.0, rect.bottom() - 7.0),
+        pos2(rect.right() - 4.0, rect.bottom() - 4.0),
+    );
+    if track.width() > 2.0 {
+        painter.rect_filled(track, CornerRadius::same(1), Color32::from_rgb(26, 26, 35));
+        let fraction = (spec.share_percent / 100.0).clamp(0.0, 1.0);
+        let mut fill_width = track.width() * fraction;
+        // Даже очень маленькая, но ненулевая категория остаётся видимой.
+        if spec.bytes > 0 {
+            fill_width = fill_width.max(1.6_f32.min(track.width()));
+        }
+        if fill_width > 0.5 {
+            let fill_rect = Rect::from_min_size(track.min, vec2(fill_width, track.height()));
+            // Плавная пульсация яркости полосы синхронно с рамкой плитки.
+            let fill_color = if spec.hovered {
+                lerp_color(accent, Color32::WHITE, 0.28)
+            } else if spec.settled {
+                lerp_color(accent, Color32::WHITE, 0.05 + pulse * 0.22)
+            } else {
+                accent
+            };
+            painter.rect_filled(fill_rect, CornerRadius::same(1), fill_color);
+            let travel = (fill_width - 2.4).max(0.0);
+            let shimmer_x =
+                track.left() + ((now * 0.45 + spec.index as f64 * 0.23) % 1.0) as f32 * travel;
+            let shimmer_alpha = if spec.settled {
+                120.0 + pulse * 80.0
+            } else {
+                140.0
+            };
+            painter.rect_filled(
+                Rect::from_min_size(pos2(shimmer_x, track.top()), vec2(2.4, track.height())),
+                CornerRadius::same(1),
+                content_rgba(Color32::from_rgb(255, 226, 230), shimmer_alpha),
+            );
+        }
+    }
+
+    // 6. Рамка и внешнее свечение: после сканирования пульсируют ВСЕ пять
+    // плиток (crimson у медиа, стально-янтарный у «Системы»), во время
+    // сканирования по ним идёт общая crimson-волна.
+    let border = if spec.hovered {
+        border_high
+    } else if spec.scanning {
+        lerp_color(TILE_CRIMSON_LOW, TILE_CRIMSON_HIGH, wave)
+    } else if spec.settled {
+        pulse_color
+    } else {
+        Color32::from_rgb(33, 33, 45)
+    };
+    let halo_alpha = if spec.hovered {
+        95.0 + pulse * 26.0
+    } else if spec.scanning {
+        16.0 + wave * 44.0
+    } else if spec.settled {
+        10.0 + pulse * 36.0
+    } else {
+        0.0
+    };
+    if halo_alpha > 0.5 {
+        let halo_color = if spec.hovered {
+            hover_glow
+        } else if spec.scanning {
+            wave_color
+        } else {
+            border_high
+        };
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(6),
+            Stroke::new(1.5_f32, content_rgba(halo_color, halo_alpha)),
+            egui::StrokeKind::Middle,
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        corner,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Минималистичные векторные иконки категорий, нарисованные только
+/// средствами `egui::Painter`: без растровых ассетов и шрифтовых глифов.
+fn paint_content_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    category: ContentCategory,
+    color: Color32,
+    now: f64,
+    animate: bool,
+) {
+    let side = rect.width().min(rect.height());
+    let stroke = Stroke::new((side * 0.07).clamp(1.1, 1.7), color);
+    let center = rect.center();
+    match category {
+        ContentCategory::Video => {
+            let frame = rect.shrink(side * 0.06);
+            painter.rect_stroke(
+                frame,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            let play = vec![
+                center + vec2(-side * 0.11, -side * 0.15),
+                center + vec2(-side * 0.11, side * 0.15),
+                center + vec2(side * 0.17, 0.0),
+            ];
+            painter.add(Shape::convex_polygon(play, color, Stroke::NONE));
+            // Перфорация киноплёнки по краям кадра.
+            for offset in [-0.26_f32, 0.26] {
+                let x = center.x + side * offset;
+                painter.line_segment(
+                    [
+                        pos2(x, frame.top() + side * 0.06),
+                        pos2(x, frame.top() + side * 0.14),
+                    ],
+                    Stroke::new(stroke.width * 0.8, color),
+                );
+                painter.line_segment(
+                    [
+                        pos2(x, frame.bottom() - side * 0.14),
+                        pos2(x, frame.bottom() - side * 0.06),
+                    ],
+                    Stroke::new(stroke.width * 0.8, color),
+                );
+            }
+        }
+        ContentCategory::Pictures => {
+            let frame = rect.shrink(side * 0.06);
+            painter.rect_stroke(
+                frame,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            // Солнце в правом верхнем углу.
+            painter.circle_filled(
+                pos2(frame.right() - side * 0.22, frame.top() + side * 0.23),
+                (side * 0.075).max(1.2),
+                color,
+            );
+            // Горы: две вершины с заливкой у нижней кромки кадра.
+            let base = frame.bottom() - side * 0.08;
+            let mountains = vec![
+                pos2(frame.left() + side * 0.08, base),
+                pos2(frame.left() + side * 0.36, frame.top() + side * 0.42),
+                pos2(frame.left() + side * 0.52, base - side * 0.12),
+                pos2(frame.left() + side * 0.66, frame.top() + side * 0.5),
+                pos2(frame.right() - side * 0.06, base),
+            ];
+            painter.add(Shape::convex_polygon(
+                mountains,
+                content_rgba(color, 190.0),
+                Stroke::NONE,
+            ));
+        }
+        ContentCategory::Music => {
+            // Эквалайзер: пять столбиков, слегка дышащих при анимации.
+            let pattern = [0.34_f32, 0.62, 0.46, 0.82, 0.52];
+            for (index, base) in pattern.into_iter().enumerate() {
+                let breathe = if animate {
+                    (now * 4.2 + index as f64 * 0.85).sin() as f32 * 0.12
+                } else {
+                    0.0
+                };
+                let height = side * (base + breathe).clamp(0.18, 0.9);
+                let x = center.x + side * (-0.34 + index as f32 * 0.17);
+                painter.line_segment(
+                    [
+                        pos2(x, center.y + height * 0.5),
+                        pos2(x, center.y - height * 0.5),
+                    ],
+                    Stroke::new((side * 0.1).clamp(1.4, 2.4), color),
+                );
+            }
+        }
+        ContentCategory::Documents => {
+            // Лист с загнутым уголком.
+            let left = center.x - side * 0.28;
+            let right = center.x + side * 0.28;
+            let top = center.y - side * 0.36;
+            let bottom = center.y + side * 0.36;
+            let fold = side * 0.2;
+            let sheet = vec![
+                pos2(left, top),
+                pos2(right - fold, top),
+                pos2(right, top + fold),
+                pos2(right, bottom),
+                pos2(left, bottom),
+            ];
+            painter.add(Shape::closed_line(sheet, stroke));
+            painter.add(Shape::line(
+                vec![
+                    pos2(right - fold, top),
+                    pos2(right - fold, top + fold),
+                    pos2(right, top + fold),
+                ],
+                stroke,
+            ));
+            for row in 0..3 {
+                let y = top + side * (0.42 + row as f32 * 0.14);
+                let end = if row == 2 {
+                    right - side * 0.2
+                } else {
+                    right - side * 0.1
+                };
+                painter.line_segment(
+                    [pos2(left + side * 0.1, y), pos2(end, y)],
+                    Stroke::new(stroke.width * 0.8, color),
+                );
+            }
+        }
+        ContentCategory::System => {
+            // Тактический щит с шестерёнкой внутри.
+            let top = center.y - side * 0.38;
+            let bottom = center.y + side * 0.38;
+            let half = side * 0.3;
+            let shield = vec![
+                pos2(center.x, top),
+                pos2(center.x + half, top + side * 0.14),
+                pos2(center.x + half, center.y + side * 0.04),
+                pos2(center.x, bottom),
+                pos2(center.x - half, center.y + side * 0.04),
+                pos2(center.x - half, top + side * 0.14),
+            ];
+            painter.add(Shape::closed_line(shield, stroke));
+            let gear_center = pos2(center.x, center.y + side * 0.01);
+            let gear_radius = side * 0.115;
+            painter.circle_stroke(
+                gear_center,
+                gear_radius,
+                Stroke::new(stroke.width * 0.85, color),
+            );
+            let tooth = (side * 0.2).max(1.8);
+            for step in 0..8 {
+                let angle = step as f32 * std::f32::consts::TAU / 8.0;
+                let direction = vec2(angle.cos(), angle.sin());
+                painter.line_segment(
+                    [
+                        gear_center + direction * gear_radius,
+                        gear_center + direction * tooth,
+                    ],
+                    Stroke::new(stroke.width * 0.85, color),
+                );
+            }
+            painter.circle_filled(gear_center, (side * 0.035).max(0.9), color);
+        }
+    }
+}
+
+fn show_monitor_inspector(ui: &mut Ui, app: &mut VideoDupesApp, actions: &mut MonitorUiActions) {
+    let selected = app.system.monitor.selected_drive();
+    let monitor = &app.system.monitor;
+    let total_drives = monitor.volumes.len();
+    let smart_count = monitor.smart.len();
+    let problems = monitor.problem_drives();
+    let mut telemetry: Vec<(&str, String, bool)> = vec![
+        ("ДИСКОВ В СИСТЕМЕ", total_drives.to_string(), false),
+        ("SMART-ОТВЕТОВ", smart_count.to_string(), smart_count > 0),
+        ("ПРОБЛЕМНЫХ SMART", problems.to_string(), problems > 0),
+        (
+            "ПРАВА",
+            if monitor.elevated {
+                "АДМИНИСТРАТОР".to_string()
+            } else {
+                "СТАНДАРТ".to_string()
+            },
+            monitor.elevated,
+        ),
+    ];
+    if let Some(updated) = &monitor.last_smart_update {
+        telemetry.push(("ОБНОВЛЕНО", updated.clone(), false));
+    }
+    let spec = SharedInspectorSpec {
+        badge: if selected.is_some() {
+            "● ДИСК ВЫБРАН"
+        } else {
+            "○ ДИСК НЕ ВЫБРАН"
+        },
+        selected: selected.is_some(),
+        monitor_mode: "SMART / ТЕЛЕМЕТРИЯ",
+        cache_present: smart_count > 0,
+        is_scanning: monitor.worker_running,
+        scroll_id: "vd_monitor_inspector_scroll",
+        telemetry: &telemetry,
+        help_title: "SMART: Get-PhysicalDisk + Get-StorageReliabilityCounter",
+        help_body: "Фоновый PowerShell-воркер с CREATE_NO_WINDOW сопоставляет буквы томов с физическими дисками. Показания температуры, остатка ресурса, наработки и ошибок зависят от поддержки счётчиков конкретным накопителем; отсутствующие значения помечаются «Н/Д», а не нулём.",
+    };
+
+    let mut analyze = None;
+    let mut open = None;
+    let mut copy = None;
+    let elevated = monitor.elevated;
+    shared_inspector_panel(ui, RIGHT_INSPECTOR_WIDTH, &spec, |ui| {
+        if let Some(drive) = &selected {
+            show_monitor_inspector_details(ui, drive, elevated, &mut analyze, &mut open, &mut copy);
+        }
+    });
+    if let Some(letter) = analyze {
+        actions.analyze = Some(letter);
+    }
+    if let Some(root) = open {
+        actions.open_explorer = Some(root);
+    }
+    if let Some(text) = copy {
+        actions.copy_drive = Some(text);
+    }
+}
+
+/// Строка диагностики: пустые и недоступные значения не выводятся вовсе,
+/// чтобы в Инспекторе не оставалось строк «Н/Д».
+fn monitor_detail_row(ui: &mut Ui, label: &str, value: Option<String>) {
+    if let Some(value) = value.filter(|text| !text.trim().is_empty()) {
+        appdata_inspector_row(ui, label, &value);
+    }
+}
+
+/// Текстовая сводка выбранного тома для буфера обмена. Включает только
+/// реально полученные поля.
+fn monitor_drive_diagnostics(drive: &DriveTelemetry) -> String {
+    let volume = &drive.volume;
+    let smart = drive.smart.as_ref();
+    let mut out = String::new();
+    out.push_str(&format!(
+        "ТОМ {} {}\n",
+        volume.mount_name(),
+        if volume.label.is_empty() {
+            "БЕЗ МЕТКИ"
+        } else {
+            volume.label.as_str()
+        }
+    ));
+    if let Some(info) = smart
+        && info.has_model()
+    {
+        out.push_str(&format!("МОДЕЛЬ: {}\n", info.model));
+    }
+    if !volume.filesystem.trim().is_empty() {
+        out.push_str(&format!("ФАЙЛОВАЯ СИСТЕМА: {}\n", volume.filesystem));
+    }
+    if let Some(style) = smart
+        .map(|info| info.partition_style.trim())
+        .filter(|style| !style.is_empty())
+    {
+        out.push_str(&format!("ТАБЛИЦА РАЗДЕЛОВ: {style}\n"));
+    }
+    if let Some(bus) = smart
+        .map(|info| info.bus.trim())
+        .filter(|bus| !bus.is_empty())
+    {
+        out.push_str(&format!("ШИНА: {bus}\n"));
+    }
+    if volume.cluster_bytes > 0 {
+        out.push_str(&format!("КЛАСТЕР: {}\n", format_size(volume.cluster_bytes)));
+    }
+    if volume.sector_bytes > 0 {
+        out.push_str(&format!("СЕКТОР: {}\n", format_size(volume.sector_bytes)));
+    }
+    if volume.serial != 0 {
+        out.push_str(&format!(
+            "СЕРИЙНЫЙ НОМЕР: {:04X}-{:04X}\n",
+            volume.serial >> 16,
+            volume.serial & 0xFFFF
+        ));
+    }
+    out.push_str(&format!(
+        "ОБЪЁМ: {}; свободно {}; занято {:.1}%\n",
+        format_size(volume.total_bytes),
+        format_size(volume.free_bytes),
+        volume.used_percent()
+    ));
+    if let Some(info) = smart {
+        if let Some(size) = info.size_bytes {
+            out.push_str(&format!("ФИЗИЧЕСКИЙ ОБЪЁМ: {}\n", format_size(size)));
+        }
+        if !info.firmware.trim().is_empty() {
+            out.push_str(&format!("ПРОШИВКА: {}\n", info.firmware));
+        }
+        out.push_str(&format!("SMART: {}\n", info.health.label()));
+        if let Some(value) = info.temperature_c {
+            out.push_str(&format!("ТЕМПЕРАТУРА: {value} °C\n"));
+        }
+        if let Some(value) = info.wear_remaining_percent {
+            out.push_str(&format!("ОСТАТОК РЕСУРСА SSD: {value}%\n"));
+        }
+        if let Some(value) = info.power_on_hours {
+            out.push_str(&format!("НАРАБОТКА: {value} ч\n"));
+        }
+        if info.read_errors.is_some() || info.write_errors.is_some() {
+            out.push_str(&format!(
+                "ОШИБКИ ЧТЕНИЯ / ЗАПИСИ: {} / {}\n",
+                info.read_errors
+                    .map_or_else(|| "—".to_string(), |v| v.to_string()),
+                info.write_errors
+                    .map_or_else(|| "—".to_string(), |v| v.to_string())
+            ));
+        }
+        if info.uncorrected_read_errors.is_some() || info.uncorrected_write_errors.is_some() {
+            out.push_str(&format!(
+                "НЕИСПРАВЛЕННЫЕ ОШИБКИ: {} / {}\n",
+                info.uncorrected_read_errors
+                    .map_or_else(|| "—".to_string(), |v| v.to_string()),
+                info.uncorrected_write_errors
+                    .map_or_else(|| "—".to_string(), |v| v.to_string())
+            ));
+        }
+    }
+    out
+}
+
+fn show_monitor_inspector_details(
+    ui: &mut Ui,
+    drive: &DriveTelemetry,
+    elevated: bool,
+    analyze: &mut Option<char>,
+    open: &mut Option<PathBuf>,
+    copy: &mut Option<String>,
+) {
+    let volume = &drive.volume;
+    let smart = drive.smart.as_ref();
+    ui.add_space(3.0);
+    ui.label(
+        RichText::new(format!(
+            "{} {}",
+            volume.mount_name(),
+            if volume.label.is_empty() {
+                "БЕЗ МЕТКИ"
+            } else {
+                volume.label.as_str()
+            }
+        ))
+        .size(14.0)
+        .color(WHITE)
+        .strong(),
+    );
+    let model = smart.map_or("ОЖИДАНИЕ SMART…", |info| {
+        info.model_or_placeholder()
+    });
+    ui.add(egui::Label::new(RichText::new(model).size(11.0).color(MUTED)).wrap());
+    ui.add_space(3.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+        let health = smart.map_or(SmartHealth::Unknown, |info| info.health);
+        let (fg, fill, outline) = smart_badge_colors(health);
+        monitor_badge(ui, &format!("SMART: {}", health.label()), fg, fill, outline);
+        let media = smart.map_or(MediaKind::Unknown, |info| info.media);
+        monitor_badge(
+            ui,
+            media.label(),
+            ACCENT_BRIGHT,
+            Color32::from_rgb(46, 15, 21),
+            Color32::from_rgb(120, 30, 42),
+        );
+        if let Some(temperature) = smart.and_then(|info| info.temperature_c) {
+            let (fg, fill, outline) = temperature_colors(temperature);
+            monitor_badge(ui, &format!("{temperature} °C"), fg, fill, outline);
+        }
+    });
+    if smart.is_none() {
+        ui.add_space(3.0);
+        ui.label(
+            RichText::new(if elevated {
+                "SMART-счётчики недоступны для этого накопителя."
+            } else {
+                "SMART-счётчики недоступны: запустите программу от имени администратора."
+            })
+            .size(10.5)
+            .color(MONITOR_AMBER),
+        );
+    }
+    ui.add_space(4.0);
+
+    monitor_info_rows(ui, drive);
+    ui.add_space(4.0);
+    if outline_button_full(ui, "АНАЛИЗ МЕСТА НА ДИСКЕ").clicked() {
+        *analyze = Some(volume.letter);
+    }
+    ui.add_space(4.0);
+    if outline_button_full(ui, "ОТКРЫТЬ В ПРОВОДНИКЕ").clicked() {
+        *open = Some(PathBuf::from(&volume.root));
+    }
+    ui.add_space(4.0);
+    if outline_button_full(ui, "КОПИРОВАТЬ ДИАГНОСТИКУ").clicked() {
+        *copy = Some(monitor_drive_diagnostics(drive));
+    }
+}
+
+/// Реальные диагностические строки тома и накопителя. Каждая строка
+/// добавляется только при наличии значения.
+fn monitor_info_rows(ui: &mut Ui, drive: &DriveTelemetry) {
+    let volume = &drive.volume;
+    let smart = drive.smart.as_ref();
+    monitor_detail_row(
+        ui,
+        "ФАЙЛОВАЯ СИСТЕМА",
+        Some(volume.filesystem.clone()).filter(|value| !value.trim().is_empty()),
+    );
+    monitor_detail_row(
+        ui,
+        "ТАБЛИЦА РАЗДЕЛОВ",
+        smart.and_then(|info| {
+            let style = info.partition_style.trim();
+            (!style.is_empty()).then(|| style.to_string())
+        }),
+    );
+    monitor_detail_row(
+        ui,
+        "ШИНА / ИНТЕРФЕЙС",
+        smart.and_then(|info| {
+            let bus = info.bus.trim();
+            (!bus.is_empty()).then(|| bus.to_string())
+        }),
+    );
+    monitor_detail_row(
+        ui,
+        "ОБЪЁМ",
+        Some(format!(
+            "{}; свободно {}; занято {:.1}%",
+            format_size(volume.total_bytes),
+            format_size(volume.free_bytes),
+            volume.used_percent()
+        )),
+    );
+    monitor_detail_row(
+        ui,
+        "РАЗМЕР КЛАСТЕРА",
+        (volume.cluster_bytes > 0).then(|| format_size(volume.cluster_bytes)),
+    );
+    monitor_detail_row(
+        ui,
+        "РАЗМЕР СЕКТОРА",
+        (volume.sector_bytes > 0).then(|| format_size(volume.sector_bytes)),
+    );
+    monitor_detail_row(
+        ui,
+        "СЕРИЙНЫЙ НОМЕР ТОМА",
+        (volume.serial != 0)
+            .then(|| format!("{:04X}-{:04X}", volume.serial >> 16, volume.serial & 0xFFFF)),
+    );
+    if let Some(info) = smart {
+        monitor_detail_row(ui, "ФИЗИЧЕСКИЙ ОБЪЁМ", info.size_bytes.map(format_size));
+        monitor_detail_row(
+            ui,
+            "ПРОШИВКА",
+            (!info.firmware.trim().is_empty()).then(|| info.firmware.clone()),
+        );
+        monitor_detail_row(
+            ui,
+            "ТЕМПЕРАТУРА",
+            info.temperature_c.map(|value| format!("{value} °C")),
+        );
+        monitor_detail_row(
+            ui,
+            "ОСТАТОК РЕСУРСА SSD",
+            info.wear_remaining_percent.map(|value| format!("{value}%")),
+        );
+        monitor_detail_row(
+            ui,
+            "ИЗНОС",
+            info.wear_used_percent().map(|value| format!("{value}%")),
+        );
+        monitor_detail_row(
+            ui,
+            "НАРАБОТКА",
+            info.power_on_hours.map(|value| format!("{value} ч")),
+        );
+        match (info.read_errors, info.write_errors) {
+            (Some(read), Some(write)) => monitor_detail_row(
+                ui,
+                "ОШИБКИ ЧТЕНИЯ / ЗАПИСИ",
+                Some(format!("{read} / {write}")),
+            ),
+            (Some(read), None) => monitor_detail_row(ui, "ОШИБКИ ЧТЕНИЯ", Some(read.to_string())),
+            (None, Some(write)) => monitor_detail_row(ui, "ОШИБКИ ЗАПИСИ", Some(write.to_string())),
+            (None, None) => {}
+        }
+        match (info.uncorrected_read_errors, info.uncorrected_write_errors) {
+            (Some(read), Some(write)) => monitor_detail_row(
+                ui,
+                "НЕИСПРАВЛЕННЫЕ ОШИБКИ",
+                Some(format!("{read} / {write}")),
+            ),
+            (Some(read), None) => {
+                monitor_detail_row(ui, "НЕИСПРАВЛЕННЫЕ ОШИБКИ ЧТЕНИЯ", Some(read.to_string()))
+            }
+            (None, Some(write)) => {
+                monitor_detail_row(ui, "НЕИСПРАВЛЕННЫЕ ОШИБКИ ЗАПИСИ", Some(write.to_string()))
+            }
+            (None, None) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4373,6 +7945,8 @@ mod tests {
         assert!(!state.selected[SystemCategory::DevCaches.index()]);
         assert!(!state.selected[SystemCategory::GpuInstallers.index()]);
         assert!(!state.selected[SystemCategory::RecycleBin.index()]);
+        assert!(!state.selected[SystemCategory::Hibernation.index()]);
+        assert!(!state.selected[SystemCategory::ComponentStore.index()]);
         for category in [
             SystemCategory::Temp,
             SystemCategory::GpuCache,
@@ -4451,5 +8025,148 @@ mod tests {
         fresh.categories[SystemCategory::DevCaches.index()].bytes = 10;
         system_gui::handle_scan_finished(&mut app, fresh);
         assert!(app.system.dev_choices.is_empty());
+    }
+
+    #[test]
+    fn monitor_workspace_renders_gauges_cards_and_inspector() {
+        let ctx = egui::Context::default();
+        let mut app = crate::gui::tests::empty_test_app();
+        app.active_tab = AppTab::System;
+        app.last_sys_tab = AppTab::System;
+        app.system.appdata_active = false;
+        app.system.monitor_active = true;
+        app.system.monitor.ensure_baseline();
+        // В тесте не запускаем реальный PowerShell-воркер.
+        app.system.monitor.smart_loaded = true;
+        app.system.monitor.worker_running = false;
+
+        app.system.monitor.volumes = vec![
+            crate::disk_health::VolumeTelemetry {
+                letter: 'Q',
+                root: r"Q:\".to_string(),
+                label: "SYSTEM".to_string(),
+                filesystem: "NTFS".to_string(),
+                total_bytes: 1_000_000_000_000,
+                free_bytes: 120_000_000_000,
+                cluster_bytes: 4096,
+                sector_bytes: 512,
+                serial: 0x1234_5678,
+            },
+            crate::disk_health::VolumeTelemetry {
+                letter: 'R',
+                root: r"R:\".to_string(),
+                label: "ARCHIVE".to_string(),
+                filesystem: "exFAT".to_string(),
+                total_bytes: 2_000_000_000_000,
+                free_bytes: 1_500_000_000_000,
+                ..Default::default()
+            },
+        ];
+        app.system.monitor.smart.clear();
+        app.system.monitor.smart.insert(
+            'Q',
+            crate::disk_health::SmartInfo {
+                model: "Test NVMe 1TB".to_string(),
+                bus: "NVMe".to_string(),
+                media: MediaKind::Nvme,
+                health: SmartHealth::Ok,
+                temperature_c: Some(38),
+                wear_remaining_percent: Some(95),
+                power_on_hours: Some(1234),
+                read_errors: Some(0),
+                write_errors: Some(0),
+                ..Default::default()
+            },
+        );
+        app.system.monitor.smart.insert(
+            'R',
+            crate::disk_health::SmartInfo {
+                model: "Test HDD 2TB".to_string(),
+                bus: "USB".to_string(),
+                media: MediaKind::Usb,
+                health: SmartHealth::Warning,
+                temperature_c: Some(52),
+                ..Default::default()
+            },
+        );
+        app.system.monitor.selected = Some('Q');
+        app.system.monitor.status = None;
+
+        for time in [0.05, 0.4, 0.9] {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1700.0, 1200.0))),
+                time: Some(time),
+                ..egui::RawInput::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                app.show_header(ctx);
+                system_gui::show_monitor_workspace(&mut app, ctx);
+            });
+        }
+        assert!(app.system.monitor_active);
+        assert_eq!(app.system.monitor.selected, Some('Q'));
+        assert_eq!(app.system.monitor.volumes.len(), 2);
+        assert_eq!(app.system.monitor.smart.len(), 2);
+    }
+
+    #[test]
+    fn monitor_storage_gauge_sums_all_drives() {
+        let mut monitor = DiskMonitorState::new();
+        monitor.volumes = vec![
+            VolumeTelemetry {
+                total_bytes: 1000,
+                free_bytes: 400,
+                ..Default::default()
+            },
+            VolumeTelemetry {
+                total_bytes: 3000,
+                free_bytes: 1000,
+                ..Default::default()
+            },
+        ];
+        let (percent, used, total) = monitor_storage_usage(&monitor);
+        assert_eq!((used, total), (2600, 4000));
+        assert!((percent - 65.0).abs() < 0.001);
+
+        let empty = DiskMonitorState::new();
+        assert_eq!(monitor_storage_usage(&empty), (0.0, 0, 0));
+    }
+
+    #[test]
+    fn monitor_gauge_animation_is_frame_rate_independent_and_converges() {
+        let mut at_30_fps = SystemTabState::new();
+        let mut at_60_fps = SystemTabState::new();
+        let mut now_30 = 0.0;
+        let mut now_60 = 0.0;
+        for _ in 0..30 {
+            now_30 += 1.0 / 30.0;
+            advance_monitor_gauge_animation(&mut at_30_fps, now_30, 100.0, 0.0, 50.0);
+        }
+        for _ in 0..60 {
+            now_60 += 1.0 / 60.0;
+            advance_monitor_gauge_animation(&mut at_60_fps, now_60, 100.0, 0.0, 50.0);
+        }
+        // Одинаковое прошедшее время — почти одинаковое положение стрелки
+        // независимо от частоты кадров.
+        assert!((at_30_fps.monitor_anim_cpu - at_60_fps.monitor_anim_cpu).abs() < 0.5);
+        assert!((at_30_fps.monitor_anim_ram - at_60_fps.monitor_anim_ram).abs() < 0.5);
+        assert!((at_30_fps.monitor_anim_storage - at_60_fps.monitor_anim_storage).abs() < 0.5);
+
+        // За конечное время стрелка доходит до цели и перестаёт просить кадры.
+        let mut now = 1.0;
+        for _ in 0..600 {
+            now += 1.0 / 60.0;
+            advance_monitor_gauge_animation(&mut at_30_fps, now, 100.0, 0.0, 50.0);
+        }
+        assert!((at_30_fps.monitor_anim_cpu - 100.0).abs() <= 0.05);
+        assert!(at_30_fps.monitor_anim_ram.abs() <= 0.05);
+        assert!((at_30_fps.monitor_anim_storage - 50.0).abs() <= 0.05);
+        assert!(!advance_monitor_gauge_animation(
+            &mut at_30_fps,
+            now + 0.1,
+            100.0,
+            0.0,
+            50.0
+        ));
     }
 }

@@ -691,10 +691,10 @@ impl VideoDupesApp {
                                 if tactical_checkbox(
                                     ui,
                                     &mut self.config.include_hidden,
-                                    "Искать скрытые файлы",
+                                    "Искать скрытые и READ-ONLY файлы",
                                 )
                                 .on_hover_text(
-                                    "Включать файлы и папки с атрибутом „Скрытый“ (кроме корзины и системных каталогов Windows)",
+                                    "Включать файлы и папки с атрибутами „Скрытый“ и „Только для чтения“ (кроме корзины и системных каталогов Windows)",
                                 )
                                 .changed()
                                 {
@@ -2076,6 +2076,29 @@ pub(super) fn show_video_empty_inspector(app: &VideoDupesApp, ctx: &egui::Contex
         });
 }
 
+fn paint_file_attribute_badge(ui: &mut Ui, label: &str, color: Color32) {
+    Frame::new()
+        .fill(CARD_ALT)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(4, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(10.5).color(color).strong());
+        });
+}
+
+/// Компактные бейджи HIDDEN/READONLY. Данные берутся из кэша, заполненного
+/// фоновым сканированием, поэтому отрисовка не выполняет файловый I/O.
+pub(super) fn file_attribute_badges(ui: &mut Ui, path: &Path) {
+    let flags = crate::scan::cached_file_attribute_flags(path);
+    if flags.hidden {
+        paint_file_attribute_badge(ui, "СКРЫТЫЙ", MUTED);
+    }
+    if flags.readonly {
+        paint_file_attribute_badge(ui, "READ-ONLY", ACCENT_BRIGHT);
+    }
+}
+
 fn draw_group_card(
     ui: &mut Ui,
     group_index: usize,
@@ -2206,6 +2229,7 @@ fn draw_group_card(
                                         );
                                     }
                                     super::hardlink_badge(ui, &file.info.path);
+                                    file_attribute_badges(ui, &file.info.path);
                                     if marked {
                                         ui.label(
                                             RichText::new("[В ОЧЕРЕДИ]")

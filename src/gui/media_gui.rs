@@ -393,8 +393,9 @@ impl VideoDupesApp {
         }
     }
 
-    /// Запускает сканирование вкладки ФОТО/МУЗЫКА/ДОКУМЕНТЫ, временно
-    /// изымая её состояние из приложения (как это делает отрисовка вкладки).
+    /// Запускает сканирование вкладки ФОТО/МУЗЫКА/ДОКУМЕНТЫ, беря её состояние
+    /// из приложения. Используется только вне отрисовки вкладки — например,
+    /// из отложенного запуска после ответа в предупреждении о скрытых файлах.
     fn start_media_scan_for_kind(&mut self, kind: MediaKind, ctx: &egui::Context) {
         let mut state = self.take_media_tab(kind);
         start_media_scan(self, &mut state, ctx);
@@ -755,6 +756,26 @@ fn run_media_scan_worker(
         }
         MediaKind::Video => Err("видео использует отдельный конвейер анализа".into()),
         MediaKind::Documents => Err("документы используют только точный конвейер BLAKE3".into()),
+    }
+}
+
+/// Обрабатывает нажатие «ЗАПУСТИТЬ СКАНИРОВАНИЕ» на вкладке ФОТО/МУЗЫКА/
+/// ДОКУМЕНТЫ. Состояние вкладки во время отрисовки изъято из `app`, поэтому
+/// немедленный запуск обязан менять именно переданный `state`, а не слот
+/// приложения (там в этот момент лежит заглушка). Отложенный запуск после
+/// предупреждения о скрытых файлах, наоборот, выполняется вне отрисовки и
+/// получает настоящее состояние через `start_media_scan_for_kind`.
+fn request_media_scan(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: &egui::Context) {
+    if app.pending_hidden_notice_scan.is_some() {
+        return;
+    }
+    if state.config.include_hidden && !app.config.hidden_files_notice_acknowledged {
+        let kind = state.kind;
+        app.pending_hidden_notice_scan = Some(Box::new(move |app, ctx| {
+            app.start_media_scan_for_kind(kind, ctx);
+        }));
+    } else {
+        start_media_scan(app, state, ctx);
     }
 }
 
@@ -1586,10 +1607,10 @@ fn show_media_settings(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: 
                         if tactical_checkbox(
                             ui,
                             &mut state.config.include_hidden,
-                            "Искать скрытые файлы",
+                            "Искать скрытые и READ-ONLY файлы",
                         )
                         .on_hover_text(
-                            "Включать файлы и папки с атрибутом „Скрытый“ (кроме корзины и системных каталогов Windows)",
+                            "Включать файлы и папки с атрибутами „Скрытый“ и „Только для чтения“ (кроме корзины и системных каталогов Windows)",
                         )
                         .changed()
                         {
@@ -1612,9 +1633,7 @@ fn show_media_settings(app: &mut VideoDupesApp, state: &mut MediaTabState, ctx: 
             );
         });
     if scan_clicked {
-        app.request_scan(ctx, move |app, ctx| {
-            app.start_media_scan_for_kind(kind, ctx);
-        });
+        request_media_scan(app, state, ctx);
     }
     if cancel_clicked {
         if let Some(progress) = &state.scan_progress {
@@ -2470,6 +2489,7 @@ fn draw_media_group_card(
                                         );
                                     }
                                     hardlink_badge(ui, &file.info.path);
+                                    super::video_gui::file_attribute_badges(ui, &file.info.path);
                                     if marked {
                                         ui.label(
                                             RichText::new("[В ОЧЕРЕДИ]")
@@ -2854,6 +2874,9 @@ fn media_inspector_body(app: &mut VideoDupesApp, state: &mut MediaTabState, ui: 
             .size(12.0)
             .color(MUTED),
         );
+    });
+    ui.horizontal_wrapped(|ui| {
+        super::video_gui::file_attribute_badges(ui, &path);
     });
     ui.add_space(6.0);
 
@@ -4080,6 +4103,113 @@ mod tests {
             status.text,
             "Выберите хотя бы один диск или папку в блоке „Источники“ слева"
         );
+    }
+
+    #[test]
+    fn scan_trigger_survives_detached_tab_state_for_photo_music_documents() {
+        for kind in [MediaKind::Photo, MediaKind::Music, MediaKind::Documents] {
+            let dir = unique_temp_dir(&format!("scan_trigger_{}", kind.cache_key()));
+            match kind {
+                MediaKind::Photo => {
+                    let original = dir.join("original.png");
+                    image::DynamicImage::ImageRgba8(test_pattern(32, 24))
+                        .save(&original)
+                        .unwrap();
+                    fs::copy(&original, dir.join("copy.png")).unwrap();
+                }
+                MediaKind::Music => {
+                    let track = wav_bytes(8000, 1);
+                    fs::write(dir.join("track.wav"), &track).unwrap();
+                    fs::write(dir.join("track-copy.wav"), &track).unwrap();
+                }
+                MediaKind::Documents => {
+                    fs::write(dir.join("document.txt"), b"same document").unwrap();
+                    fs::write(dir.join("document-copy.txt"), b"same document").unwrap();
+                }
+                MediaKind::Video => unreachable!("видео проверяется отдельным конвейером"),
+            }
+
+            let ctx = egui::Context::default();
+            let mut app = demo_app();
+            app.config_writes_enabled = false;
+            // Кадр отрисовки вкладки: состояние изъято, в слоте — заглушка.
+            let mut state = app.take_media_tab(kind);
+            state.config.folders = vec![dir.clone()];
+            state.config.extensions.clear();
+            state.config.mode = SearchMode::Exact;
+            state.config.min_size_kb = 0.0;
+            state.config.include_hidden = false;
+            assert!(
+                app.media_state_mut(kind)
+                    .is_some_and(|slot| !slot.scanning && slot.scan_progress.is_none()),
+                "перед кликом слот вкладки должен содержать неактивную заглушку"
+            );
+
+            request_media_scan(&mut app, &mut state, &ctx);
+
+            assert!(
+                state.scanning,
+                "{}: сканирование должно начаться",
+                kind.label()
+            );
+            assert!(state.scan_progress.is_some());
+            assert_eq!(state.active_scan_id, state.next_scan_id);
+
+            // Возврат состояния вкладки в приложение, как в конце кадра.
+            app.put_media_tab(state);
+            assert!(
+                app.media_state_mut(kind).is_some_and(|slot| slot.scanning),
+                "{}: флаг сканирования не должен теряться при возврате состояния",
+                kind.label()
+            );
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let (id, outcome, cancelled) = loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "{}: фоновый обход не завершился вовремя",
+                    kind.label()
+                );
+                match app.rx.recv_timeout(remaining) {
+                    Ok(UiMessage::MediaScanFinished {
+                        tab,
+                        id,
+                        outcome,
+                        cancelled,
+                    }) if tab == kind => break (id, outcome, cancelled),
+                    Ok(_) => continue,
+                    Err(error) => {
+                        panic!("{}: нет сообщения о завершении: {error:?}", kind.label())
+                    }
+                }
+            };
+            assert!(!cancelled);
+            assert_eq!(
+                id,
+                app.media_state_mut(kind).unwrap().active_scan_id,
+                "{}: результат не должен отбрасываться как устаревший",
+                kind.label()
+            );
+            let model = outcome.unwrap_or_else(|error| {
+                panic!("{}: ошибка фонового сканирования: {error}", kind.label())
+            });
+            assert_eq!(
+                model.groups.len(),
+                1,
+                "{}: временная папка должна дать одну группу дубликатов",
+                kind.label()
+            );
+            assert_eq!(model.groups[0].files.len(), 2);
+
+            handle_scan_finished(&mut app, kind, id, Ok(model), false, &ctx);
+            assert!(
+                !app.media_state_mut(kind).unwrap().scanning,
+                "{}: после обработки результата сканирование должно завершиться",
+                kind.label()
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

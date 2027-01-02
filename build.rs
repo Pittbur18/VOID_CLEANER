@@ -30,6 +30,11 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let icon = manifest_dir.join("assets").join("video_dupes.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
+    // Версия ресурса всегда синхронна с [package].version в Cargo.toml.
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    let version = env!("CARGO_PKG_VERSION");
+    let [major, minor, patch, build] = windows_version_parts(version);
 
     // The icon is compiled into the executable's Win32 resources, so Explorer,
     // the taskbar and shortcuts all receive it from the executable itself.
@@ -53,8 +58,8 @@ fn main() {
              IDI_ICON1 ICON \"{icon_path}\"\n\
              \n\
              1 VERSIONINFO\n\
-             FILEVERSION 0,1,0,0\n\
-             PRODUCTVERSION 0,1,0,0\n\
+             FILEVERSION {major},{minor},{patch},{build}\n\
+             PRODUCTVERSION {major},{minor},{patch},{build}\n\
              FILEOS 0x40004\n\
              FILETYPE 0x1\n\
              BEGIN\n\
@@ -63,7 +68,9 @@ fn main() {
                  BLOCK \"040904E4\"\n\
                  BEGIN\n\
                    VALUE \"FileDescription\", \"VOID_CLEANER\"\n\
+                   VALUE \"FileVersion\", \"{version}\"\n\
                    VALUE \"ProductName\", \"VOID_CLEANER\"\n\
+                   VALUE \"ProductVersion\", \"{version}\"\n\
                    VALUE \"InternalName\", \"VOID_CLEANER\"\n\
                    VALUE \"OriginalFilename\", \"VOID_CLEANER.exe\"\n\
                  END\n\
@@ -94,6 +101,19 @@ fn main() {
     }
 
     println!("cargo:rustc-link-arg-bin=VOID_CLEANER={}", res.display());
+}
+
+/// Ресурсные `FILEVERSION`/`PRODUCTVERSION` в Win32 принимают ровно четыре
+/// числовых компонента, даже если semver содержит два или три.
+fn windows_version_parts(version: &str) -> [u16; 4] {
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let mut parts = core.split('.').map(|part| part.parse::<u16>().unwrap_or(0));
+    [
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    ]
 }
 
 /// Проверяет, что `.ico` содержит все обязательные размеры (16, 32, 48, 256 px):

@@ -86,7 +86,6 @@ pub(super) struct ToolsState {
     tails_enabled: [bool; 4],
     pub(super) space: SpaceState,
     pub(super) tails: TailsState,
-    cut_started: Option<f64>,
 }
 
 /// Итог перемещения выбранных инструментами элементов в корзину.
@@ -151,7 +150,6 @@ impl ToolsState {
                 status: None,
                 charts: charts::ChartsState::default(),
             },
-            cut_started: None,
         }
     }
 
@@ -203,20 +201,8 @@ impl ToolsState {
         self.tails.scanning
     }
 
-    pub(super) fn is_animating(&self, now: f64) -> bool {
+    pub(super) fn is_animating(&self, _now: f64) -> bool {
         self.is_busy()
-            || self
-                .cut_started
-                .is_some_and(|started| (now - started) < f64::from(fx::SCAN_CUT_SECONDS))
-    }
-}
-
-fn begin_cut(app: &mut VideoDupesApp, ctx: &egui::Context) {
-    if app.config.animations == AnimationMode::Full {
-        let now = ctx.input(|input| input.time);
-        app.system_cut_started = Some(now);
-        app.system_cut_seed = fx::next_cut_seed();
-        app.tools.cut_started = Some(now);
     }
 }
 
@@ -240,7 +226,6 @@ fn start_space_scan(app: &mut VideoDupesApp, ctx: &egui::Context) {
     }
     let threshold = app.tools.space_threshold_mb.max(0.0);
     let min_file_bytes = (threshold * 1024.0 * 1024.0).round() as u64;
-    begin_cut(app, ctx);
     app.tools.space.scanning = true;
     app.tools.space.status = None;
     app.tools.space.selected.clear();
@@ -373,6 +358,16 @@ fn start_files_delete(
     space_items: bool,
     paths: Vec<PathBuf>,
 ) {
+    start_files_delete_with_folder_fallback(app, ctx, space_items, paths, true);
+}
+
+fn start_files_delete_with_folder_fallback(
+    app: &mut VideoDupesApp,
+    ctx: &egui::Context,
+    space_items: bool,
+    paths: Vec<PathBuf>,
+    folder_fallback: bool,
+) {
     if space_items {
         if app.tools.space.scanning || app.tools.space.deleting || paths.is_empty() {
             return;
@@ -380,7 +375,6 @@ fn start_files_delete(
     } else if app.tools.tails.scanning || app.tools.tails.deleting || paths.is_empty() {
         return;
     }
-    begin_cut(app, ctx);
     if space_items {
         app.tools.space.deleting = true;
         app.tools.space.status = Some(("Перемещение в корзину…".into(), false));
@@ -392,13 +386,26 @@ fn start_files_delete(
     let ctx = ctx.clone();
     ctx.request_repaint();
     std::thread::spawn(move || {
-        let report = delete_worker(space_items, &paths);
+        let report = delete_worker_with_folder_fallback(space_items, &paths, folder_fallback);
         let _ = tx.send(UiMessage::ToolsDeleteFinished(report));
         ctx.request_repaint();
     });
 }
 
-fn delete_worker(space_items: bool, paths: &[PathBuf]) -> TailDeleteReport {
+/// Одиночное действие из контекстного меню: только корзина Windows, без
+/// безвозвратного удаления при её недоступности.
+fn start_single_tail_delete(app: &mut VideoDupesApp, ctx: &egui::Context, path: PathBuf) {
+    start_files_delete_with_folder_fallback(app, ctx, false, vec![path], false);
+}
+
+/// Удаляет выбранные элементы. `folder_fallback` разрешает безвозвратное
+/// удаление уже опустевшей папки, если корзина недоступна; для одиночного
+/// действия из контекстного меню он всегда `false`.
+fn delete_worker_with_folder_fallback(
+    space_items: bool,
+    paths: &[PathBuf],
+    folder_fallback: bool,
+) -> TailDeleteReport {
     let mut report = TailDeleteReport {
         space: space_items,
         removed: Vec::new(),
@@ -421,22 +428,25 @@ fn delete_worker(space_items: bool, paths: &[PathBuf]) -> TailDeleteReport {
                 ));
                 continue;
             }
+            let _ = crate::removal::clear_readonly_for_removal(path);
             match recycle_empty_directory(path) {
                 Ok(()) => {
                     report.removed.push(path.clone());
                     report.trashed_dirs += 1;
                 }
-                Err(error) => match fs::remove_dir_all(path) {
+                Err(error) if folder_fallback => match fs::remove_dir_all(path) {
                     Ok(()) => {
                         report.removed.push(path.clone());
                         report.trashed_dirs += 1;
-                        let _ = error;
                     }
                     Err(remove_error) => report.failed.push(format!(
                         "{}: корзина — {error}; удаление — {remove_error}",
                         path.display()
                     )),
                 },
+                Err(error) => report
+                    .failed
+                    .push(format!("{}: корзина — {error}", path.display())),
             }
             continue;
         }
@@ -456,6 +466,7 @@ fn delete_worker(space_items: bool, paths: &[PathBuf]) -> TailDeleteReport {
             size: metadata.len(),
             modified,
         };
+        let _ = crate::removal::clear_readonly_for_removal(path);
         match remove_scanned_file(&info, RemovalMode::Trash, false) {
             Ok(_) => {
                 report.removed.push(path.clone());
@@ -845,6 +856,9 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
     let mut pick_folder = false;
     let mut new_root: Option<PathBuf> = None;
     let mut clicked_drive: Option<PathBuf> = None;
+    // Выбор диска карточкой только меняет корень анализа. Сканирование
+    // запускается исключительно явной кнопкой «ЗАПУСТИТЬ АНАЛИЗ».
+    let mut drive_selection: Option<PathBuf> = None;
     let drives = app.drives.clone();
     let custom_space_roots: Vec<PathBuf> = app
         .tools
@@ -914,7 +928,7 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                                     if response.clicked() {
                                         clicked_drive = Some(drive.clone());
                                         if !busy && !selected {
-                                            new_root = Some(drive.clone());
+                                            drive_selection = Some(drive.clone());
                                         }
                                     }
                                     if index % 2 == 1 {
@@ -941,7 +955,9 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                                 &root,
                                 "Сбросить выбор папки",
                             ) {
-                                new_root = drives.first().cloned();
+                                // Сброс на первый диск — тоже только выбор,
+                                // без автоматического старта анализа.
+                                drive_selection = drives.first().cloned();
                             }
                         }
                     });
@@ -1045,6 +1061,10 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
 
     if let Some(drive) = clicked_drive {
         app.last_clicked_drive = Some(drive);
+    }
+    if let Some(drive) = drive_selection {
+        app.tools.space_root = Some(drive);
+        app.tools.space.result = None;
     }
     if pick_folder {
         if let Some(folder) = pick_folder_for_drive(
@@ -1210,6 +1230,10 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                 shared_inspector_panel(ui, RIGHT_INSPECTOR_WIDTH, &spec, |ui| {
                     if let Some(details) = &details {
                         draw_inspector_details(ui, details);
+                    }
+                    if let Some(path) = inspected_path.as_ref() {
+                        ui.add_space(4.0);
+                        super::system_gui::attribute_badges(ui, path);
                     }
                 });
             });
@@ -1516,6 +1540,7 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                                                 ui.close_menu();
                                             }
                                         });
+                                    super::system_gui::attribute_badges(ui, &folder.path);
                                 },
                             );
                             ui.add_space(6.0);
@@ -1688,6 +1713,7 @@ pub(super) fn show_space_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                                                 ui.close_menu();
                                             }
                                         });
+                                    super::system_gui::attribute_badges(ui, &file.path);
                                 },
                             );
                             ui.add_space(6.0);
@@ -2027,6 +2053,7 @@ fn show_tails_charts(
 pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context) {
     let mut start_scan = false;
     let mut delete_paths: Vec<PathBuf> = Vec::new();
+    let mut single_delete_paths: Vec<PathBuf> = Vec::new();
     let mut config_changed = false;
     let mut cancel_clicked = false;
     let mut new_root: Option<PathBuf> = None;
@@ -2317,6 +2344,10 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                     if let Some(details) = &details {
                         draw_inspector_details(ui, details);
                     }
+                    if let Some(path) = inspected.as_ref() {
+                        ui.add_space(4.0);
+                        super::system_gui::attribute_badges(ui, path);
+                    }
                 });
             });
     }
@@ -2385,7 +2416,14 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
                         show_tails_progress(ui, cancelling, &mut cancel_clicked);
                         ui.add_space(8.0);
                     }
-                    show_tails_results(ui, app, &scan, busy, &mut delete_paths);
+                    show_tails_results(
+                        ui,
+                        app,
+                        &scan,
+                        busy,
+                        &mut delete_paths,
+                        &mut single_delete_paths,
+                    );
                 }
             } else {
                 if scanning {
@@ -2419,6 +2457,8 @@ pub(super) fn show_tails_workspace(app: &mut VideoDupesApp, ctx: &egui::Context)
         delete_paths.sort();
         delete_paths.dedup();
         start_files_delete(app, ctx, false, delete_paths);
+    } else if let Some(path) = single_delete_paths.pop() {
+        start_single_tail_delete(app, ctx, path);
     } else if start_scan {
         start_tails_scan(app, ctx);
     }
@@ -2480,6 +2520,77 @@ fn show_tails_intro(ui: &mut Ui) {
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TailMenuAction {
+    None,
+    ToggleSelection,
+    Recycle,
+}
+
+/// Тёмно-бордовое контекстное меню строки «Уборки хвостов».
+fn tail_item_context_menu(ui: &mut Ui, item: &TailItem, marked: bool) -> TailMenuAction {
+    ui.style_mut().spacing.button_padding = vec2(10.0, 6.0);
+    ui.style_mut().spacing.item_spacing = vec2(8.0, 3.0);
+    ui.set_min_width(304.0);
+    let entry = |text: &str| RichText::new(text).size(14.0).color(TEXT);
+    let mut action = TailMenuAction::None;
+
+    let open_label = if item.kind == TailKind::EmptyFolder {
+        "▶ Открыть папку"
+    } else {
+        "▶ Открыть файл"
+    };
+    if ui.add(egui::Button::new(entry(open_label))).clicked() {
+        if let Err(error) = open_in_player(&item.path) {
+            eprintln!("{error}");
+        }
+        ui.close_menu();
+    }
+    if ui
+        .add(egui::Button::new(entry(
+            "📂 Показать в папке (подсветить файл)",
+        )))
+        .clicked()
+    {
+        if let Err(error) = reveal_in_explorer(&item.path) {
+            eprintln!("{error}");
+        }
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui
+        .add(egui::Button::new(entry("📋 Копировать полный путь")))
+        .clicked()
+    {
+        ui.ctx().copy_text(item.path.display().to_string());
+        ui.close_menu();
+    }
+    ui.separator();
+    let toggle_label = if marked {
+        "✓ Снять отметку"
+    } else {
+        "✓ Отметить для очистки"
+    };
+    if ui.add(egui::Button::new(entry(toggle_label))).clicked() {
+        action = TailMenuAction::ToggleSelection;
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui
+        .add(egui::Button::new(
+            RichText::new("🗑 Переместить в Корзину Windows")
+                .size(14.0)
+                .color(ACCENT_BRIGHT),
+        ))
+        .on_hover_text("Без безвозвратного удаления: элемент можно восстановить из корзины")
+        .clicked()
+    {
+        action = TailMenuAction::Recycle;
+        ui.close_menu();
+    }
+    action
+}
+
 /// Результаты «Уборки хвостов»: таблица по категориям и закреплённая
 /// нижняя панель с действием перемещения в корзину.
 fn show_tails_results(
@@ -2488,6 +2599,7 @@ fn show_tails_results(
     scan: &TailScan,
     busy: bool,
     delete_paths: &mut Vec<PathBuf>,
+    single_delete_paths: &mut Vec<PathBuf>,
 ) {
     let tools = &mut app.tools;
     let selected_items: Vec<&TailItem> = scan
@@ -2578,7 +2690,7 @@ fn show_tails_results(
                             ui.add_space(2.0);
                             for item in group {
                                 let checked = tools.tails.selected.contains(&item.path);
-                                Frame::new()
+                                let row = Frame::new()
                                     .fill(CARD)
                                     .stroke(Stroke::new(1.0_f32, CARD_BORDER))
                                     .inner_margin(Margin::symmetric(8, 5))
@@ -2595,7 +2707,7 @@ fn show_tails_results(
                                             }
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
-                                                let label = ui.add(
+                                                ui.add(
                                                     egui::Label::new(
                                                         RichText::new(format!(
                                                             "{}",
@@ -2604,25 +2716,14 @@ fn show_tails_results(
                                                         .size(11.0)
                                                         .color(TEXT),
                                                     )
-                                                    .truncate()
-                                                    .sense(Sense::click()),
+                                                    .truncate(),
                                                 );
-                                                if label.clicked() {
-                                                    tools.tails.inspected = Some(item.path.clone());
-                                                }
-                                                if label.double_clicked() {
-                                                    let _ = open_in_player(&item.path);
-                                                }
-                                                label.on_hover_text(format!(
-                                                    "{}\n{}",
-                                                    item.path.display(),
-                                                    item.detail
-                                                ));
                                                 ui.label(
                                                     RichText::new(&item.detail)
                                                         .size(9.4)
                                                         .color(MUTED),
                                                 );
+                                                super::system_gui::attribute_badges(ui, &item.path);
                                             });
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
@@ -2639,6 +2740,52 @@ fn show_tails_results(
                                             );
                                         });
                                     });
+                                // Вся строка, кроме чекбокса: клик выбирает элемент
+                                // для инспектора, двойной клик открывает его,
+                                // правая кнопка открывает контекстное меню.
+                                let row_rect = row.response.rect;
+                                let hit_rect = Rect::from_min_max(
+                                    pos2(row_rect.left() + 30.0, row_rect.top()),
+                                    row_rect.max,
+                                );
+                                let row_response = ui
+                                    .interact(
+                                        hit_rect,
+                                        ui.id().with(("vd_tails_item", &item.path)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}\n{}",
+                                        item.path.display(),
+                                        item.detail
+                                    ));
+                                if row_response.clicked() {
+                                    tools.tails.inspected = Some(item.path.clone());
+                                }
+                                if row_response.double_clicked() {
+                                    let _ = open_in_player(&item.path);
+                                }
+                                if row_response.secondary_clicked() {
+                                    tools.tails.inspected = Some(item.path.clone());
+                                    ui.ctx().request_repaint();
+                                }
+                                let mut menu_action = TailMenuAction::None;
+                                row_response.context_menu(|ui| {
+                                    menu_action = tail_item_context_menu(ui, item, checked);
+                                });
+                                match menu_action {
+                                    TailMenuAction::ToggleSelection => {
+                                        if checked {
+                                            tools.tails.selected.remove(&item.path);
+                                        } else {
+                                            tools.tails.selected.insert(item.path.clone());
+                                        }
+                                    }
+                                    TailMenuAction::Recycle => {
+                                        single_delete_paths.push(item.path.clone());
+                                    }
+                                    TailMenuAction::None => {}
+                                }
                                 ui.add_space(2.0);
                             }
                         }

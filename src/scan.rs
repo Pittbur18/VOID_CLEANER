@@ -25,6 +25,13 @@ pub struct FileInfo {
     pub modified: SystemTime,
 }
 
+/// Атрибуты файла, необходимые для безопасной работы и визуальных бейджей.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileAttributeFlags {
+    pub hidden: bool,
+    pub readonly: bool,
+}
+
 /// Физическая идентичность файла на томе: серийный номер тома и индекс файла.
 ///
 /// Два пути с одинаковой идентичностью указывают на одни и те же данные
@@ -176,10 +183,69 @@ pub fn file_identity(path: &Path) -> io::Result<FileIdentity> {
 /// размера и времени модификации файла, поэтому такие решения всегда читают
 /// свежие данные через [`hard_link_info`].
 type LinkCacheEntry = (u64, Option<SystemTime>, HardLinkInfo);
+type AttributeCacheEntry = (u64, Option<SystemTime>, FileAttributeFlags);
 
 fn link_cache() -> &'static Mutex<HashMap<PathBuf, LinkCacheEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, LinkCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn attribute_cache() -> &'static Mutex<HashMap<PathBuf, AttributeCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, AttributeCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Читает `HIDDEN`/`READONLY` без перехода по символической ссылке.
+fn read_file_attribute_flags(path: &Path) -> FileAttributeFlags {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        fs::symlink_metadata(path).map_or_else(
+            |_| FileAttributeFlags::default(),
+            |metadata| {
+                let attributes = metadata.file_attributes();
+                FileAttributeFlags {
+                    hidden: attributes & FILE_ATTRIBUTE_HIDDEN != 0,
+                    readonly: attributes & FILE_ATTRIBUTE_READONLY != 0,
+                }
+            },
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        FileAttributeFlags::default()
+    }
+}
+
+/// Кэшированные атрибуты для отрисовки без файлового I/O в UI-потоке.
+pub fn cached_file_attribute_flags(path: &Path) -> FileAttributeFlags {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => return read_file_attribute_flags(path),
+    };
+    let fingerprint = (metadata.len(), metadata.modified().ok());
+    {
+        let cache = attribute_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((size, modified, flags)) = cache.get(path) {
+            if *size == fingerprint.0 && *modified == fingerprint.1 {
+                return *flags;
+            }
+        }
+    }
+    let flags = read_file_attribute_flags(path);
+    let mut cache = attribute_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= 4096 {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (fingerprint.0, fingerprint.1, flags));
+    flags
 }
 
 /// Кэшированный вариант [`hard_link_info`] по пути.
@@ -219,6 +285,10 @@ pub fn cached_hard_link_info(path: &Path) -> io::Result<HardLinkInfo> {
 /// Полностью очищает sidecar-кэш сведений о ссылках.
 pub fn clear_hard_link_cache() {
     link_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+    attribute_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
@@ -518,7 +588,7 @@ pub fn scan_directory_with_exclusions(
         allowed_extensions,
         min_size_bytes,
         excluded,
-        false,
+        true,
         progress,
     )
 }
@@ -563,7 +633,7 @@ pub fn scan_directory_with_exclusions_for(
         allowed_extensions,
         min_size_bytes,
         excluded,
-        false,
+        true,
         progress,
         supported,
     )
@@ -759,6 +829,7 @@ pub fn scan_directory_with_exclusions_for_and_hidden(
         progress.add_video();
         progress.add_bytes(size);
         let _ = cached_hard_link_info(path);
+        let _ = cached_file_attribute_flags(path);
         files.push(FileInfo {
             path: path.to_path_buf(),
             size,
@@ -1002,6 +1073,56 @@ mod tests {
             assert!(names.contains(OsStr::new(name)), "{name} не найден");
         }
         assert_eq!(included.files.len(), 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_scan_includes_hidden_and_readonly_files_and_directories() {
+        let directory = TempDir::new("hidden_readonly_default");
+        let hidden_file = directory.path().join("hidden.mp4");
+        fs::write(&hidden_file, b"hidden").unwrap();
+        set_hidden(&hidden_file);
+        let readonly_file = directory.path().join("readonly.mp4");
+        fs::write(&readonly_file, b"readonly").unwrap();
+        add_file_attributes(&readonly_file, 0x1);
+        let hidden_dir = directory.path().join("hidden-dir");
+        fs::create_dir_all(&hidden_dir).unwrap();
+        fs::write(hidden_dir.join("inside-hidden.mp4"), b"inside").unwrap();
+        set_hidden(&hidden_dir);
+        let readonly_dir = directory.path().join("readonly-dir");
+        fs::create_dir_all(&readonly_dir).unwrap();
+        fs::write(readonly_dir.join("inside-readonly.mp4"), b"inside").unwrap();
+        add_file_attributes(&readonly_dir, 0x1);
+
+        let outcome = scan_directory(directory.path(), None, 0).unwrap();
+        let names: HashSet<&OsStr> = outcome
+            .files
+            .iter()
+            .map(|file| file.path.file_name().unwrap())
+            .collect();
+        for name in [
+            "hidden.mp4",
+            "readonly.mp4",
+            "inside-hidden.mp4",
+            "inside-readonly.mp4",
+        ] {
+            assert!(names.contains(OsStr::new(name)), "{name} не найден");
+        }
+        assert_eq!(outcome.files.len(), 4);
+        assert_eq!(
+            cached_file_attribute_flags(&hidden_file),
+            FileAttributeFlags {
+                hidden: true,
+                readonly: false
+            }
+        );
+        assert_eq!(
+            cached_file_attribute_flags(&readonly_file),
+            FileAttributeFlags {
+                hidden: false,
+                readonly: true
+            }
+        );
     }
 
     #[cfg(windows)]

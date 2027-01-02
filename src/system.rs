@@ -2,13 +2,13 @@
 //! автоопределение системного тома и профиля пользователя, фильтрация
 //! кандидатов на удаление и устойчивое к блокировкам удаление файлов.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,90 @@ use crate::removal::{
     RemovalFailureKind, RemovalMode, RemovalOutcome, remove_scanned_file_detailed,
 };
 use crate::scan::FileInfo;
+
+const FILE_ATTRIBUTE_READONLY_FLAG: u32 = 0x1;
+const FILE_ATTRIBUTE_HIDDEN_FLAG: u32 = 0x2;
+
+/// Атрибуты элемента, отображаемые бейджами во всех подвкладках очистки.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EntryAttributes {
+    pub hidden: bool,
+    pub readonly: bool,
+}
+
+/// Читает `HIDDEN`/`READONLY`, не переходя по символической ссылке.
+pub fn entry_attributes(path: &Path) -> EntryAttributes {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        fs::symlink_metadata(path).map_or_else(
+            |_| EntryAttributes::default(),
+            |meta| {
+                let attributes = meta.file_attributes();
+                EntryAttributes {
+                    hidden: attributes & FILE_ATTRIBUTE_HIDDEN_FLAG != 0,
+                    readonly: attributes & FILE_ATTRIBUTE_READONLY_FLAG != 0,
+                }
+            },
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        EntryAttributes::default()
+    }
+}
+
+type AttributeCache = HashMap<PathBuf, EntryAttributes>;
+
+fn attribute_cache() -> &'static Mutex<AttributeCache> {
+    static CACHE: OnceLock<Mutex<AttributeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Запоминает атрибуты элемента во время фонового сканирования, чтобы
+/// отрисовка GUI не выполняла файловый ввод-вывод.
+pub fn remember_entry_attributes(path: &Path) {
+    let attributes = entry_attributes(path);
+    let mut cache = attribute_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= 50_000 {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), attributes);
+}
+
+/// Атрибуты из кэша сканирования; без записи — оба флага выключены.
+pub fn cached_entry_attributes(path: &Path) -> EntryAttributes {
+    attribute_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(path)
+        .copied()
+        .unwrap_or_default()
+}
+
+/// Рекурсивно снимает `FILE_ATTRIBUTE_READONLY` (и с папок, и с файлов)
+/// через Win32 `SetFileAttributesW` перед переносом/удалением.
+pub fn clear_readonly_tree(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let _ = crate::removal::clear_readonly_for_removal(path);
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                clear_readonly_tree(&entry.path());
+            }
+        }
+        // Каталог мог стать Read-Only при обходе дочерних элементов.
+        let _ = crate::removal::clear_readonly_for_removal(path);
+    }
+}
 
 /// Файлы TEMP моложе 24 часов не трогаем: их могут держать активные
 /// процессы, браузеры, установщики и драйверы.
@@ -34,11 +118,20 @@ pub const ORPHAN_MIN_AGE: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 /// Предохранитель для предпросмотра: слишком большие деревья не обходим
 /// целиком и не помечаем как осиротевшие.
 const ORPHAN_SCAN_MAX_ENTRIES: u64 = 150_000;
-/// Каталог карантина в корне системного диска. Папки приложений никогда не
-/// удаляются безвозвратно: они переносятся сюда и могут быть возвращены.
+/// Каталог карантина внутри `%LOCALAPPDATA%\VOID_CLEANER`. Папки приложений
+/// никогда не удаляются безвозвратно: они переносятся сюда и могут быть
+/// возвращены. Путь на том же томе, что `%LOCALAPPDATA%`/`%APPDATA%`, поэтому
+/// перенос остаётся мгновенным atomic `rename` и не требует прав администратора.
 pub const APPDATA_QUARANTINE_DIR: &str = "_VOID_APPDATA_QUARANTINE";
+/// Владелец карантина внутри `%LOCALAPPDATA%`; входит в белый список сканера
+/// AppData, чтобы сам карантин никогда не считался осиротевшей папкой.
+pub const APPDATA_QUARANTINE_PARENT_DIR: &str = "VOID_CLEANER";
 /// Минимальный возраст неактивной папки по умолчанию для «ПРИЗРАКОВ APPDATA».
 pub const APPDATA_DEFAULT_MIN_AGE_DAYS: u64 = 30;
+/// Подсказка для переключателя отключения гибернации.
+pub const HIBERNATION_TOOLTIP: &str = "Освобождает 6–13 ГБ на системном диске путём отключения режима гибернации (powercfg /h off). Обычный спящий режим продолжит работать. Требует запуска от имени Администратора.";
+/// Подсказка для переключателя очистки Component Store через DISM.
+pub const COMPONENT_CLEANUP_TOOLTIP: &str = "Безопасно удаляет устаревшие версии системных компонентов после обновлений Windows (Dism.exe /Online /Cleanup-Image /StartComponentCleanup). Может занять 1–3 минуты; требует прав Администратора.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SystemCategory {
@@ -68,12 +161,18 @@ pub enum SystemCategory {
     MessengerCache,
     /// Устаревший кэш иконок Проводника и старый Prefetch Windows.
     IconPrefetch,
+    /// Отключение гибернации Windows с удалением `hiberfil.sys` через
+    /// `powercfg.exe /h off`. Команда выполняется только по явной отметке.
+    Hibernation,
+    /// Очистка устаревших компонентов Windows (`WinSxS`) через
+    /// `Dism.exe /Online /Cleanup-Image /StartComponentCleanup`.
+    ComponentStore,
 }
 
 impl SystemCategory {
     /// Количество категорий. Массивы состояния GUI и отчётов имеют этот
     /// размер; индексы прежних категорий не меняются.
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 17;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::Temp,
@@ -91,6 +190,8 @@ impl SystemCategory {
         Self::LauncherCache,
         Self::MessengerCache,
         Self::IconPrefetch,
+        Self::Hibernation,
+        Self::ComponentStore,
     ];
 
     pub fn index(self) -> usize {
@@ -110,6 +211,8 @@ impl SystemCategory {
             Self::LauncherCache => 12,
             Self::MessengerCache => 13,
             Self::IconPrefetch => 14,
+            Self::Hibernation => 15,
+            Self::ComponentStore => 16,
         }
     }
 
@@ -130,6 +233,8 @@ impl SystemCategory {
             Self::LauncherCache => "КЭШ ИГРОВЫХ ЛАУНЧЕРОВ",
             Self::MessengerCache => "КЭШ МЕССЕНДЖЕРОВ",
             Self::IconPrefetch => "КЭШ ИКОНОК И СТАРЫЙ PREFETCH",
+            Self::Hibernation => "Отключить гибернацию Windows (удалить hiberfil.sys)",
+            Self::ComponentStore => "Очистка устаревших компонентов Windows (DISM)",
         }
     }
 
@@ -151,6 +256,8 @@ impl SystemCategory {
             Self::LauncherCache => "Кэш игровых лаунчеров",
             Self::MessengerCache => "Кэш мессенджеров",
             Self::IconPrefetch => "Кэш иконок и старый Prefetch",
+            Self::Hibernation => "Отключить гибернацию Windows (удалить hiberfil.sys)",
+            Self::ComponentStore => "Очистка устаревших компонентов Windows (DISM)",
         }
     }
 
@@ -202,27 +309,50 @@ impl SystemCategory {
             Self::IconPrefetch => {
                 "Безопасно: только iconcache_*.db и старый Prefetch (*.pf) старше 30 дней. Проводник и Windows пересоздадут нужные файлы; свежие и занятые файлы пропускаются."
             }
+            Self::Hibernation => HIBERNATION_TOOLTIP,
+            Self::ComponentStore => COMPONENT_CLEANUP_TOOLTIP,
+        }
+    }
+
+    /// Текст всплывающей подсказки `[?]` для системных команд.
+    pub fn tooltip(self) -> Option<&'static str> {
+        match self {
+            Self::Hibernation => Some(HIBERNATION_TOOLTIP),
+            Self::ComponentStore => Some(COMPONENT_CLEANUP_TOOLTIP),
+            _ => None,
         }
     }
 
     /// Галочка по умолчанию: кэш обновлений, тяжёлые кэши разработки, кэш
-    /// мессенджеров и установщики GPU выключены, остальные категории включены.
+    /// мессенджеров, установщики GPU и обе системные команды выключены,
+    /// остальные категории включены.
     pub fn default_selected(self) -> bool {
         !matches!(
             self,
-            Self::WindowsUpdate | Self::DevCaches | Self::MessengerCache | Self::GpuInstallers
+            Self::WindowsUpdate
+                | Self::DevCaches
+                | Self::MessengerCache
+                | Self::GpuInstallers
+                | Self::Hibernation
+                | Self::ComponentStore
         )
     }
 
     /// Применяется ли к категории пользовательский фильтр возраста.
     /// Корзина очищается целиком оболочкой Windows, её возраст не известен.
     pub fn supports_age_filter(self) -> bool {
-        self != Self::RecycleBin
+        !matches!(
+            self,
+            Self::RecycleBin | Self::Hibernation | Self::ComponentStore
+        )
     }
 
     /// Категория требует предупреждающего бейджа «ОСТОРОЖНО».
     pub fn cautious(self) -> bool {
-        matches!(self, Self::DevCaches | Self::MessengerCache)
+        matches!(
+            self,
+            Self::DevCaches | Self::MessengerCache | Self::Hibernation | Self::ComponentStore
+        )
     }
 }
 
@@ -402,6 +532,10 @@ impl SystemLocations {
                     .join("Explorer"),
                 self.system_drive.join("Windows").join("Prefetch"),
             ]),
+            // Системные команды не обходят файловые каталоги: гибернация
+            // считается по одному `hiberfil.sys`, а Component Store очищает
+            // сам DISM. Белый список путей для них не требуется.
+            SystemCategory::Hibernation | SystemCategory::ComponentStore => Vec::new(),
         }
     }
 
@@ -837,6 +971,34 @@ pub struct CategoryClean {
     pub skipped_other: u64,
 }
 
+/// Результат выполнения системной команды (гибернация или DISM).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SystemCommandOutcome {
+    /// Команда не запрашивалась пользователем.
+    #[default]
+    NotRequested,
+    /// Команда успешно завершилась.
+    Succeeded,
+    /// Для выполнения нужны права администратора.
+    AdminRequired,
+    /// Команда не запустилась или завершилась с ошибкой.
+    Failed,
+}
+
+impl SystemCommandOutcome {
+    pub fn admin_required(self) -> bool {
+        self == Self::AdminRequired
+    }
+
+    pub fn failed(self) -> bool {
+        self == Self::Failed
+    }
+
+    pub fn succeeded(self) -> bool {
+        self == Self::Succeeded
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CleanReport {
     pub freed_bytes: u64,
@@ -853,6 +1015,11 @@ pub struct CleanReport {
     pub restore_point_created: bool,
     /// Точка восстановления была запрошена, но не создана; очистка отменена.
     pub restore_point_failed: bool,
+    /// Результат `powercfg.exe /h off`, если категория была выбрана.
+    pub hibernation: SystemCommandOutcome,
+    /// Результат `Dism.exe /Online /Cleanup-Image /StartComponentCleanup`,
+    /// если категория была выбрана.
+    pub component_cleanup: SystemCommandOutcome,
 }
 
 impl CleanReport {
@@ -1543,6 +1710,7 @@ fn collect_eligible_with_options(
         if !file_age_ok(meta.modified().ok(), now, min_age) {
             continue;
         }
+        remember_entry_attributes(path);
         files.push((path.to_path_buf(), meta.len()));
     }
     (files, errors, protected)
@@ -1784,7 +1952,11 @@ pub fn scan_system_with_options(
             break;
         }
         let mut result = CategoryScan::default();
-        if category == SystemCategory::RecycleBin {
+        if category == SystemCategory::Hibernation {
+            let (bytes, files) = hiberfil_usage(&locations.system_drive);
+            result.bytes = bytes;
+            result.files = files;
+        } else if category == SystemCategory::RecycleBin {
             let (bytes, items) = recycle_bin_usage(&locations.system_drive);
             result.bytes = bytes;
             result.files = items;
@@ -1848,6 +2020,16 @@ pub fn scan_system_with_options(
     scan
 }
 
+/// Размер `hiberfil.sys` в корне системного диска. Ноль, если файла нет
+/// (гибернация уже отключена), он недоступен или не является файлом.
+pub fn hiberfil_usage(system_drive: &Path) -> (u64, u64) {
+    let path = system_drive.join("hiberfil.sys");
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => (meta.len(), 1),
+        _ => (0, 0),
+    }
+}
+
 /// Размер `C:\Windows.old` (без перехода по ссылкам). Вызывается только из
 /// фонового анализа: сам обход может быть длительным. Ноль — каталога нет,
 /// он недоступен или это reparse-точка.
@@ -1864,6 +2046,34 @@ pub fn windows_old_size(system_drive: &Path, cancel: &AtomicBool) -> u64 {
 
 const RESTORE_POINT_SCRIPT: &str =
     "Checkpoint-Computer -Description 'VOID_CLEANER' -RestorePointType 'MODIFY_SETTINGS'";
+
+/// Запускает системную команду без консольного окна. Без прав администратора
+/// команда не запускается: возвращается явный признак нехватки прав.
+#[cfg(windows)]
+fn run_hidden_system_command(program: &str, args: &[&str]) -> SystemCommandOutcome {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if !is_elevated() {
+        return SystemCommandOutcome::AdminRequired;
+    }
+    match std::process::Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+    {
+        Ok(status) if status.success() => SystemCommandOutcome::Succeeded,
+        Ok(_) if !is_elevated() => SystemCommandOutcome::AdminRequired,
+        Ok(_) => SystemCommandOutcome::Failed,
+        Err(_) if !is_elevated() => SystemCommandOutcome::AdminRequired,
+        Err(_) => SystemCommandOutcome::Failed,
+    }
+}
+
+#[cfg(not(windows))]
+fn run_hidden_system_command(_program: &str, _args: &[&str]) -> SystemCommandOutcome {
+    SystemCommandOutcome::Failed
+}
 
 /// Создаёт точку восстановления Windows. Требует прав администратора.
 #[cfg(windows)]
@@ -1961,6 +2171,18 @@ pub fn clean_selected_with_options(
     options: &CleanOptions,
     cancel: Arc<AtomicBool>,
 ) -> CleanReport {
+    clean_selected_with_options_and_progress(locations, selected, options, cancel, &|_| {})
+}
+
+/// То же, что [`clean_selected_with_options`], но с обратным вызовом для
+/// текстовых статусов фоновой очистки (например, этапов работы DISM).
+pub fn clean_selected_with_options_and_progress(
+    locations: &SystemLocations,
+    selected: &[bool],
+    options: &CleanOptions,
+    cancel: Arc<AtomicBool>,
+    progress: &dyn Fn(&str),
+) -> CleanReport {
     let now = SystemTime::now();
     let mut report = CleanReport::default();
     if options.create_restore_point {
@@ -1980,7 +2202,37 @@ pub fn clean_selected_with_options(
             continue;
         }
         let mut per = CategoryClean::default();
-        if category == SystemCategory::RecycleBin {
+        if category == SystemCategory::Hibernation {
+            progress("Отключение гибернации Windows (powercfg /h off)…");
+            if !is_elevated() {
+                report.hibernation = SystemCommandOutcome::AdminRequired;
+            } else {
+                let (before_bytes, _) = hiberfil_usage(&locations.system_drive);
+                let outcome = run_hidden_system_command("powercfg.exe", &["/h", "off"]);
+                report.hibernation = outcome;
+                if outcome == SystemCommandOutcome::Succeeded {
+                    let (after_bytes, _) = hiberfil_usage(&locations.system_drive);
+                    per.freed_bytes = before_bytes.saturating_sub(after_bytes);
+                    per.freed_files = u64::from(before_bytes > 0 && after_bytes == 0);
+                }
+            }
+        } else if category == SystemCategory::ComponentStore {
+            progress("Очистка устаревших компонентов Windows (DISM)… Это может занять 1–3 минуты.");
+            if !is_elevated() {
+                report.component_cleanup = SystemCommandOutcome::AdminRequired;
+            } else {
+                let (before_free, _) = disk_space(&locations.system_drive);
+                let outcome = run_hidden_system_command(
+                    "Dism.exe",
+                    &["/Online", "/Cleanup-Image", "/StartComponentCleanup"],
+                );
+                report.component_cleanup = outcome;
+                if outcome == SystemCommandOutcome::Succeeded {
+                    let (after_free, _) = disk_space(&locations.system_drive);
+                    per.freed_bytes = after_free.saturating_sub(before_free);
+                }
+            }
+        } else if category == SystemCategory::RecycleBin {
             let (before_bytes, before_items) = recycle_bin_usage(&locations.system_drive);
             let ok = empty_recycle_bin(&locations.system_drive);
             let (after_bytes, after_items) = recycle_bin_usage(&locations.system_drive);
@@ -1996,6 +2248,7 @@ pub fn clean_selected_with_options(
                     .saturating_add(before_items.max(after_items));
             }
         } else {
+            progress(&format!("Очистка: {}…", category.short_title()));
             for root in locations.folders(category) {
                 if cancel.load(Ordering::Relaxed) {
                     break;
@@ -2212,7 +2465,9 @@ const KNOWN_APP_DATA_DIRS: &[&str] = &[
 
 fn is_orphan_dir_name_candidate(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    !lower.is_empty() && !lower.starts_with('.') && !KNOWN_APP_DATA_DIRS.contains(&lower.as_str())
+    // Скрытые папки (в атрибуте или с ведущей точкой) включаются по
+    // умолчанию; исключаются только явно защищённые имена приложений.
+    !lower.is_empty() && !KNOWN_APP_DATA_DIRS.contains(&lower.as_str())
 }
 
 /// Консервативный признак установленного приложения: исполняемые файлы,
@@ -2422,6 +2677,7 @@ fn collect_orphan_candidates(
                 result.skipped_installed = result.skipped_installed.saturating_add(1);
                 continue;
             }
+            remember_entry_attributes(&path);
             queued.push((path, *scope, meta.modified().ok()));
         }
     }
@@ -2542,13 +2798,74 @@ pub fn scan_appdata_orphans(
     }
 }
 
-/// Корень карантина: `<SystemDrive>\_VOID_APPDATA_QUARANTINE`.
+/// Корень карантина: `%LOCALAPPDATA%\VOID_CLEANER\_VOID_APPDATA_QUARANTINE`.
 pub fn appdata_quarantine_root(locations: &SystemLocations) -> PathBuf {
+    locations
+        .local_app_data
+        .join(APPDATA_QUARANTINE_PARENT_DIR)
+        .join(APPDATA_QUARANTINE_DIR)
+}
+
+/// Старый корень карантина в корне системного диска: только для чтения
+/// манифеста и совместимого Undo/открытия уже существующих записей.
+pub fn legacy_appdata_quarantine_root(locations: &SystemLocations) -> PathBuf {
     locations.system_drive.join(APPDATA_QUARANTINE_DIR)
+}
+
+/// Каталог, который нужно открыть кнопкой «ОТКРЫТЬ ПАПКУ КАРАНТИНА»: текущий,
+/// а если его ещё нет — существующий старый корень.
+pub fn appdata_quarantine_open_root(locations: &SystemLocations) -> PathBuf {
+    let current = appdata_quarantine_root(locations);
+    if current.is_dir() {
+        return current;
+    }
+    let legacy = legacy_appdata_quarantine_root(locations);
+    if legacy.is_dir() { legacy } else { current }
 }
 
 fn appdata_manifest_path(locations: &SystemLocations) -> PathBuf {
     appdata_quarantine_root(locations).join("last_quarantine.json")
+}
+
+fn appdata_quarantine_roots(locations: &SystemLocations) -> [PathBuf; 2] {
+    [
+        appdata_quarantine_root(locations),
+        legacy_appdata_quarantine_root(locations),
+    ]
+}
+
+/// Корень карантина (текущий или устаревший), которому принадлежит путь.
+fn quarantine_root_containing(locations: &SystemLocations, path: &Path) -> Option<PathBuf> {
+    appdata_quarantine_roots(locations)
+        .into_iter()
+        .find(|root| is_within(root, path))
+}
+
+/// Читает манифесты обоих поколений карантина: текущего и старого корня `C:\`.
+fn read_appdata_manifests(
+    locations: &SystemLocations,
+) -> Vec<(PathBuf, AppDataQuarantineManifest)> {
+    let mut manifests = Vec::new();
+    for root in appdata_quarantine_roots(locations) {
+        let path = root.join("last_quarantine.json");
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<AppDataQuarantineManifest>(&text) else {
+            continue;
+        };
+        if manifests.iter().any(|(existing, _)| existing == &path) {
+            continue;
+        }
+        manifests.push((path, manifest));
+    }
+    manifests
+}
+
+fn read_appdata_manifest(
+    locations: &SystemLocations,
+) -> Option<(PathBuf, AppDataQuarantineManifest)> {
+    read_appdata_manifests(locations).into_iter().next()
 }
 
 /// `path` — прямой дочерний каталог `%LOCALAPPDATA%` или `%APPDATA%`.
@@ -2663,6 +2980,8 @@ fn copy_dir_tree(source: &Path, destination: &Path) -> io::Result<()> {
 /// копирование с последующим удалением исходника. Блокировки и ошибки
 /// возвращаются вызывающей стороне и никогда не приводят к потере данных.
 fn move_directory(source: &Path, destination: &Path) -> io::Result<()> {
+    // Карантин и откат не должны упираться в Read-Only у папки или вложений.
+    clear_readonly_tree(source);
     match fs::rename(source, destination) {
         Ok(()) => Ok(()),
         Err(error) if matches!(error.raw_os_error(), Some(17 | 18)) => {
@@ -2721,7 +3040,7 @@ fn validate_appdata_quarantine_source(
 }
 
 /// Переносит явно выбранные папки в карантин
-/// `<SystemDrive>\_VOID_APPDATA_QUARANTINE\<YYYYMMDD_HHMMSS>\<Local|Roaming>\<Имя>`.
+/// `%LOCALAPPDATA%\VOID_CLEANER\_VOID_APPDATA_QUARANTINE\<YYYYMMDD_HHMMSS>\<Local|Roaming>\<Имя>`.
 /// Перед каждым переносом повторно проверяются путь, белый список, маркеры
 /// установки и неизменность снимка (размер, число файлов, mtime). После
 /// каждого успешного переноса обновляется JSON-манифест отката. Папки
@@ -2731,6 +3050,17 @@ pub fn quarantine_appdata_folders(
     requests: &[AppDataQuarantineRequest],
     cancel: Arc<AtomicBool>,
 ) -> AppDataQuarantineReport {
+    quarantine_appdata_folders_with_progress(locations, requests, cancel, &mut |_, _, _, _| {})
+}
+
+/// То же, что [`quarantine_appdata_folders`], но с обратным вызовом прогресса:
+/// `(начато переносов, уже перенесено, всего выбрано, имя текущей папки)`.
+pub fn quarantine_appdata_folders_with_progress(
+    locations: &SystemLocations,
+    requests: &[AppDataQuarantineRequest],
+    cancel: Arc<AtomicBool>,
+    progress: &mut dyn FnMut(usize, usize, usize, &str),
+) -> AppDataQuarantineReport {
     let mut report = AppDataQuarantineReport::default();
     let quarantine_root = appdata_quarantine_root(locations);
     let manifest_path = appdata_manifest_path(locations);
@@ -2739,8 +3069,15 @@ pub fn quarantine_appdata_folders(
     let mut batch_name = String::new();
     let mut batch_dir: Option<PathBuf> = None;
     let mut entries: Vec<AppDataQuarantineEntry> = Vec::new();
+    let total = requests.len();
 
-    for request in requests {
+    for (index, request) in requests.iter().enumerate() {
+        let current_name = request
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        progress(index, report.moved, total, &current_name);
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
             break;
@@ -2880,22 +3217,19 @@ pub fn quarantine_appdata_folders(
     } else if let Some(directory) = batch_dir {
         let _ = fs::remove_dir_all(&directory);
     }
+    progress(total, report.moved, total, "");
     report
 }
 
 /// Есть ли в последнем манифесте папки, которые можно вернуть на место.
 pub fn appdata_quarantine_available(locations: &SystemLocations) -> bool {
-    let root = appdata_quarantine_root(locations);
-    let Ok(text) = fs::read_to_string(appdata_manifest_path(locations)) else {
-        return false;
-    };
-    let Ok(manifest) = serde_json::from_str::<AppDataQuarantineManifest>(&text) else {
+    let Some((_, manifest)) = read_appdata_manifest(locations) else {
         return false;
     };
     manifest.entries.iter().any(|entry| {
         let quarantine_path = PathBuf::from(&entry.quarantine_path);
         let original_path = PathBuf::from(&entry.original_path);
-        is_within(&root, &quarantine_path)
+        quarantine_root_containing(locations, &quarantine_path).is_some()
             && fs::symlink_metadata(&quarantine_path)
                 .is_ok_and(|meta| meta.is_dir() && !is_reparse_meta(&meta))
             && !original_path.exists()
@@ -2907,18 +3241,10 @@ pub fn appdata_quarantine_available(locations: &SystemLocations) -> bool {
 /// подкаталоги карантина удаляются, оставшиеся записи сохраняются в манифесте.
 pub fn undo_last_appdata_quarantine(locations: &SystemLocations) -> AppDataUndoReport {
     let mut report = AppDataUndoReport::default();
-    let quarantine_root = appdata_quarantine_root(locations);
-    let manifest_path = appdata_manifest_path(locations);
-    let Ok(text) = fs::read_to_string(&manifest_path) else {
+    let Some((manifest_path, mut manifest)) = read_appdata_manifest(locations) else {
         report
             .errors
             .push("манифест последнего карантина не найден".to_string());
-        return report;
-    };
-    let Ok(mut manifest) = serde_json::from_str::<AppDataQuarantineManifest>(&text) else {
-        report
-            .errors
-            .push("манифест карантина повреждён и не может быть прочитан".to_string());
         return report;
     };
     let mut remaining: Vec<AppDataQuarantineEntry> = Vec::new();
@@ -2933,9 +3259,12 @@ pub fn undo_last_appdata_quarantine(locations: &SystemLocations) -> AppDataUndoR
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name == entry.folder_name);
-        let quarantine_ok = is_within(&quarantine_root, &quarantine_path)
-            && fs::symlink_metadata(&quarantine_path)
-                .is_ok_and(|meta| meta.is_dir() && !is_reparse_meta(&meta));
+        let quarantine_root = quarantine_root_containing(locations, &quarantine_path);
+        let quarantine_ok = quarantine_root.is_some_and(|root| {
+            fs::symlink_metadata(&quarantine_path)
+                .is_ok_and(|meta| meta.is_dir() && !is_reparse_meta(&meta))
+                && is_within(&root, &quarantine_path)
+        });
         if !original_parent_ok || !original_name_ok || !quarantine_ok {
             report.skipped = report.skipped.saturating_add(1);
             report.errors.push(format!(
@@ -2969,8 +3298,11 @@ pub fn undo_last_appdata_quarantine(locations: &SystemLocations) -> AppDataUndoR
             Ok(()) => {
                 report.restored = report.restored.saturating_add(1);
                 report.restored_bytes = report.restored_bytes.saturating_add(entry.bytes);
-                if let Some(parent) = quarantine_path.parent() {
-                    prune_empty_dirs(parent, &quarantine_root);
+                if let (Some(parent), Some(root)) = (
+                    quarantine_path.parent(),
+                    quarantine_root_containing(locations, &quarantine_path),
+                ) {
+                    prune_empty_dirs(parent, &root);
                 }
             }
             Err(error) => {
@@ -2986,12 +3318,173 @@ pub fn undo_last_appdata_quarantine(locations: &SystemLocations) -> AppDataUndoR
     report.remaining = remaining.len();
     if remaining.is_empty() {
         let _ = fs::remove_file(&manifest_path);
-        let _ = fs::remove_dir(&quarantine_root);
+        if let Some(root) = manifest_path.parent() {
+            let _ = fs::remove_dir(root);
+            if root
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy() == APPDATA_QUARANTINE_PARENT_DIR)
+            {
+                if let Some(parent) = root.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+        }
     } else {
         manifest.entries = remaining;
         let _ = write_appdata_manifest(&manifest_path, &manifest);
     }
     report
+}
+
+/// Сводка фактически присутствующих записей карантина (текущего и старого).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppDataQuarantineStats {
+    pub folders: usize,
+    pub bytes: u64,
+}
+
+/// Возвращает корень карантина, если запись указывает на существующую
+/// неповреждённую папку карантина.
+fn appdata_quarantine_entry_root(
+    locations: &SystemLocations,
+    quarantine_path: &Path,
+) -> Option<PathBuf> {
+    let root = quarantine_root_containing(locations, quarantine_path)?;
+    fs::symlink_metadata(quarantine_path)
+        .ok()
+        .filter(|meta| meta.is_dir() && !is_reparse_meta(meta))
+        .map(|_| root)
+}
+
+/// Количество папок и суммарный объём в карантине для кнопки очистки.
+pub fn appdata_quarantine_stats(locations: &SystemLocations) -> AppDataQuarantineStats {
+    let mut stats = AppDataQuarantineStats::default();
+    for (_, manifest) in read_appdata_manifests(locations) {
+        for entry in manifest.entries {
+            if appdata_quarantine_entry_root(locations, Path::new(&entry.quarantine_path)).is_some()
+            {
+                stats.folders = stats.folders.saturating_add(1);
+                stats.bytes = stats.bytes.saturating_add(entry.bytes);
+            }
+        }
+    }
+    stats
+}
+
+/// Итог безопасной отправки содержимого карантина в корзину Windows.
+#[derive(Debug, Clone, Default)]
+pub struct AppDataQuarantineCleanReport {
+    pub trashed: usize,
+    pub bytes: u64,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+/// Отправляет папки из манифестов карантина в корзину Windows (`FOF_ALLOWUNDO`),
+/// никогда не удаляя их безвозвратно. Записи об успешно удалённых папках
+/// убираются из манифеста, чтобы Undo не ссылался на несуществующие пути.
+pub fn clean_appdata_quarantine(locations: &SystemLocations) -> AppDataQuarantineCleanReport {
+    let mut report = AppDataQuarantineCleanReport::default();
+    for (manifest_path, mut manifest) in read_appdata_manifests(locations) {
+        let mut remaining: Vec<AppDataQuarantineEntry> = Vec::new();
+        for entry in manifest.entries.clone() {
+            let quarantine_path = PathBuf::from(&entry.quarantine_path);
+            let Some(root) = appdata_quarantine_entry_root(locations, &quarantine_path) else {
+                report.skipped = report.skipped.saturating_add(1);
+                report.errors.push(format!(
+                    "{}: папка карантина отсутствует или недоступна",
+                    quarantine_path.display()
+                ));
+                remaining.push(entry);
+                continue;
+            };
+            match recycle_quarantine_folder(&quarantine_path) {
+                Ok(()) => {
+                    report.trashed = report.trashed.saturating_add(1);
+                    report.bytes = report.bytes.saturating_add(entry.bytes);
+                    if let Some(parent) = quarantine_path.parent() {
+                        prune_empty_dirs(parent, &root);
+                    }
+                }
+                Err(error) => {
+                    report.skipped = report.skipped.saturating_add(1);
+                    report.errors.push(format!(
+                        "{}: не удалось отправить в корзину: {error}",
+                        quarantine_path.display()
+                    ));
+                    remaining.push(entry);
+                }
+            }
+        }
+        if remaining.is_empty() {
+            let _ = fs::remove_file(&manifest_path);
+            if let Some(root) = manifest_path.parent() {
+                let _ = fs::remove_dir(root);
+                if root
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy() == APPDATA_QUARANTINE_PARENT_DIR)
+                {
+                    if let Some(parent) = root.parent() {
+                        let _ = fs::remove_dir(parent);
+                    }
+                }
+            }
+        } else {
+            manifest.entries = remaining;
+            let _ = write_appdata_manifest(&manifest_path, &manifest);
+        }
+    }
+    report
+}
+
+/// Убирает расширенный префикс `\\?\`/`\\?\UNC\`, непригодный для оболочки.
+fn strip_windows_extended_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
+fn recycle_quarantine_folder(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
+
+    // FOF_ALLOWUNDO не снимает Read-Only: очищаем дерево заранее.
+    clear_readonly_tree(path);
+    let clean = strip_windows_extended_prefix(path);
+    let mut wide: Vec<u16> = clean.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err("путь содержит недопустимый нулевой символ".to_string());
+    }
+    // Список путей для SHFileOperationW завершается двумя нулями.
+    wide.push(0);
+    wide.push(0);
+    let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    operation.wFunc = FO_DELETE;
+    operation.pFrom = wide.as_ptr();
+    operation.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
+    // SAFETY: структура инициализирована, список путей нуль-терминирован и
+    // живёт до завершения вызова; SHFileOperationW не удаляет безвозвратно
+    // благодаря FOF_ALLOWUNDO.
+    let result = unsafe { SHFileOperationW(&mut operation) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(format!("SHFileOperationW вернул код {result}"))
+    }
+}
+
+#[cfg(not(windows))]
+fn recycle_quarantine_folder(_path: &Path) -> Result<(), String> {
+    Err("корзина Windows доступна только на Windows".to_string())
 }
 
 /// Ищет каталоги сборки в выбранных пользователем корнях. Внутрь найденного
@@ -3041,6 +3534,7 @@ fn collect_dev_build_candidates(
             let Some(summary) = summarize_dir(path, cancel, None) else {
                 continue;
             };
+            remember_entry_attributes(path);
             found.push(DevBuildCandidate {
                 path: path.to_path_buf(),
                 root: root.clone(),
@@ -3091,6 +3585,7 @@ fn recycle_dev_cache_file(
         size: bytes,
         modified,
     };
+    let _ = crate::removal::clear_readonly_for_removal(path);
     match remove_scanned_file_detailed(&info, RemovalMode::Trash, false) {
         Ok(RemovalOutcome::Trashed { bytes }) => {
             per.freed_bytes = per.freed_bytes.saturating_add(bytes);
@@ -3182,6 +3677,7 @@ fn recycle_build_dir(root: &Path, dir: &Path, cancel: &AtomicBool) -> BuildClean
             size: meta.len(),
             modified,
         };
+        let _ = crate::removal::clear_readonly_for_removal(path);
         match remove_scanned_file_detailed(&info, RemovalMode::Trash, false) {
             Ok(RemovalOutcome::Trashed { bytes }) => {
                 stats.bytes = stats.bytes.saturating_add(bytes);
@@ -3206,6 +3702,7 @@ fn recycle_build_dir(root: &Path, dir: &Path, cancel: &AtomicBool) -> BuildClean
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        let _ = crate::removal::clear_readonly_for_removal(directory);
         let _ = fs::remove_dir(directory);
     }
     stats
@@ -3697,7 +4194,7 @@ mod tests {
     #[test]
     fn dev_category_is_appended_disabled_and_preserves_existing_defaults() {
         assert_eq!(SystemCategory::ALL.len(), SystemCategory::COUNT);
-        assert_eq!(SystemCategory::COUNT, 15);
+        assert_eq!(SystemCategory::COUNT, 17);
         for (position, category) in SystemCategory::ALL.iter().enumerate() {
             assert_eq!(category.index(), position);
         }
@@ -3716,6 +4213,8 @@ mod tests {
             );
         }
         assert!(!SystemCategory::WindowsUpdate.default_selected());
+        assert!(!SystemCategory::Hibernation.default_selected());
+        assert!(!SystemCategory::ComponentStore.default_selected());
     }
 
     #[test]
@@ -4761,8 +5260,147 @@ mod tests {
 
         let mut selected = [true; SystemCategory::COUNT];
         selected[SystemCategory::RecycleBin.index()] = false;
+        selected[SystemCategory::Hibernation.index()] = false;
+        selected[SystemCategory::ComponentStore.index()] = false;
         let _ = clean_selected(&locations, &selected);
         assert!(old_dir.join("Windows").join("old.bin").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hibernation_detection_uses_hiberfil_size_and_system_toggles_are_off() {
+        let base = temp_tree("hiberfil");
+        let system = base.join("sys");
+        fs::create_dir_all(&system).expect("create system drive");
+        assert_eq!(hiberfil_usage(&system), (0, 0));
+        write_bytes(&system.join("hiberfil.sys"), 4096);
+        assert_eq!(hiberfil_usage(&system), (4096, 1));
+
+        assert!(!SystemCategory::Hibernation.default_selected());
+        assert!(!SystemCategory::ComponentStore.default_selected());
+        assert_eq!(
+            SystemCategory::Hibernation.tooltip(),
+            Some(HIBERNATION_TOOLTIP)
+        );
+        assert_eq!(
+            SystemCategory::ComponentStore.tooltip(),
+            Some(COMPONENT_CLEANUP_TOOLTIP)
+        );
+        assert!(SystemCategory::ALL.contains(&SystemCategory::Hibernation));
+        assert!(SystemCategory::ALL.contains(&SystemCategory::ComponentStore));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    fn set_windows_attributes(path: &Path, attributes: u32) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: строка завершается NUL и живёт на время вызова.
+        let ok = unsafe { SetFileAttributesW(wide.as_ptr(), attributes) };
+        assert_ne!(ok, 0);
+    }
+
+    #[test]
+    fn hidden_dot_appdata_names_are_not_skipped_but_whitelist_is_preserved() {
+        assert!(is_orphan_dir_name_candidate(".hidden-cache"));
+        assert!(is_orphan_dir_name_candidate("SomeVendor"));
+        assert!(!is_orphan_dir_name_candidate("Microsoft"));
+        assert!(!is_orphan_dir_name_candidate("temp"));
+        assert!(!is_orphan_dir_name_candidate(""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn readonly_is_cleared_recursively_but_hidden_attribute_is_preserved() {
+        const HIDDEN: u32 = 0x2;
+        const READONLY: u32 = 0x1;
+        const NORMAL: u32 = 0x80;
+        let base = temp_tree("attr_tree");
+        let directory = base.join("folder");
+        let file = directory.join("secret.txt");
+        write_bytes(&file, 8);
+        set_windows_attributes(&directory, HIDDEN | READONLY);
+        set_windows_attributes(&file, HIDDEN | READONLY);
+
+        assert_eq!(
+            entry_attributes(&directory),
+            EntryAttributes {
+                hidden: true,
+                readonly: true
+            }
+        );
+        assert_eq!(
+            entry_attributes(&file),
+            EntryAttributes {
+                hidden: true,
+                readonly: true
+            }
+        );
+
+        clear_readonly_tree(&directory);
+        assert_eq!(
+            entry_attributes(&directory),
+            EntryAttributes {
+                hidden: true,
+                readonly: false
+            }
+        );
+        assert_eq!(
+            entry_attributes(&file),
+            EntryAttributes {
+                hidden: true,
+                readonly: false
+            }
+        );
+
+        set_windows_attributes(&directory, NORMAL);
+        set_windows_attributes(&file, NORMAL);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn temp_scan_and_cleanup_include_readonly_and_hidden_files() {
+        const HIDDEN: u32 = 0x2;
+        const READONLY: u32 = 0x1;
+        let base = temp_tree("attr_scan");
+        let mut locations = dev_test_locations(&base, Vec::new());
+        let temp = base.join("temp");
+        locations.temp_dirs = vec![temp.clone()];
+        let hidden = temp.join("hidden-cache.tmp");
+        let readonly = temp.join("readonly-cache.tmp");
+        write_bytes(&hidden, 12);
+        write_bytes(&readonly, 14);
+        let old = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
+        age_file(&hidden, old);
+        age_file(&readonly, old);
+        set_windows_attributes(&hidden, HIDDEN);
+        set_windows_attributes(&readonly, READONLY);
+
+        let scan = scan_system_with_options(
+            &locations,
+            Arc::new(AtomicBool::new(false)),
+            &SystemScanOptions::default(),
+        );
+        assert_eq!(scan.category(SystemCategory::Temp).files, 2);
+        assert!(cached_entry_attributes(&hidden).hidden);
+        assert!(cached_entry_attributes(&readonly).readonly);
+
+        let mut selected = [false; SystemCategory::COUNT];
+        selected[SystemCategory::Temp.index()] = true;
+        let report = clean_selected_with_build_dirs(
+            &locations,
+            &selected,
+            &[],
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(
+            report.per_category[SystemCategory::Temp.index()].freed_files,
+            2
+        );
+        assert!(!hidden.exists());
+        assert!(!readonly.exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -112,6 +112,24 @@ pub fn is_temp_tail_name(name: &str) -> bool {
         })
 }
 
+/// Скрытый или Read-Only элемент (атрибуты Windows). Вне Windows — `false`.
+fn is_hidden_or_readonly(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY) != 0
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Истинно, если в каталоге нет ни одного файла, ссылки или защищённого
 /// системного подкаталога во всей вложенной структуре.
 pub fn is_empty_folder_tree(dir: &Path) -> bool {
@@ -125,6 +143,11 @@ pub fn is_empty_folder_tree(dir: &Path) -> bool {
         let Ok(file_type) = entry.file_type() else {
             return false;
         };
+        // Любой скрытый или Read-Only элемент — содержимое: такую папку
+        // нельзя помечать как «ПУСТАЯ ПАПКА» и предлагать к удалению.
+        if is_hidden_or_readonly(&entry.path()) {
+            return false;
+        }
         if file_type.is_symlink() || !file_type.is_dir() {
             return false;
         }
@@ -217,6 +240,8 @@ fn visit_dir(
             has_content = true;
             continue;
         };
+        // Кэшируем атрибуты для бейджей в GUI (фоновый поток, не UI).
+        crate::system::remember_entry_attributes(&path);
         if file_type.is_symlink() {
             // Ссылки и точки повторной обработки не трогаем и считаем содержимым.
             has_content = true;
@@ -227,10 +252,13 @@ fn visit_dir(
                 has_content = true;
                 continue;
             }
+            let child_protected = is_hidden_or_readonly(&path);
             scan.scanned_dirs += 1;
             let (child_has_content, child_empty_count) =
                 visit_dir(&path, depth + 1, enabled, now, scan, out, cancel);
-            if child_has_content {
+            // Скрытая/Read-Only папка сама является содержимым родителя:
+            // родитель не должен считаться пустым, даже если внутри пусто.
+            if child_protected || child_has_content {
                 has_content = true;
             } else {
                 empty_children.push((path, child_empty_count));
@@ -521,6 +549,88 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_windows_attributes(path: &Path, extra: u32) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, SetFileAttributesW};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: строка завершается NUL и живёт на время вызовов.
+        let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        let ok = unsafe { SetFileAttributesW(wide.as_ptr(), attributes | extra) };
+        assert_ne!(ok, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_and_readonly_entries_are_content_and_still_scanned() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+        };
+        let temp = TempDir::new("protected_attributes");
+        let root = &temp.0;
+        for folder in [
+            "with_hidden",
+            "with_readonly",
+            "with_service",
+            "truly_empty",
+        ] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let hidden = root.join("with_hidden").join("hidden.txt");
+        let readonly = root.join("with_readonly").join("readonly.txt");
+        let desktop = root.join("with_service").join("desktop.ini");
+        let thumbs = root.join("with_service").join("Thumbs.db");
+        for path in [&hidden, &readonly, &desktop, &thumbs] {
+            fs::write(path, b"x").unwrap();
+        }
+        set_windows_attributes(&hidden, FILE_ATTRIBUTE_HIDDEN);
+        set_windows_attributes(&readonly, FILE_ATTRIBUTE_READONLY);
+        set_windows_attributes(&desktop, FILE_ATTRIBUTE_HIDDEN);
+        set_windows_attributes(&thumbs, FILE_ATTRIBUTE_HIDDEN);
+        let hidden_zero = root.join("hidden_zero.txt");
+        let readonly_zero = root.join("readonly_zero.txt");
+        fs::write(&hidden_zero, b"").unwrap();
+        fs::write(&readonly_zero, b"").unwrap();
+        set_windows_attributes(&hidden_zero, FILE_ATTRIBUTE_HIDDEN);
+        set_windows_attributes(&readonly_zero, FILE_ATTRIBUTE_READONLY);
+
+        assert!(!is_empty_folder_tree(&root.join("with_hidden")));
+        assert!(!is_empty_folder_tree(&root.join("with_readonly")));
+        assert!(!is_empty_folder_tree(&root.join("with_service")));
+        assert!(is_empty_folder_tree(&root.join("truly_empty")));
+
+        let scan = scan_tails(root, &[true, true, false, false], SystemTime::now());
+        let empty: Vec<_> = scan
+            .items
+            .iter()
+            .filter(|item| item.kind == TailKind::EmptyFolder)
+            .map(|item| item.path.strip_prefix(root).unwrap().to_path_buf())
+            .collect();
+        assert_eq!(empty, vec![PathBuf::from("truly_empty")]);
+        let zero: Vec<_> = scan
+            .items
+            .iter()
+            .filter(|item| item.kind == TailKind::ZeroByte)
+            .map(|item| item.path.file_name().unwrap().to_os_string())
+            .collect();
+        assert!(zero.iter().any(|name| name == "hidden_zero.txt"));
+        assert!(zero.iter().any(|name| name == "readonly_zero.txt"));
+
+        for path in [
+            &readonly,
+            &readonly_zero,
+            &hidden,
+            &desktop,
+            &thumbs,
+            &hidden_zero,
+        ] {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
         }
     }
 

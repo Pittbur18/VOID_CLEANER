@@ -196,6 +196,23 @@ fn default_bg_music_volume() -> u8 {
     100
 }
 
+/// Старые и повреждённые `config.json` могли хранить громкость как `null`,
+/// строку или число вне диапазона. Такие значения не должны ломать загрузку
+/// всего конфига: отсутствие/нечисловое значение даёт новый дефолт 100%,
+/// а явное число ограничивается диапазоном `0..=100`.
+fn deserialize_bg_music_volume<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Number(number) => number
+            .as_u64()
+            .map_or(default_bg_music_volume(), |volume| volume.min(100) as u8),
+        _ => default_bg_music_volume(),
+    })
+}
+
 /// Скрытые и read-only пользовательские файлы включаются по умолчанию.
 fn default_include_hidden() -> bool {
     true
@@ -259,14 +276,17 @@ pub struct AppConfig {
     /// Звук рассечения при переключении вкладок.
     #[serde(default = "default_sound_tab_slash")]
     pub sound_tab_slash: bool,
-    /// Громкость синтезированных эффектов в диапазоне `0.1..=1.0`.
+    /// Громкость синтезированных эффектов в диапазоне `0.0..=1.0`.
     #[serde(default = "default_sound_volume")]
     pub sound_volume: f32,
     /// Фоновая музыка: встроенный зацикленный WAV-трек.
     #[serde(default = "default_bg_music_enabled")]
     pub bg_music_enabled: bool,
     /// Громкость фоновой музыки в процентах, `0..=100`.
-    #[serde(default = "default_bg_music_volume")]
+    #[serde(
+        default = "default_bg_music_volume",
+        deserialize_with = "deserialize_bg_music_volume"
+    )]
     pub bg_music_volume: u8,
     /// Искать скрытые файлы и папки (кроме корзины и системных каталогов).
     #[serde(default = "default_include_hidden")]
@@ -617,8 +637,18 @@ pub fn load() -> AppConfig {
     }
     config.portable = portable_mode();
     config.sound_volume = crate::sound::clamp_volume(config.sound_volume);
-    config.bg_music_volume = config.bg_music_volume.min(100);
+    normalize_bg_music_settings(&mut config);
     config
+}
+
+/// Легаси-конфиги могли хранить `bg_music_volume = 0` при включённой музыке:
+/// явного мьюта в них нет (`bg_music_enabled = false`), поэтому такой ноль
+/// считается потерянной громкостью и заменяется на полные 100%.
+fn normalize_bg_music_settings(config: &mut AppConfig) {
+    config.bg_music_volume = config.bg_music_volume.min(100);
+    if config.bg_music_enabled && config.bg_music_volume == 0 {
+        config.bg_music_volume = default_bg_music_volume();
+    }
 }
 
 fn read_app_config(path: &Path) -> Option<AppConfig> {
@@ -1385,6 +1415,18 @@ mod tests {
         assert!(legacy.bg_music_enabled);
         assert_eq!(legacy.bg_music_volume, 100);
 
+        // Повреждённые/устаревшие значения громкости не ломают загрузку:
+        // null и нечисловые поля дают 100%, число вне диапазона обрезается.
+        let null_volume: AppConfig = serde_json::from_str(r#"{"bg_music_volume": null}"#).unwrap();
+        assert_eq!(null_volume.bg_music_volume, 100);
+        let legacy_text: AppConfig =
+            serde_json::from_str(r#"{"bg_music_volume": "громко"}"#).unwrap();
+        assert_eq!(legacy_text.bg_music_volume, 100);
+        let too_loud: AppConfig = serde_json::from_str(r#"{"bg_music_volume": 250}"#).unwrap();
+        assert_eq!(too_loud.bg_music_volume, 100);
+        let negative: AppConfig = serde_json::from_str(r#"{"bg_music_volume": -5}"#).unwrap();
+        assert_eq!(negative.bg_music_volume, 100);
+
         // Явно выключенная музыка и громкость сохраняются без изменений.
         let muted = AppConfig {
             bg_music_enabled: false,
@@ -1395,6 +1437,43 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&muted).unwrap()).unwrap();
         assert!(!restored.bg_music_enabled);
         assert_eq!(restored.bg_music_volume, 0);
+    }
+
+    #[test]
+    fn legacy_zero_volume_with_music_enabled_is_normalized_to_full() {
+        let mut legacy_zero = AppConfig {
+            bg_music_enabled: true,
+            bg_music_volume: 0,
+            ..AppConfig::default()
+        };
+        normalize_bg_music_settings(&mut legacy_zero);
+        assert_eq!(legacy_zero.bg_music_volume, 100);
+
+        // Явный мьют (музыка выключена) и выбранная пользователем громкость
+        // сохраняются без изменений.
+        let mut muted = AppConfig {
+            bg_music_enabled: false,
+            bg_music_volume: 0,
+            ..AppConfig::default()
+        };
+        normalize_bg_music_settings(&mut muted);
+        assert_eq!(muted.bg_music_volume, 0);
+
+        let mut chosen = AppConfig {
+            bg_music_enabled: true,
+            bg_music_volume: 42,
+            ..AppConfig::default()
+        };
+        normalize_bg_music_settings(&mut chosen);
+        assert_eq!(chosen.bg_music_volume, 42);
+
+        let mut too_loud = AppConfig {
+            bg_music_enabled: true,
+            bg_music_volume: 250,
+            ..AppConfig::default()
+        };
+        normalize_bg_music_settings(&mut too_loud);
+        assert_eq!(too_loud.bg_music_volume, 100);
     }
 
     #[test]

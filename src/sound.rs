@@ -15,7 +15,9 @@ pub const CHANNELS: u16 = 1;
 pub const BITS_PER_SAMPLE: u16 = 16;
 
 pub const DEFAULT_SOUND_VOLUME: f32 = 0.5;
-pub const MIN_SOUND_VOLUME: f32 = 0.1;
+/// Нижняя граница громкости эффектов: `0.0` — полная тишина. Это позволяет
+/// слайдеру в настройках работать в едином диапазоне `0..=100%`.
+pub const MIN_SOUND_VOLUME: f32 = 0.0;
 pub const MAX_SOUND_VOLUME: f32 = 1.0;
 
 /// Длительность звука рассечения совпадает с красной анимацией разреза.
@@ -72,7 +74,7 @@ impl SoundEvent {
     }
 }
 
-/// Приводит громкость к допустимому диапазону `0.1..=1.0`.
+/// Приводит громкость к допустимому диапазону `0.0..=1.0`.
 pub fn clamp_volume(volume: f32) -> f32 {
     if volume.is_finite() {
         volume.clamp(MIN_SOUND_VOLUME, MAX_SOUND_VOLUME)
@@ -703,7 +705,8 @@ mod tests {
         for event in SoundEvent::ALL {
             let full = peak_amplitude(&synthesize(event, MAX_SOUND_VOLUME));
             let half = peak_amplitude(&synthesize(event, 0.5));
-            let quiet = peak_amplitude(&synthesize(event, MIN_SOUND_VOLUME));
+            let quiet = peak_amplitude(&synthesize(event, 0.05));
+            let silent = peak_amplitude(&synthesize(event, MIN_SOUND_VOLUME));
             assert!(full > 1_000, "{event:?} is unexpectedly quiet");
             let ratio = half as f32 / full as f32;
             assert!(
@@ -711,8 +714,10 @@ mod tests {
                 "{event:?}: volume scaling ratio {ratio}"
             );
             assert!(quiet > 0 && quiet < half);
+            assert_eq!(silent, 0, "{event:?} must be silent at 0%");
         }
         assert!((clamp_volume(0.0) - MIN_SOUND_VOLUME).abs() < f32::EPSILON);
+        assert_eq!(MIN_SOUND_VOLUME, 0.0);
         assert!((clamp_volume(5.0) - MAX_SOUND_VOLUME).abs() < f32::EPSILON);
         assert!((clamp_volume(f32::NAN) - DEFAULT_SOUND_VOLUME).abs() < f32::EPSILON);
     }

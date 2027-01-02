@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
@@ -889,6 +889,31 @@ pub struct OrganizerScan {
     pub skip_reasons: Vec<String>,
 }
 
+/// Живая телеметрия поиска: обновляется из фонового потока и читается
+/// GUI-потоком без блокирующих вызовов.
+#[derive(Debug, Default)]
+pub struct ScanTelemetry {
+    /// Сколько файлов подходит под фильтры (оценка до начала обхода).
+    pub total: AtomicU64,
+    /// Сколько файлов уже проверено.
+    pub scanned: AtomicU64,
+    /// Сколько совпадений найдено.
+    pub found: AtomicU64,
+    /// Обход завершён (успешно или по отмене).
+    pub done: AtomicBool,
+    /// Текущий каталог/статус обхода.
+    pub current_dir: Mutex<String>,
+}
+
+impl ScanTelemetry {
+    pub fn current_dir(&self) -> String {
+        self.current_dir
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_default()
+    }
+}
+
 fn same_directory(left: &Path, right: &Path) -> bool {
     let normalize = |path: &Path| {
         path.to_string_lossy()
@@ -947,6 +972,11 @@ fn is_protected_system_name(name: &std::ffi::OsStr) -> bool {
                 | "programdata"
                 | "$recycle.bin"
                 | "system volume information"
+                | "$windows.~bt"
+                | "winsxs"
+                | "system32"
+                | "syswow64"
+                | ".git"
                 | "desktop.ini"
                 | "thumbs.db"
         )
@@ -960,8 +990,84 @@ pub fn scan_candidates_with_layout(
     layout: OrganizerLayout,
     cancel: Arc<AtomicBool>,
 ) -> OrganizerScan {
+    scan_candidates_with_layout_progress(
+        sources,
+        targets,
+        kinds,
+        layout,
+        cancel,
+        Arc::new(ScanTelemetry::default()),
+    )
+}
+
+/// Предварительный подсчёт файлов, которые будут проверены, — нужен для
+/// оценки оставшегося времени (ETA).
+fn count_scan_files(
+    sources: &[PathBuf],
+    targets: &[OrganizerTarget],
+    kinds: &[MediaKind],
+    cancel: &AtomicBool,
+) -> u64 {
+    let mut total = 0_u64;
+    for source in sources {
+        if cancel.load(Ordering::Relaxed) || !source.is_dir() {
+            continue;
+        }
+        let walker = WalkDir::new(source)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                let path = entry.path();
+                if entry.file_type().is_symlink() || is_protected_system_name(entry.file_name()) {
+                    return false;
+                }
+                !targets
+                    .iter()
+                    .any(|target| inside_target(&target.path, path))
+            });
+        for entry in walker {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if targets
+                .iter()
+                .any(|target| inside_target(&target.path, path))
+            {
+                continue;
+            }
+            let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if kind_for_extension(&extension.to_lowercase(), kinds).is_some() {
+                total = total.saturating_add(1);
+            }
+        }
+    }
+    total
+}
+
+/// Поиск кандидатов с выбранной раскладкой и живой телеметрией.
+pub fn scan_candidates_with_layout_progress(
+    sources: &[PathBuf],
+    targets: &[OrganizerTarget],
+    kinds: &[MediaKind],
+    layout: OrganizerLayout,
+    cancel: Arc<AtomicBool>,
+    telemetry: Arc<ScanTelemetry>,
+) -> OrganizerScan {
     let mut scan = OrganizerScan::default();
     if targets.is_empty() || kinds.is_empty() {
+        telemetry.done.store(true, Ordering::Relaxed);
         return scan;
     }
     let active_kinds: Vec<MediaKind> = kinds
@@ -970,8 +1076,11 @@ pub fn scan_candidates_with_layout(
         .filter(|kind| layout.mode.accepts(*kind))
         .collect();
     if active_kinds.is_empty() {
+        telemetry.done.store(true, Ordering::Relaxed);
         return scan;
     }
+    let estimated_total = count_scan_files(sources, targets, &active_kinds, &cancel);
+    telemetry.total.store(estimated_total, Ordering::Relaxed);
     let keyword_mode = layout.mode == OrganizerMode::Keywords;
     let prepared: Vec<(usize, Vec<Vec<String>>)> = if keyword_mode {
         targets
@@ -1048,6 +1157,15 @@ pub fn scan_candidates_with_layout(
                 continue;
             };
             scan.scanned = scan.scanned.saturating_add(1);
+            telemetry.scanned.store(scan.scanned, Ordering::Relaxed);
+            if let Some(parent) = path.parent() {
+                if let Ok(mut current) = telemetry.current_dir.lock() {
+                    let text = parent.display().to_string();
+                    if *current != text {
+                        *current = text;
+                    }
+                }
+            }
             let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
                 continue;
             };
@@ -1115,8 +1233,19 @@ pub fn scan_candidates_with_layout(
                 keyword: matched_keyword,
                 matched_targets,
             });
+            telemetry
+                .found
+                .store(scan.candidates.len() as u64, Ordering::Relaxed);
         }
     }
+    if cancel.load(Ordering::Relaxed) {
+        telemetry
+            .total
+            .store(estimated_total.max(scan.scanned), Ordering::Relaxed);
+    } else {
+        telemetry.total.store(scan.scanned, Ordering::Relaxed);
+    }
+    telemetry.done.store(true, Ordering::Relaxed);
     scan.candidates.sort_by(|left, right| {
         left.name
             .to_lowercase()

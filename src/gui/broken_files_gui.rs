@@ -187,7 +187,9 @@ pub(super) struct BrokenPreview {
 
 pub(super) struct BrokenFilesState {
     pub(super) options: BrokenScanOptions,
-    pub(super) action_mode: BrokenActionMode,
+    /// Предпочтительное действие после нахождения файлов. `None` — ничего не
+    /// выбрано: сканирование только показывает статистику и ничего не двигает.
+    pub(super) action_choice: Option<BrokenActionMode>,
     /// Выбранные корни сканирования (диски и/или отдельные папки).
     pub(super) roots: Vec<PathBuf>,
     pub(super) entries: Vec<BrokenFileEntry>,
@@ -210,7 +212,7 @@ impl BrokenFilesState {
     pub(super) fn new(drives: &[PathBuf]) -> Self {
         Self {
             options: BrokenScanOptions::default(),
-            action_mode: BrokenActionMode::default(),
+            action_choice: None,
             roots: drives.to_vec(),
             entries: Vec::new(),
             inspected: None,
@@ -360,18 +362,20 @@ fn start_scan(app: &mut VideoDupesApp, ctx: &egui::Context) {
     if app.broken_files.is_busy() {
         return;
     }
-    if app.broken_files.action_mode.is_quarantine() {
-        let folder = match broken_files::validate_quarantine_folder(
-            &app.broken_files.options.quarantine_folder,
-        ) {
-            Ok(folder) => folder,
-            Err(error) => {
-                app.broken_files.status = Some((error, true));
-                app.play_sound(SoundEvent::Warning);
-                return;
-            }
-        };
-        app.broken_files.options.quarantine_folder = folder;
+    if let Some(mode) = app.broken_files.action_choice {
+        if mode.is_quarantine() {
+            let folder = match broken_files::validate_quarantine_folder(
+                &app.broken_files.options.quarantine_folder,
+            ) {
+                Ok(folder) => folder,
+                Err(error) => {
+                    app.broken_files.status = Some((error, true));
+                    app.play_sound(SoundEvent::Warning);
+                    return;
+                }
+            };
+            app.broken_files.options.quarantine_folder = folder;
+        }
     }
     if !app.broken_files.options.any_enabled() {
         app.broken_files.status = Some((
@@ -508,7 +512,13 @@ pub(super) fn handle_scan_finished(
 }
 
 fn start_move(app: &mut VideoDupesApp, ctx: &egui::Context) {
-    start_move_with_mode(app, ctx, None);
+    // Кнопка «ОТПРАВИТЬ В КАРАНТИН» всегда переносит файлы в карантин.
+    // Пользовательская настройка влияет только на форму карантина.
+    let mode = match app.broken_files.action_choice {
+        Some(BrokenActionMode::QuarantineFlatFolder) => BrokenActionMode::QuarantineFlatFolder,
+        _ => BrokenActionMode::QuarantineKeepStructure,
+    };
+    start_move_with_mode(app, ctx, Some(mode));
 }
 
 fn start_move_with_mode(
@@ -534,7 +544,14 @@ fn start_move_with_mode(
         app.play_sound(SoundEvent::Warning);
         return;
     }
-    let mode = mode_override.unwrap_or(app.broken_files.action_mode);
+    let Some(mode) = mode_override.or(app.broken_files.action_choice) else {
+        app.broken_files.status = Some((
+            "Выберите действие: карантин или Корзина Windows.".to_string(),
+            true,
+        ));
+        app.play_sound(SoundEvent::Warning);
+        return;
+    };
     let folder = if mode.is_quarantine() {
         match broken_files::validate_quarantine_folder(&app.broken_files.options.quarantine_folder)
         {
@@ -595,6 +612,26 @@ pub(super) fn handle_move_finished(
         .filter(|entry| removed.contains(&entry.path))
         .map(|entry| entry.size)
         .fold(0_u64, u64::saturating_add);
+    if outcome.moved > 0 {
+        let (kind, action) = if outcome.mode == BrokenActionMode::MoveToRecycleBin {
+            (
+                crate::audit_log::AuditKind::Freed,
+                "Битые файлы: отправлено в Корзину Windows",
+            )
+        } else {
+            (
+                crate::audit_log::AuditKind::Notice,
+                "Битые файлы: перенесено в карантин",
+            )
+        };
+        app.audit_log = crate::audit_log::record(
+            kind,
+            "БИТЫЕ ФАЙЛЫ",
+            action,
+            outcome.moved as u64,
+            removed_bytes,
+        );
+    }
     app.broken_files
         .entries
         .retain(|entry| !removed.contains(&entry.path));
@@ -639,6 +676,10 @@ pub(super) fn handle_move_finished(
         )
     };
     app.broken_files.status = Some((message, !outcome.errors.is_empty()));
+    if outcome.mode.is_quarantine() && outcome.moved > 0 {
+        let folder_name = app.broken_files.options.quarantine_folder.clone();
+        open_quarantine_folders(&outcome, &folder_name);
+    }
     app.play_sound(if outcome.errors.is_empty() {
         SoundEvent::ActionSuccess
     } else {
@@ -849,7 +890,14 @@ pub(super) fn show_broken_files_workspace(app: &mut VideoDupesApp, ctx: &egui::C
                 false,
             ),
             ("ФИЛЬТР СПИСКА", state.filter.label().to_string(), false),
-            ("ДЕЙСТВИЕ", state.action_mode.label().to_string(), false),
+            (
+                "ДЕЙСТВИЕ",
+                state
+                    .action_choice
+                    .map_or("Не выбрано", |mode| mode.label())
+                    .to_string(),
+                false,
+            ),
             ("НАЙДЕНО ФАЙЛОВ", found_now.to_string(), false),
             ("СОСТОЯНИЕ", scan_state.to_string(), true),
         ];
@@ -880,6 +928,7 @@ pub(super) fn show_broken_files_workspace(app: &mut VideoDupesApp, ctx: &egui::C
                 shared_inspector_panel(ui, RIGHT_INSPECTOR_WIDTH, &spec, |ui| {
                     if let Some(entry) = inspected_entry {
                         draw_broken_preview(ui, entry, preview);
+                        super::system_gui::attribute_badges(ui, &entry.path);
                         if let Some(details) = &details {
                             draw_inspector_details(ui, details);
                         }
@@ -1080,6 +1129,28 @@ fn open_file_with_default_app(path: &Path) -> std::io::Result<()> {
     Command::new("xdg-open").arg(path).spawn().map(|_| ())
 }
 
+/// Открывает папки карантина в Проводнике сразу после переноса, чтобы
+/// пользователь видел, куда именно попали файлы. Для каждого диска
+/// вычисляется `<DriveRoot>\<имя папки карантина>`.
+fn open_quarantine_folders(outcome: &QuarantineOutcome, folder_name: &str) {
+    let mut opened: HashSet<PathBuf> = HashSet::new();
+    for path in &outcome.removed_paths {
+        let Some(root) = path.ancestors().last() else {
+            continue;
+        };
+        let directory = root.join(folder_name);
+        if directory.is_dir() && opened.insert(directory.clone()) {
+            let _ = Command::new("explorer.exe").arg(&directory).spawn();
+        }
+    }
+    if opened.is_empty() {
+        let directory = PathBuf::from(folder_name);
+        if directory.is_dir() {
+            let _ = Command::new("explorer.exe").arg(&directory).spawn();
+        }
+    }
+}
+
 /// Кнопка в тёмно-сланцевом стиле с ярким малиновым hover/active.
 fn slate_button(ui: &mut Ui, label: &str, active: bool, height: f32) -> egui::Response {
     let galley = ui
@@ -1206,16 +1277,131 @@ fn draw_broken_review_actions(ui: &mut Ui, entry: &BrokenFileEntry, actions: &mu
     }
     ui.add_space(4.0);
     if slate_button(ui, "📂 Показать в папке", false, 30.0)
-        .on_hover_text("Показать файл в Проводнике (explorer.exe /select)")
+        .on_hover_text("Показать файл в Проводнике с выделением")
         .clicked()
     {
         actions.reveal = Some(entry.path.clone());
     }
 }
 
-fn sidebar_heading(ui: &mut Ui, title: &str) {
-    ui.label(RichText::new(title).size(11.5).color(MUTED).strong());
-    ui.add_space(5.0);
+/// Тёмная карточка секции сайдбара с crimson-акцентом слева от заголовка.
+fn sidebar_card(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(Color32::from_rgb(0x11, 0x13, 0x19))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x20, 0x23, 0x2E)))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(10, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(vec2(3.0, 14.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(1), ACCENT_BRIGHT);
+                ui.add_space(4.0);
+                ui.label(RichText::new(title).size(10.8).color(TEXT).strong());
+            });
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
+            add_contents(ui);
+        });
+}
+
+/// Полноширинная строка-переключатель: тёмная карточка с crimson-рамкой в
+/// активном состоянии. Клик по всей строке меняет значение.
+fn toggle_row(
+    ui: &mut Ui,
+    checked: &mut bool,
+    label: &str,
+    enabled: bool,
+    hint: &str,
+) -> egui::Response {
+    let width = ui.available_width();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), sense);
+    let hovered = enabled && response.hovered();
+    let active = *checked;
+    if enabled && response.clicked() {
+        *checked = !*checked;
+    }
+    let fill = if active {
+        Color32::from_rgb(48, 16, 22)
+    } else if hovered {
+        Color32::from_rgb(28, 23, 29)
+    } else {
+        Color32::from_rgb(22, 23, 29)
+    };
+    let stroke = if active {
+        ACCENT_BRIGHT
+    } else if hovered {
+        Color32::from_rgb(142, 40, 49)
+    } else {
+        Color32::from_rgb(0x20, 0x23, 0x2E)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let marker = Rect::from_min_size(
+        pos2(rect.left() + 9.0, rect.center().y - 5.0),
+        vec2(10.0, 10.0),
+    );
+    painter.rect_filled(
+        marker,
+        CornerRadius::same(2),
+        if active {
+            ACCENT_BRIGHT
+        } else {
+            Color32::from_rgb(14, 15, 20)
+        },
+    );
+    painter.rect_stroke(
+        marker,
+        CornerRadius::same(2),
+        Stroke::new(
+            1.0_f32,
+            if active {
+                Color32::from_rgb(255, 120, 128)
+            } else {
+                Color32::from_rgb(74, 78, 92)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    if active {
+        painter.add(egui::Shape::line(
+            vec![
+                pos2(marker.left() + 2.2, marker.center().y),
+                pos2(marker.center().x - 0.4, marker.bottom() - 2.4),
+                pos2(marker.right() - 1.8, marker.top() + 2.5),
+            ],
+            Stroke::new(1.6_f32, WHITE),
+        ));
+    }
+    painter.text(
+        pos2(marker.right() + 8.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.5),
+        if !enabled {
+            MUTED
+        } else if active {
+            WHITE
+        } else {
+            TEXT
+        },
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(hint)
 }
 
 fn small_chip_button(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
@@ -1375,72 +1561,107 @@ fn show_sidebar_sections(
     });
     ui.add_space(12.0);
 
-    sidebar_heading(ui, "ТИПЫ ФАЙЛОВ");
-    ui.add_enabled_ui(!busy, |ui| {
-        ui.checkbox(
+    sidebar_card(ui, "ТИПЫ ФАЙЛОВ", |ui| {
+        let enabled = !busy;
+        toggle_row(
+            ui,
             &mut state.options.images,
-            RichText::new("Изображения").size(12.8).color(TEXT),
+            "Изображения",
+            enabled,
+            "JPEG, PNG, WebP, BMP, GIF — проверка сигнатур и декодирования.",
         );
-        ui.checkbox(
+        toggle_row(
+            ui,
             &mut state.options.videos,
-            RichText::new("Видео").size(12.8).color(TEXT),
+            "Видео",
+            enabled,
+            "MP4, MKV, AVI, MOV — проверка заголовков и целостности контейнера.",
         );
-        ui.checkbox(
+        toggle_row(
+            ui,
             &mut state.options.audio,
-            RichText::new("Аудио").size(12.8).color(TEXT),
+            "Аудио",
+            enabled,
+            "MP3, FLAC, OGG, WAV, M4A — проверка заголовков и декодирования.",
         );
-        ui.checkbox(
+        toggle_row(
+            ui,
             &mut state.options.documents,
-            RichText::new("Документы/Архивы").size(12.8).color(TEXT),
+            "Документы/Архивы",
+            enabled,
+            "PDF, ZIP, DOCX, XLSX — проверка структуры и целостности.",
         );
-        ui.checkbox(
+        toggle_row(
+            ui,
             &mut state.options.empty,
-            RichText::new("Пустые (0 Б)").size(12.8).color(TEXT),
+            "Пустые (0 Б)",
+            enabled,
+            "Файлы нулевого размера и файлы, полностью заполненные нулями.",
         );
     });
-    ui.add_space(12.0);
+    ui.add_space(8.0);
 
-    sidebar_heading(ui, "ДЕЙСТВИЕ ПОСЛЕ НАХОЖДЕНИЯ");
-    ui.add_enabled_ui(!busy, |ui| {
-        for mode in [
-            BrokenActionMode::QuarantineKeepStructure,
-            BrokenActionMode::QuarantineFlatFolder,
-            BrokenActionMode::MoveToRecycleBin,
-        ] {
-            ui.radio_value(
-                &mut state.action_mode,
-                mode,
-                RichText::new(mode.label()).size(12.0).color(TEXT),
+    sidebar_card(
+        ui,
+        "ДЕЙСТВИЕ ПОСЛЕ НАХОЖДЕНИЯ",
+        |ui| {
+            let mut choice = state.action_choice;
+            for (mode, label, hint) in [
+                (
+                    BrokenActionMode::QuarantineKeepStructure,
+                    "В карантин (с сохранением папок)",
+                    "Папка создаётся в корне каждого диска; вложенная структура сохраняется. Все переносы попадают в Undo-журнал.",
+                ),
+                (
+                    BrokenActionMode::QuarantineFlatFolder,
+                    "В одну общую папку (без подпапок)",
+                    "Все файлы переносятся в одну общую папку в корне диска. Совпадения имён автоматически получают суффикс _1, _2, … и записываются в Undo-журнал.",
+                ),
+                (
+                    BrokenActionMode::MoveToRecycleBin,
+                    "Удалить в Корзину Windows",
+                    "Файлы отправляются в Корзину Windows через безопасный помощник проекта. Откат кнопкой журнала для корзины недоступен.",
+                ),
+            ] {
+                let mut checked = choice == Some(mode);
+                let before = checked;
+                toggle_row(ui, &mut checked, label, !busy, hint);
+                if checked != before {
+                    choice = if checked { Some(mode) } else { None };
+                }
+            }
+            state.action_choice = choice;
+            let quarantine_selected = choice.is_some_and(|mode| mode.is_quarantine());
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Имя папки карантина")
+                    .size(10.8)
+                    .color(MUTED)
+                    .strong(),
             );
-        }
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("Имя папки карантина")
-                .size(11.5)
-                .color(MUTED)
-                .strong(),
-        );
-        ui.add_enabled(
-            state.action_mode.is_quarantine(),
-            egui::TextEdit::singleline(&mut state.options.quarantine_folder)
-                .desired_width(ui.available_width())
-                .font(egui::TextStyle::Monospace)
-                .text_color(TEXT),
-        );
-        ui.add_space(4.0);
-        let note = match state.action_mode {
-            BrokenActionMode::QuarantineKeepStructure => {
-                "Папка создаётся в корне каждого диска; вложенная структура сохраняется. Все переносы попадают в Undo-журнал."
-            }
-            BrokenActionMode::QuarantineFlatFolder => {
-                "Все файлы переносятся в одну общую папку в корне диска. Совпадения имён автоматически получают суффикс _1, _2, … и записываются в Undo-журнал."
-            }
-            BrokenActionMode::MoveToRecycleBin => {
-                "Файлы отправляются в Корзину Windows через безопасный помощник проекта. Откат кнопкой журнала для корзины недоступен."
-            }
-        };
-        ui.label(RichText::new(note).size(11.5).color(MUTED));
-    });
+            ui.add_enabled(
+                !busy && quarantine_selected,
+                egui::TextEdit::singleline(&mut state.options.quarantine_folder)
+                    .desired_width(ui.available_width())
+                    .font(egui::TextStyle::Monospace)
+                    .text_color(TEXT),
+            );
+            ui.add_space(2.0);
+            let note = match choice {
+                Some(BrokenActionMode::QuarantineKeepStructure) => {
+                    "Карантин: структура папок сохраняется, доступен Undo."
+                }
+                Some(BrokenActionMode::QuarantineFlatFolder) => {
+                    "Карантин: одна общая папка, доступен Undo."
+                }
+                Some(BrokenActionMode::MoveToRecycleBin) => "Корзина Windows: без журнала отката.",
+                None => {
+                    "Ничего не выбрано: сканирование только покажет статистику, файлы не изменяются."
+                }
+            };
+            ui.label(RichText::new(note).size(10.8).color(MUTED));
+        },
+    );
 }
 
 fn show_main(
@@ -1767,6 +1988,51 @@ fn show_toolbar(ui: &mut Ui, state: &BrokenFilesState) {
                     }
                 });
             });
+            // После сканирования показываем разбивку найденного по категориям:
+            // количество и суммарный объём. Это позволяет оценить ситуацию до
+            // любого действия с файлами.
+            if !state.scanning && state.scan_outcome.is_some() && !state.entries.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    ui.label(
+                        RichText::new("СТАТИСТИКА ПО КАТЕГОРИЯМ:")
+                            .size(10.5)
+                            .color(SCAN_CRIMSON_LIGHT)
+                            .strong(),
+                    );
+                    for filter in CATEGORY_FILTERS {
+                        let mut count = 0_usize;
+                        let mut bytes = 0_u64;
+                        for entry in &state.entries {
+                            if chart_category(entry) == filter {
+                                count += 1;
+                                bytes = bytes.saturating_add(entry.size);
+                            }
+                        }
+                        if count == 0 {
+                            continue;
+                        }
+                        Frame::new()
+                            .fill(CHART_CARD_BG)
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}: {} · {}",
+                                        filter.label(),
+                                        count,
+                                        format_size(bytes)
+                                    ))
+                                    .size(10.5)
+                                    .color(TEXT),
+                                );
+                            });
+                    }
+                });
+            }
         });
 }
 
@@ -2532,8 +2798,14 @@ fn show_result_row(
                 }
             });
             fixed_cell(ui, cols[1], |ui| {
-                ui.add(egui::Label::new(RichText::new(&name).size(12.8).color(TEXT)).truncate())
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(&name).size(12.8).color(TEXT)).truncate(),
+                    )
                     .on_hover_text(full_path.clone());
+                    super::system_gui::attribute_badges(ui, &entry.path);
+                });
             });
             fixed_cell(ui, cols[2], |ui| {
                 ui.horizontal(|ui| {
@@ -2697,16 +2969,11 @@ fn show_bottom_action_bar(ui: &mut Ui, state: &BrokenFilesState, actions: &mut B
                         .strong(),
                     );
                     ui.label(
-                        RichText::new(match state.action_mode {
-                            BrokenActionMode::QuarantineKeepStructure => {
-                                "Карантин с сохранением папок · журнал отката"
+                        RichText::new(match state.action_choice {
+                            Some(BrokenActionMode::QuarantineFlatFolder) => {
+                                "Карантин: одна общая папка · журнал отката"
                             }
-                            BrokenActionMode::QuarantineFlatFolder => {
-                                "Одна общая папка · журнал отката"
-                            }
-                            BrokenActionMode::MoveToRecycleBin => {
-                                "Корзина Windows · без журнала отката"
-                            }
+                            _ => "Карантин: с сохранением папок · журнал отката",
                         })
                         .size(11.5)
                         .color(MUTED),
@@ -2715,50 +2982,29 @@ fn show_bottom_action_bar(ui: &mut Ui, state: &BrokenFilesState, actions: &mut B
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let busy = state.is_busy();
                     let move_enabled = selected_count > 0 && !busy;
-                    if state.action_mode.is_quarantine() {
-                        let label = match state.action_mode {
-                            BrokenActionMode::QuarantineKeepStructure => {
-                                format!("ПЕРЕМЕСТИТЬ В КАРАНТИН ({selected_count})")
-                            }
-                            BrokenActionMode::QuarantineFlatFolder => {
-                                format!("ПЕРЕМЕСТИТЬ В ОБЩУЮ ПАПКУ ({selected_count})")
-                            }
-                            BrokenActionMode::MoveToRecycleBin => unreachable!(),
-                        };
-                        let primary = egui::Button::new(
-                            RichText::new(label)
-                                .size(12.5)
-                                .color(if move_enabled { WHITE } else { MUTED })
+                    // Undo показываем только когда в журнале есть что отменять.
+                    if state.undo_available {
+                        let undo = egui::Button::new(
+                            RichText::new("ОТМЕНИТЬ (UNDO)")
+                                .size(12.0)
+                                .color(if busy { MUTED } else { TEXT })
                                 .strong(),
                         )
-                        .fill(if move_enabled {
-                            Color32::from_rgb(168, 18, 28)
-                        } else {
-                            CARD_ALT
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if move_enabled { ACCENT_BRIGHT } else { BORDER },
-                        ))
+                        .fill(CARD_ALT)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
                         .corner_radius(CornerRadius::same(3));
                         if ui
-                            .add_enabled(move_enabled, primary)
-                            .on_hover_text(match state.action_mode {
-                                BrokenActionMode::QuarantineKeepStructure => {
-                                    "Перенести отмеченные файлы в карантин с сохранением структуры папок и записью в Undo-журнал"
-                                }
-                                BrokenActionMode::QuarantineFlatFolder => {
-                                    "Перенести отмеченные файлы в одну общую папку карантина; совпадения имён получат суффикс _1, _2, …"
-                                }
-                                BrokenActionMode::MoveToRecycleBin => "",
-                            })
+                            .add_enabled(!busy, undo)
+                            .on_hover_text(
+                                "Вернуть файлы из карантина на исходные места (общий Undo-журнал)",
+                            )
                             .clicked()
                         {
-                            actions.start_move = true;
+                            actions.start_undo = true;
                         }
                     }
-                    // Отдельная безопасная кнопка Корзины: работает независимо
-                    // от выбранного в настройках действия по умолчанию.
+                    // Явные кнопки действий: доступны только после того, как
+                    // пользователь отметил файлы, и никогда не запускаются сами.
                     let recycle = egui::Button::new(
                         RichText::new(format!("УДАЛИТЬ В КОРЗИНУ ({selected_count})"))
                             .size(12.5)
@@ -2784,23 +3030,30 @@ fn show_bottom_action_bar(ui: &mut Ui, state: &BrokenFilesState, actions: &mut B
                     {
                         actions.start_recycle_bin = true;
                     }
-                    let undo_enabled = state.undo_available && !busy;
-                    let undo = egui::Button::new(
-                        RichText::new("↩ Отменить последний перенос")
-                            .size(12.0)
-                            .color(if undo_enabled { TEXT } else { MUTED }),
+                    let primary = egui::Button::new(
+                        RichText::new(format!("ОТПРАВИТЬ В КАРАНТИН ({selected_count})"))
+                            .size(12.5)
+                            .color(if move_enabled { WHITE } else { MUTED })
+                            .strong(),
                     )
-                    .fill(CARD_ALT)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .fill(if move_enabled {
+                        Color32::from_rgb(168, 18, 28)
+                    } else {
+                        CARD_ALT
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if move_enabled { ACCENT_BRIGHT } else { BORDER },
+                    ))
                     .corner_radius(CornerRadius::same(3));
                     if ui
-                        .add_enabled(undo_enabled, undo)
+                        .add_enabled(move_enabled, primary)
                         .on_hover_text(
-                            "Вернуть файлы из карантина на исходные места (общий Undo-журнал)",
+                            "Перенести отмеченные файлы в карантин и открыть его папку в Проводнике; после переноса доступен откат",
                         )
                         .clicked()
                     {
-                        actions.start_undo = true;
+                        actions.start_move = true;
                     }
                 });
             });

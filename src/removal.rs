@@ -9,14 +9,40 @@ use crate::scan::FileInfo;
 /// Снимает атрибут «только для чтения» перед удалением/переносом, чтобы
 /// Windows не отвечал `Access Denied` на read-only файлы и каталоги.
 pub fn clear_readonly_for_removal(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.permissions().readonly() {
-        let mut permissions = metadata.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        permissions.set_readonly(false);
-        fs::set_permissions(path, permissions)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+        };
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: строка завершается NUL и живёт на время обоих вызовов.
+        let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attributes == INVALID_FILE_ATTRIBUTES {
+            return Err(io::Error::last_os_error());
+        }
+        if attributes & FILE_ATTRIBUTE_READONLY == 0 {
+            return Ok(());
+        }
+        let ok =
+            unsafe { SetFileAttributesW(wide.as_ptr(), attributes & !FILE_ATTRIBUTE_READONLY) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.permissions().readonly() {
+            let mut permissions = metadata.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions)?;
+        }
+        Ok(())
+    }
 }
 
 /// Способ удаления.
@@ -229,6 +255,8 @@ pub fn remove_scanned_file_detailed(
 /// папок) в корзину Windows парой `$I/$R`. Вызывающий обязан предварительно
 /// убедиться, что в поддереве нет файлов.
 pub fn recycle_empty_directory(path: &std::path::Path) -> Result<(), String> {
+    clear_readonly_for_removal(path)
+        .map_err(|error| format!("не удалось снять атрибут «только для чтения»: {error}"))?;
     #[cfg(windows)]
     {
         delete_to_recycle_bin(path, 0).map_err(|failure| failure.message)

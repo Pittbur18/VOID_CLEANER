@@ -51,6 +51,9 @@ pub(super) struct OrganizerTabState {
     /// Назначения кандидатов последнего сканирования в режимах по метаданным.
     /// Пустая карта — результаты получены прежним разбором имени.
     pub scan_layouts: HashMap<PathBuf, LayoutDecision>,
+    /// Живая телеметрия текущего поиска (файлы, скорость, ETA).
+    pub scan_progress: Option<Arc<organizer::ScanTelemetry>>,
+    pub scan_started: Option<std::time::Instant>,
 }
 
 impl OrganizerTabState {
@@ -94,6 +97,8 @@ impl OrganizerTabState {
             photo_layout: config.photo_layout,
             music_layout: config.music_layout,
             scan_layouts: HashMap::new(),
+            scan_progress: None,
+            scan_started: None,
         }
     }
 
@@ -338,6 +343,8 @@ pub(super) fn handle_scan_finished(
         return;
     }
     app.organizer.scanning = false;
+    app.organizer.scan_progress = None;
+    app.organizer.scan_started = None;
     let cancelled = app
         .organizer
         .scan_cancel
@@ -589,12 +596,16 @@ fn start_scan(app: &mut VideoDupesApp, ctx: &egui::Context) {
     let layout = app.organizer.layout();
     let cancel = Arc::new(AtomicBool::new(false));
     app.organizer.scan_cancel = Some(cancel.clone());
+    let telemetry = Arc::new(organizer::ScanTelemetry::default());
+    app.organizer.scan_progress = Some(telemetry.clone());
+    app.organizer.scan_started = Some(std::time::Instant::now());
     let tx = app.tx.clone();
     let ctx = ctx.clone();
     ctx.request_repaint();
     std::thread::spawn(move || {
-        let scan =
-            organizer::scan_candidates_with_layout(&sources, &targets, &kinds, layout, cancel);
+        let scan = organizer::scan_candidates_with_layout_progress(
+            &sources, &targets, &kinds, layout, cancel, telemetry,
+        );
         let _ = tx.send(UiMessage::OrganizerScanFinished {
             id,
             scan: Box::new(scan),
@@ -975,20 +986,45 @@ fn org_help_badge(ui: &mut Ui, text: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
     let center = rect.center();
     let painter = ui.painter();
-    painter.circle_filled(center, 7.5, Color32::from_rgb(24, 21, 27));
-    painter.circle_stroke(
+    let hovered = response.hovered();
+    painter.circle_filled(
         center,
         7.5,
-        Stroke::new(1.0_f32, Color32::from_rgb(104, 92, 100)),
+        if hovered {
+            Color32::from_rgb(0x5A, 0x12, 0x1B)
+        } else {
+            Color32::from_rgb(0x2A, 0x0F, 0x14)
+        },
     );
+    painter.circle_stroke(center, 7.5, Stroke::new(1.0_f32, ACCENT_BRIGHT));
     painter.text(
         center,
         egui::Align2::CENTER_CENTER,
         "?",
         FontId::proportional(10.0),
-        Color32::from_rgb(196, 186, 192),
+        Color32::from_rgb(255, 205, 210),
     );
     response.on_hover_text(text)
+}
+
+/// Карточка секции с заголовком и компактным crimson-бейджем `[?]`.
+fn organizer_info_card(ui: &mut Ui, title: &str, help: &str, add_contents: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.label(RichText::new(title).size(12.0).color(WHITE).strong());
+                ui.add_space(6.0);
+                org_help_badge(ui, help);
+            });
+            ui.add_space(6.0);
+            add_contents(ui);
+        });
 }
 
 fn org_setting_title(ui: &mut Ui, title: &str, help: &str) {
@@ -1077,10 +1113,10 @@ fn show_left_panel(
             });
 
             // 2) НИЖЕ: режим сортировки и шаблон — компактные пилюли с «(?)».
-            config_card_icon(
+            organizer_info_card(
                 ui,
-                Some(CardIcon::Filters),
                 "РЕЖИМ СОРТИРОВКИ",
+                "По имени: имя файла сверяется со склонениями, уменьшительными формами, транслитерацией и синонимами целевой папки.\nФото по дате: сортировка по EXIF DateTimeOriginal или времени изменения файла.\nМузыка по тегам: сортировка по Исполнителю и Альбому.\nФайлы внутри самих целевых папок пропускаются.",
                 |ui| {
                     let mut mode = app.organizer.mode;
                     let mut photo_layout = app.organizer.photo_layout;
@@ -1186,33 +1222,7 @@ fn show_left_panel(
             });
         },
         |ui| {
-            // 3) НИЗ: закреплённая основная кнопка запуска поиска.
-            let (label, enabled) = if scanning {
-                if cancelling {
-                    ("ОСТАНОВКА…", false)
-                } else {
-                    ("■ ОСТАНОВИТЬ ПОИСК", true)
-                }
-            } else {
-                ("НАЙТИ СОВПАДЕНИЯ", can_scan)
-            };
-            let response = cut_button_full(ui, label, ACCENT, WHITE, true, enabled);
-            let clicked = if !scanning && !can_scan {
-                response
-                    .on_hover_text(
-                        "Добавьте целевую папку, выберите источник и хотя бы один тип файлов.",
-                    )
-                    .clicked()
-            } else {
-                response.clicked()
-            };
-            if clicked {
-                if scanning {
-                    *cancel_clicked = true;
-                } else {
-                    *start_scan_clicked = true;
-                }
-            }
+            // 3) НИЗ: статус и индикаторы над кнопкой запуска поиска.
             if scanning {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(13.5));
@@ -1241,6 +1251,33 @@ fn show_left_panel(
                 } else {
                     TEXT
                 }));
+            }
+            ui.add_space(10.0);
+            let (label, enabled) = if scanning {
+                if cancelling {
+                    ("ОСТАНОВКА…", false)
+                } else {
+                    ("■ ОСТАНОВИТЬ ПОИСК", true)
+                }
+            } else {
+                ("НАЙТИ СОВПАДЕНИЯ", can_scan)
+            };
+            let response = cut_button_full(ui, label, ACCENT, WHITE, true, enabled);
+            let clicked = if !scanning && !can_scan {
+                response
+                    .on_hover_text(
+                        "Добавьте целевую папку, выберите источник и хотя бы один тип файлов.",
+                    )
+                    .clicked()
+            } else {
+                response.clicked()
+            };
+            if clicked {
+                if scanning {
+                    *cancel_clicked = true;
+                } else {
+                    *start_scan_clicked = true;
+                }
             }
         },
     );
@@ -1298,6 +1335,51 @@ fn accent_add_button(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> egu
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Кнопка удаления целевой папки: тёмно-бордовая с чёткой crimson-рамкой.
+fn remove_target_button(ui: &mut Ui) -> egui::Response {
+    let label = "✕ УБРАТЬ";
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(10.5), WHITE);
+    let size = vec2(galley.size().x + 22.0, 24.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered();
+    let fill = if hovered {
+        Color32::from_rgb(0xA8, 0x20, 0x30)
+    } else {
+        Color32::from_rgb(0x1C, 0x0B, 0x0E)
+    };
+    let stroke = if hovered {
+        Color32::from_rgb(0xE0, 0x30, 0x40)
+    } else {
+        Color32::from_rgb(0x7E, 0x19, 0x24)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, stroke),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        if hovered {
+            WHITE
+        } else {
+            Color32::from_rgb(0xF2, 0xD7, 0xD9)
+        },
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
 fn target_card(
     ui: &mut Ui,
     app: &mut VideoDupesApp,
@@ -1325,134 +1407,109 @@ fn target_card(
         .fill(CARD_ALT)
         .stroke(Stroke::new(1.0_f32, CARD_BORDER))
         .corner_radius(CornerRadius::same(3))
-        .inner_margin(Margin::symmetric(11, 8))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            let content_width = (width - 30.0).max(80.0);
+            let content_width = (width - 28.0).max(80.0);
             ui.set_width(content_width);
             ui.set_max_width(content_width);
-            ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
-            // Горизонтальная карточка: слева иконка, имя, путь и удаление;
-            // справа — вариации имени и пользовательские синонимы.
-            let left_w = (content_width * 0.30).clamp(140.0, 210.0);
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    vec2(left_w, 0.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_width(left_w);
-                        ui.set_max_width(left_w);
-                        ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(7.0, 0.0);
-                            let (icon, _) =
-                                ui.allocate_exact_size(vec2(25.0, 20.0), Sense::hover());
-                            fx::paint_folder_icon(ui.painter(), icon, ACCENT_BRIGHT, 1.3);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(name).size(13.5).color(WHITE).strong(),
-                                )
-                                .truncate(),
-                            );
-                        });
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(path.display().to_string())
-                                    .size(10.8)
-                                    .color(MUTED),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(path.display().to_string());
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("✕ УБРАТЬ").size(10.5).color(MUTED),
-                                )
-                                .frame(false)
-                                .min_size(vec2(0.0, 16.0)),
-                            )
-                            .on_hover_text("Убрать целевую папку")
-                            .clicked()
-                        {
-                            remove_clicked = true;
-                        }
-                    },
+            ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(7.0, 0.0);
+                let (icon, _) = ui.allocate_exact_size(vec2(25.0, 20.0), Sense::hover());
+                fx::paint_folder_icon(ui.painter(), icon, ACCENT_BRIGHT, 1.4);
+                let name_w = (content_width - 25.0 - 7.0 - 96.0).max(60.0);
+                ui.add_sized(
+                    vec2(name_w, 20.0),
+                    egui::Label::new(RichText::new(name).size(13.5).color(WHITE).strong())
+                        .truncate(),
                 );
-                ui.add_space(10.0);
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("ВАРИАЦИИ ИМЕНИ ({})", generated.len()))
-                                .size(10.8)
-                                .color(MUTED)
-                                .strong(),
-                        );
-                        if generated.len() > COLLAPSED_VARIATIONS {
-                            let toggle_text = if expanded {
-                                "СВЕРНУТЬ".to_owned()
-                            } else {
-                                format!("+ ещё {}", generated.len() - COLLAPSED_VARIATIONS)
-                            };
-                            let toggle = egui::Button::new(
-                                RichText::new(toggle_text).size(10.8).color(MUTED),
-                            )
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if remove_target_button(ui)
+                        .on_hover_text("Убрать целевую папку")
+                        .clicked()
+                    {
+                        remove_clicked = true;
+                    }
+                });
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(path.display().to_string())
+                        .size(10.8)
+                        .color(MUTED),
+                )
+                .truncate(),
+            )
+            .on_hover_text(path.display().to_string());
+            ui.add_space(1.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("ВАРИАЦИИ ИМЕНИ ({})", generated.len()))
+                        .size(10.8)
+                        .color(MUTED)
+                        .strong(),
+                );
+                if generated.len() > COLLAPSED_VARIATIONS {
+                    let toggle_text = if expanded {
+                        "СВЕРНУТЬ".to_owned()
+                    } else {
+                        format!("+ ещё {}", generated.len() - COLLAPSED_VARIATIONS)
+                    };
+                    let toggle =
+                        egui::Button::new(RichText::new(toggle_text).size(10.8).color(MUTED))
                             .frame(false)
                             .min_size(vec2(0.0, 16.0));
-                            if ui
-                                .add(toggle)
-                                .on_hover_text(if expanded {
-                                    "Скрыть дополнительные вариации"
-                                } else {
-                                    "Показать все вариации"
-                                })
-                                .clicked()
-                            {
-                                toggle_expanded = true;
-                            }
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        for variation in &generated[..shown_variations] {
-                            Frame::new()
-                                .fill(CARD)
-                                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-                                .corner_radius(CornerRadius::same(2))
-                                .inner_margin(Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(variation)
-                                                .size(11.0)
-                                                .color(Color32::from_rgb(172, 174, 188)),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                    );
-                                });
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("СВОИ СИНОНИМЫ:")
-                                .size(10.5)
-                                .color(MUTED)
-                                .strong(),
-                        );
-                        let response = ui.add(
-                            egui::TextEdit::singleline(&mut app.organizer.keyword_edits[index])
-                                .desired_width(ui.available_width())
-                                .hint_text("синоним 1, псевдоним, доп. слово")
-                                .text_color(TEXT)
-                                .font(FontId::proportional(12.0))
-                                .margin(Margin::symmetric(6, 3)),
-                        );
-                        if response.changed() {
-                            app.config_dirty = true;
-                        }
-                    });
-                });
+                    if ui
+                        .add(toggle)
+                        .on_hover_text(if expanded {
+                            "Скрыть дополнительные вариации"
+                        } else {
+                            "Показать все вариации"
+                        })
+                        .clicked()
+                    {
+                        toggle_expanded = true;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for variation in &generated[..shown_variations] {
+                    Frame::new()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(variation)
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(172, 174, 188)),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                        });
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("СВОИ СИНОНИМЫ:")
+                        .size(10.5)
+                        .color(MUTED)
+                        .strong(),
+                );
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut app.organizer.keyword_edits[index])
+                        .desired_width(ui.available_width())
+                        .hint_text("синоним 1, псевдоним, доп. слово")
+                        .text_color(TEXT)
+                        .font(FontId::proportional(12.0))
+                        .margin(Margin::symmetric(6, 3)),
+                );
+                if response.changed() {
+                    app.config_dirty = true;
+                }
             });
         });
 
@@ -1503,7 +1560,7 @@ fn show_center_panel(
     });
 }
 
-/// Широкая карточка «ШАГ 2: ЦЕЛЕВЫЕ ПАПКИ» в центре: выбор папок, карточки
+/// Широкая карточка «ЦЕЛЕВЫЕ ПАПКИ» в центре: выбор папок, карточки
 /// с морфологией/транслитерацией и пользовательскими синонимами.
 fn show_targets_center_card(
     ui: &mut Ui,
@@ -1514,10 +1571,10 @@ fn show_targets_center_card(
     busy: bool,
 ) {
     let inner = (width - 28.0).max(120.0);
-    config_card_icon(
+    organizer_info_card(
         ui,
-        Some(CardIcon::Exclusions),
-        "ШАГ 2: ЦЕЛЕВЫЕ ПАПКИ (КУДА СКЛАДЫВАТЬ)",
+        "ЦЕЛЕВЫЕ ПАПКИ (КУДА СКЛАДЫВАТЬ)",
+        "Программа берёт имя папки и сама строит склонения, уменьшительные формы и транслитерацию. В карточке папки можно добавить свои слова-синонимы.\nФайлы внутри целевых папок пропускаются. Перенос выполняется только для одобренных строк, без перезаписи; последний перенос можно отменить.",
         |ui| {
             if accent_add_button(ui, "ВЫБРАТЬ ЦЕЛЕВУЮ ПАПКУ", inner - 28.0, !busy).clicked()
             {
@@ -1624,7 +1681,7 @@ fn onboarding_example_row(ui: &mut Ui, text: &str, color: Color32) {
 /// Закреплённая нижняя панель центра: перенос одобренных и Undo.
 fn show_sort_action_bar(
     ui: &mut Ui,
-    app: &VideoDupesApp,
+    app: &mut VideoDupesApp,
     width: f32,
     start_move_clicked: &mut bool,
     start_undo_clicked: &mut bool,
@@ -1638,6 +1695,9 @@ fn show_sort_action_bar(
         .count();
     let can_move = approved_count > 0 && !busy;
     let undo_available = app.organizer.last_move.is_some();
+    let can_edit = !busy && !app.organizer.candidates.is_empty();
+    let mut approve_all = false;
+    let mut clear_all = false;
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, CARD_BORDER))
@@ -1667,23 +1727,39 @@ fn show_sort_action_bar(
             });
             ui.add_space(5.0);
             ui.horizontal(|ui| {
+                let button_w = ((ui.available_width() - 8.0) / 2.0).max(120.0);
+                if cut_button_sized(
+                    ui,
+                    "ОДОБРИТЬ ВСЕ",
+                    Some(button_w),
+                    Color32::from_rgb(28, 24, 30),
+                    WHITE,
+                    false,
+                    can_edit,
+                )
+                .clicked()
+                {
+                    approve_all = true;
+                }
+                if cut_button_sized(
+                    ui,
+                    "СНЯТЬ ВЫДЕЛЕНИЕ",
+                    Some(button_w),
+                    Color32::from_rgb(28, 24, 30),
+                    WHITE,
+                    false,
+                    can_edit,
+                )
+                .clicked()
+                {
+                    clear_all = true;
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
                 let buttons = if undo_available { 2.0 } else { 1.0 };
                 let button_w =
                     ((ui.available_width() - 8.0 * (buttons - 1.0)) / buttons).max(120.0);
-                if undo_available
-                    && cut_button_sized(
-                        ui,
-                        "↩ ОТМЕНИТЬ ПОСЛЕДНЮЮ СОРТИРОВКУ (UNDO)",
-                        Some(button_w),
-                        Color32::from_rgb(56, 22, 26),
-                        WHITE,
-                        false,
-                        !busy,
-                    )
-                    .clicked()
-                {
-                    *start_undo_clicked = true;
-                }
                 if cut_button_sized(
                     ui,
                     &format!("ПЕРЕМЕСТИТЬ ОДОБРЕННЫЕ ({approved_count})"),
@@ -1697,8 +1773,30 @@ fn show_sort_action_bar(
                 {
                     *start_move_clicked = true;
                 }
+                if undo_available
+                    && cut_button_sized(
+                        ui,
+                        "↩ ОТМЕНИТЬ (UNDO)",
+                        Some(button_w),
+                        Color32::from_rgb(56, 22, 26),
+                        WHITE,
+                        false,
+                        !busy,
+                    )
+                    .clicked()
+                {
+                    *start_undo_clicked = true;
+                }
             });
         });
+    if approve_all {
+        for index in 0..app.organizer.candidates.len() {
+            app.organizer.approved[index] = app.organizer.assignments[index].is_some();
+        }
+    }
+    if clear_all {
+        app.organizer.approved.fill(false);
+    }
 }
 
 /// Содержимое центра под карточкой целевых папок: сводка переноса,
@@ -1714,11 +1812,15 @@ fn show_targets_results(
         ui.add_space(8.0);
     }
     if let Some((text, error)) = app.organizer.status.clone() {
-        ui.label(RichText::new(text).size(11.5).color(if error {
-            Color32::from_rgb(222, 150, 130)
-        } else {
-            TEXT
-        }));
+        ui.add(
+            egui::Label::new(RichText::new(text).size(11.5).color(if error {
+                Color32::from_rgb(222, 150, 130)
+            } else {
+                TEXT
+            }))
+            .wrap()
+            .selectable(error),
+        );
         ui.add_space(4.0);
     }
     let count = app.organizer.candidates.len();
@@ -1727,12 +1829,6 @@ fn show_targets_results(
         .target_filter
         .filter(|index| *index < app.organizer.targets.len());
     app.organizer.target_filter = target_filter;
-    let approved = app
-        .organizer
-        .approved
-        .iter()
-        .filter(|value| **value)
-        .count();
     let conflicts = app
         .organizer
         .candidates
@@ -1755,6 +1851,10 @@ fn show_targets_results(
                     .size(15.0)
                     .color(WHITE)
                     .strong(),
+            );
+            org_help_badge(
+                ui,
+                "Список файлов, чьё имя совпало с вариациями целевых папок.\nОдобрите нужные строки и выберите целевую папку для конфликтов. Перенос выполняется только для одобренных строк, без перезаписи существующих файлов.",
             );
             if conflicts > 0 {
                 ui.label(
@@ -1810,44 +1910,6 @@ fn show_targets_results(
             app.organizer.target_filter = target_filter;
             ui.add_space(6.0);
         }
-        ui.horizontal(|ui| {
-            let approve_width = 190.0_f32.min((width * 0.32).max(130.0));
-            if cut_button_sized(
-                ui,
-                "ОДОБРИТЬ ВСЕ",
-                Some(approve_width),
-                Color32::from_rgb(28, 24, 30),
-                WHITE,
-                false,
-                true,
-            )
-            .clicked()
-            {
-                for index in 0..app.organizer.candidates.len() {
-                    app.organizer.approved[index] = app.organizer.assignments[index].is_some();
-                }
-            }
-            let clear_width = 190.0_f32.min((width * 0.32).max(130.0));
-            if cut_button_sized(
-                ui,
-                "СНЯТЬ ВЫДЕЛЕНИЕ",
-                Some(clear_width),
-                Color32::from_rgb(28, 24, 30),
-                WHITE,
-                false,
-                true,
-            )
-            .clicked()
-            {
-                app.organizer.approved.fill(false);
-            }
-            ui.label(
-                RichText::new(format!("ОДОБРЕНО: {approved}"))
-                    .size(12.0)
-                    .color(if approved > 0 { ACCENT_BRIGHT } else { MUTED })
-                    .strong(),
-            );
-        });
         ui.add_space(10.0);
     }
 
@@ -1958,32 +2020,68 @@ fn show_targets_results(
         });
 }
 
-/// Прескановая подсказка «ПОРЯДОК ДЕЙСТВИЙ // 3 ШАГА» для целевых папок.
+/// Короткая прескановая подсказка без громоздкой карточки шагов.
 fn show_targets_intro(ui: &mut Ui) {
-    ui.add_space(10.0);
-    order_steps_card(
-        ui,
-        "ПОРЯДОК ДЕЙСТВИЙ // 3 ШАГА",
-        &[
-            (
-                "ДОБАВЬТЕ ЦЕЛЕВЫЕ ПАПКИ",
-                "Программа берёт имя папки и сама строит склонения, уменьшительные формы и транслитерацию. В карточке папки можно добавить свои слова-синонимы.",
-            ),
-            (
-                "ВЫБЕРИТЕ ИСТОЧНИКИ И ТИПЫ",
-                "Отметьте диски или добавьте папку слева, затем включите видео, фото и музыку. Файлы внутри самих целевых папок пропускаются.",
-            ),
-            (
-                "НАЙДИТЕ И ОДОБРИТЕ",
-                "Совпадения по целому токену имени появятся в таблице. Клик по строке показывает маршрут «Откуда → Куда» в инспекторе справа, выбранное — переносится без перезаписи.",
-            ),
-        ],
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(
+            "Выберите источники слева и нажмите «НАЙТИ СОВПАДЕНИЯ». Найденные файлы появятся здесь.",
+        )
+        .size(12.0)
+        .color(MUTED),
     );
 }
 
-/// Центральная панель прогресса поиска совпадений с кнопкой остановки.
+fn format_eta(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "—".to_string();
+    }
+    let total = seconds.ceil() as u64;
+    if total < 60 {
+        format!("~{total} сек")
+    } else {
+        format!("~{}:{:02}", total / 60, total % 60)
+    }
+}
+
+/// Центральная панель живого прогресса поиска совпадений с кнопкой остановки.
 fn show_org_progress(ui: &mut Ui, app: &VideoDupesApp, width: f32, cancel_clicked: &mut bool) {
     let cancelling = app.organizer.is_scan_cancelling();
+    let telemetry = app.organizer.scan_progress.clone();
+    let total = telemetry
+        .as_ref()
+        .map(|value| value.total.load(Ordering::Relaxed))
+        .unwrap_or(0);
+    let scanned = telemetry
+        .as_ref()
+        .map(|value| value.scanned.load(Ordering::Relaxed))
+        .unwrap_or(0);
+    let found = telemetry
+        .as_ref()
+        .map(|value| value.found.load(Ordering::Relaxed))
+        .unwrap_or(0);
+    let current = telemetry
+        .as_ref()
+        .map(|value| value.current_dir())
+        .unwrap_or_default();
+    let elapsed = app
+        .organizer
+        .scan_started
+        .map(|started| started.elapsed().as_secs_f64())
+        .unwrap_or(0.0)
+        .max(0.05);
+    let speed = scanned as f64 / elapsed;
+    let remaining = total.saturating_sub(scanned);
+    let eta = if total > 0 && speed > 0.01 {
+        Some(remaining as f64 / speed)
+    } else {
+        None
+    };
+    let fraction = if total > 0 {
+        (scanned as f32 / total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, CARD_BORDER))
@@ -2005,6 +2103,8 @@ fn show_org_progress(ui: &mut Ui, app: &VideoDupesApp, width: f32, cancel_clicke
                     ui.label(
                         RichText::new(if cancelling {
                             "Останавливаем обход источников…"
+                        } else if total == 0 {
+                            "Подсчёт файлов для оценки оставшегося времени…"
                         } else {
                             "Идёт обход источников и вычисление назначений…"
                         })
@@ -2033,7 +2133,99 @@ fn show_org_progress(ui: &mut Ui, app: &VideoDupesApp, width: f32, cancel_clicke
                     }
                 });
             });
+            ui.add_space(8.0);
+            let (bar_rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width().max(40.0), 9.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(
+                bar_rect,
+                CornerRadius::same(4),
+                Color32::from_rgb(26, 20, 24),
+            );
+            let fill_w = bar_rect.width() * fraction;
+            if fill_w > 0.0 {
+                let fill_rect =
+                    Rect::from_min_size(bar_rect.min, vec2(fill_w.max(6.0), bar_rect.height()));
+                painter.rect_filled(fill_rect, CornerRadius::same(4), ACCENT_BRIGHT);
+                let now = ui.input(|input| input.time) as f32;
+                let shimmer_x = fill_rect.left() + (now * 0.8).fract() * fill_rect.width();
+                let shimmer = Rect::from_min_max(
+                    pos2((shimmer_x - 20.0).max(fill_rect.left()), fill_rect.top()),
+                    pos2(
+                        (shimmer_x + 20.0).min(fill_rect.right()),
+                        fill_rect.bottom(),
+                    ),
+                );
+                if shimmer.width() > 0.0 {
+                    painter.rect_filled(
+                        shimmer,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+                    );
+                }
+            } else {
+                // Пока идёт предварительный подсчёт файлов, показываем
+                // бегущий crimson-сегмент (неопределённый прогресс).
+                let now = ui.input(|input| input.time) as f32;
+                let segment_w = 70.0_f32.min(bar_rect.width());
+                let travel = (bar_rect.width() - segment_w).max(0.0);
+                let x = bar_rect.left() + (now * 0.5).fract() * travel;
+                let segment = Rect::from_min_size(
+                    pos2(x, bar_rect.top()),
+                    vec2(segment_w, bar_rect.height()),
+                );
+                painter.rect_filled(segment, CornerRadius::same(4), ACCENT_BRIGHT);
+            }
+            ui.add_space(7.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(14.0, 3.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Проверено файлов: {scanned}{}",
+                        if total > 0 {
+                            format!(" из {total}")
+                        } else {
+                            String::new()
+                        }
+                    ))
+                    .size(12.0)
+                    .color(WHITE)
+                    .strong(),
+                );
+                ui.label(
+                    RichText::new(format!("Найдено: {found}"))
+                        .size(12.0)
+                        .color(ACCENT_BRIGHT)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(format!("Скорость (файл/с): {speed:.1}"))
+                        .size(12.0)
+                        .color(TEXT),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Осталось (ETA): {}",
+                        eta.map(format_eta).unwrap_or_else(|| "—".to_string())
+                    ))
+                    .size(12.0)
+                    .color(TEXT),
+                );
+            });
+            if !current.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("ТЕКУЩАЯ ПАПКА: {current}"))
+                            .size(10.8)
+                            .color(MUTED),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(current);
+            }
         });
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(80));
 }
 
 fn show_move_summary(ui: &mut Ui, outcome: &MoveOutcome, width: f32) {
@@ -2063,10 +2255,14 @@ fn show_move_summary(ui: &mut Ui, outcome: &MoveOutcome, width: f32) {
                 .color(TEXT),
             );
             for error in outcome.errors.iter().take(3) {
-                ui.label(
-                    RichText::new(format!("⚠ {error}"))
-                        .size(11.5)
-                        .color(Color32::from_rgb(222, 150, 130)),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("⚠ {error}"))
+                            .size(11.5)
+                            .color(Color32::from_rgb(222, 150, 130)),
+                    )
+                    .wrap()
+                    .selectable(true),
                 );
             }
         });
@@ -2512,10 +2708,31 @@ fn show_inspector(ui: &mut Ui, app: &mut VideoDupesApp, width: f32) {
         is_scanning: app.organizer.scanning,
         scroll_id: "vd_org_inspector_scroll",
         telemetry: &telemetry,
-        help_title: "Как имена и синонимы находят файлы",
-        help_body: "Имя каждой целевой папки разбирается на токены: учитываются склонения, уменьшительные формы, транслитерация и добавленные вами синонимы. Совпадение засчитывается по целому токену имени файла. Файлы внутри целевых папок пропускаются. Перенос выполняется только для одобренных строк, без перезаписи существующих файлов; последний перенос можно отменить.",
+        help_title: "",
+        help_body: "",
     };
     shared_inspector_panel(ui, width, &spec, |ui| {
+        egui::CollapsingHeader::new(
+            RichText::new("СПРАВКА ПО АЛГОРИТМУ")
+                .size(11.5)
+                .color(TEXT)
+                .strong(),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Имя каждой целевой папки разбирается на токены: учитываются склонения, уменьшительные формы, транслитерация и добавленные вами синонимы. Совпадение засчитывается по целому токену имени файла. Файлы внутри целевых папок пропускаются. Перенос выполняется только для одобренных строк, без перезаписи существующих файлов; последний перенос можно отменить.",
+                    )
+                    .size(11.0)
+                    .color(MUTED),
+                )
+                .wrap()
+                .selectable(true),
+            );
+        });
+        ui.add_space(6.0);
         if let Some(index) = selected {
             show_target_inspector_details(ui, app, index, inner_w);
         }
@@ -2595,7 +2812,8 @@ fn show_target_inspector_details(ui: &mut Ui, app: &mut VideoDupesApp, index: us
                 .size(11.5)
                 .color(TEXT),
         )
-        .wrap(),
+        .wrap()
+        .selectable(true),
     );
     ui.label(
         RichText::new("        ↓")
@@ -2615,7 +2833,11 @@ fn show_target_inspector_details(ui: &mut Ui, app: &mut VideoDupesApp, index: us
             .color(WHITE)
             .strong(),
     );
-    ui.add(egui::Label::new(RichText::new(target_path).size(11.5).color(MUTED)).wrap());
+    ui.add(
+        egui::Label::new(RichText::new(target_path).size(11.5).color(MUTED))
+            .wrap()
+            .selectable(true),
+    );
     if let Some(decision) = &candidate_layout {
         ui.label(
             RichText::new("ОТНОСИТЕЛЬНО ЦЕЛИ")

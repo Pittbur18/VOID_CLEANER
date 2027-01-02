@@ -2,9 +2,12 @@
 //! дубликатов видео, фото и музыки.
 
 pub mod app;
+pub mod audit_log;
+pub mod batch_rename;
 pub mod broken_files;
 pub mod cli;
 pub mod config;
+pub mod disk_health;
 pub mod duplicates;
 pub(crate) mod fx;
 pub mod gui;
@@ -23,6 +26,7 @@ pub mod sound;
 pub mod space;
 pub mod system;
 pub mod tails;
+pub mod updater;
 
 #[cfg(windows)]
 mod winmedia;
